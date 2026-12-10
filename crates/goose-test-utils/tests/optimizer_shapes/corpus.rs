@@ -224,6 +224,10 @@ fn context() -> SessionContext {
         let q = ctx.fixture_query(&sql).unwrap();
         ctx.register_memory(format!("t{i}"), q.schema(), q.collect().unwrap());
     }
+    for (name, sql) in super::generator::fallible_tables(&mut SplitMixRng::new(6)) {
+        let q = ctx.fixture_query(&sql).unwrap();
+        ctx.register_memory(name, q.schema(), q.collect().unwrap());
+    }
     ctx
 }
 

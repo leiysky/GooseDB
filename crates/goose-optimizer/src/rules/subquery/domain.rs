@@ -58,7 +58,8 @@ pub(super) fn reserve_cte_ids(plan: &LogicalPlan, ids: &mut HashSet<u64>) {
 /// Whether the subquery can fail while reading an inner row before aggregation
 /// reduces the rows to groups. Only the inputs of an aggregate function count, and
 /// constant subexpressions are folded first. Expressions on the unary operators
-/// directly above an aggregate see finished groups and are not checked.
+/// directly above an aggregate see finished groups and are not checked. The
+/// cardinality check of a nested scalar subquery can fail for any probe row.
 fn reads_rows_fallibly(plan: &LogicalPlan) -> bool {
     /// Returns whether `plan` reads rows fallibly and whether its output rows are
     /// the groups of an aggregate.
@@ -105,8 +106,14 @@ fn reads_rows_fallibly(plan: &LogicalPlan) -> bool {
         let own = match plan {
             LogicalPlan::Filter { predicate, .. } => fallible(predicate),
             LogicalPlan::Project { exprs, .. } => exprs.iter().any(fallible),
-            LogicalPlan::Join { on, filter, .. } => {
-                on.iter().any(|(l, r)| fallible(l) || fallible(r))
+            LogicalPlan::Join {
+                join_type,
+                on,
+                filter,
+                ..
+            } => {
+                *join_type == JoinType::Single
+                    || on.iter().any(|(l, r)| fallible(l) || fallible(r))
                     || filter.as_ref().is_some_and(fallible)
             }
             LogicalPlan::Sort { exprs, .. } | LogicalPlan::TopN { exprs, .. } => {

@@ -14,12 +14,13 @@
 
 use goose_test_utils::fixtures::SplitMixRng;
 
-pub const DIRECTIONS: [&str; 5] = [
+pub const DIRECTIONS: [&str; 6] = [
     "joins",
     "subqueries",
     "aggregate_window",
     "sets_ctes",
     "predicates",
+    "fallible",
 ];
 
 pub fn thresholds(direction: &str) -> &[(&str, u64)] {
@@ -49,6 +50,7 @@ pub fn thresholds(direction: &str) -> &[(&str, u64)] {
             ("LimitPushdown", 25),
         ],
         "predicates" => &[("ConstantFolding", 50), ("PredicatePushdown", 25)],
+        "fallible" => &[("SubqueryDecorrelation", 50), ("PredicatePushdown", 25)],
         _ => unreachable!(),
     }
 }
@@ -60,9 +62,58 @@ pub fn stream(direction: &str, seed: u64) -> SplitMixRng {
         "aggregate_window" => 0x358b_c041,
         "sets_ctes" => 0xdb21_44af,
         "predicates" => 0x8172_ef3a,
+        "fallible" => 0x4f1d_b26c,
         _ => unreachable!(),
     };
     SplitMixRng::new(salt ^ seed)
+}
+
+/// The `(name, query)` pairs that define the tables of one seed.
+pub fn tables(direction: &str, rng: &mut SplitMixRng) -> Vec<(String, String)> {
+    let count = if direction == "joins" { 6 } else { 2 };
+    let mut tables: Vec<_> = (0..count)
+        .map(|i| {
+            let values = rows(rng, i);
+            (
+                format!("t{i}"),
+                format!("SELECT * FROM (VALUES {values}) t(id,k,v)"),
+            )
+        })
+        .collect();
+    if direction == "fallible" {
+        tables.extend(fallible_tables(rng));
+    }
+    tables
+}
+
+// `tf` has one row for each key in 0..6, the keys of the `t*` tables. Only its
+// unmatched keys 50 and 51 hold a zero divisor, a non-numeric string and a
+// duplicate, so a correct plan never raises an error. `te` is empty.
+pub fn fallible_tables(rng: &mut SplitMixRng) -> Vec<(String, String)> {
+    const FLOATS: [&str; 6] = ["'-0'", "'NaN'", "'inf'", "'-inf'", "'1.5'", "'-2'"];
+    let mut values: Vec<_> = (0..6)
+        .map(|k| {
+            let d = rng.gen_range(1, 4);
+            let s = rng.gen_range(0, 9);
+            let f = FLOATS[rng.gen_range(0, 6) as usize];
+            format!("({k},{d},'{s}',CAST({f} AS DOUBLE))")
+        })
+        .collect();
+    values.extend([
+        "(50,0,'x',CAST('NaN' AS DOUBLE))".to_owned(),
+        "(50,0,'1e',CAST('-inf' AS DOUBLE))".to_owned(),
+        "(51,0,'',CAST('-0' AS DOUBLE))".to_owned(),
+    ]);
+    vec![
+        (
+            "tf".to_owned(),
+            format!("SELECT * FROM (VALUES {}) t(k,d,s,f)", values.join(",")),
+        ),
+        (
+            "te".to_owned(),
+            "SELECT * FROM (VALUES (0,0)) t(k,v) WHERE k<0".to_owned(),
+        ),
+    ]
 }
 
 // Stable ids provide a total order for window and TopN queries. The leading
@@ -128,6 +179,19 @@ pub fn queries(direction: &str, rng: &mut SplitMixRng) -> Vec<String> {
         "predicates" => vec![
             format!("SELECT a.id,b.id FROM t0 a JOIN t1 b ON a.k=b.k WHERE (a.v>0 AND b.v={k}) OR (a.v>0 AND b.id={n})"),
             format!("SELECT id FROM (SELECT id,v FROM t0 WHERE k IS NOT NULL) q WHERE (v={k}+2 OR v={n}) AND TRUE"),
+        ],
+        // Each query reads the failing `tf` rows only if a rewrite evaluates them
+        // before the correlation or join that excludes them. A conjunction may run
+        // its terms in any order, so a fallible term sits above the excluding one.
+        "fallible" => vec![
+            format!("SELECT a.id,(SELECT {n}/f.d FROM tf f WHERE f.k=a.k) FROM t0 a"),
+            format!("SELECT a.id FROM t0 a WHERE a.v>(SELECT CAST(f.s AS BIGINT) FROM tf f WHERE f.k=a.k)-{k}"),
+            format!("SELECT a.id FROM t0 a WHERE EXISTS (SELECT 1 FROM (SELECT d FROM tf f WHERE f.k=a.k) q WHERE {n}/q.d>0)"),
+            "SELECT a.id,(SELECT (SELECT f.s FROM tf f WHERE f.k=CASE WHEN b.k>9 THEN 50 ELSE b.k END) FROM t1 b WHERE b.id=a.id AND b.k=a.k) FROM t0 a".to_owned(),
+            format!("SELECT a.id,f.f FROM t0 a LEFT JOIN tf f ON a.k=f.k WHERE CAST(f.s AS BIGINT)>={k} OR f.s IS NULL"),
+            format!("SELECT a.id,f.d FROM t0 a LEFT ASOF JOIN tf f ON a.k=f.k AND a.v>=f.d WHERE {n}/f.d>=0 OR f.d IS NULL"),
+            format!("SELECT a.id,(SELECT COUNT(*) FROM te WHERE te.k=a.k),(SELECT MAX({n}/te.v) FROM te WHERE te.k=a.k) FROM t0 a"),
+            "SELECT k,COUNT(*),SUM(v) FROM te GROUP BY ROLLUP(k)".to_owned(),
         ],
         _ => unreachable!(),
     };

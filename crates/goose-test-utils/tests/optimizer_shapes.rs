@@ -30,6 +30,7 @@ use goose_exec::ExecutionConfig;
 use goose_exec::PhysicalPlanner;
 use goose_ir::stats::cardinality::estimate_cardinality;
 use goose_ir::BinaryOp;
+use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::GlobalContext;
 use goose_ir::LogicalPlan;
@@ -91,6 +92,9 @@ fn shape_hash(plan: &LogicalPlan) -> u64 {
     h.finish()
 }
 
+// The rows of a query, or the code of the error that ended it.
+type Outcome = Result<Vec<Vec<ScalarValue>>, ErrorCode>;
+
 #[derive(Debug, PartialEq, Eq)]
 enum RowDifference {
     Missing(Vec<ScalarValue>),
@@ -98,6 +102,11 @@ enum RowDifference {
     Order {
         expected: Vec<ScalarValue>,
         actual: Vec<ScalarValue>,
+    },
+    // A stage raised an error the bound plan does not, or the reverse, or a different one.
+    Error {
+        expected: Option<ErrorCode>,
+        actual: Option<ErrorCode>,
     },
 }
 
@@ -108,11 +117,20 @@ struct Mismatch {
 }
 
 impl Mismatch {
-    fn check(
-        stage: &'static str,
-        expected: &[Vec<ScalarValue>],
-        actual: &[Vec<ScalarValue>],
-    ) -> Result<(), Self> {
+    fn check(stage: &'static str, expected: &Outcome, actual: &Outcome) -> Result<(), Self> {
+        let (expected, actual) = match (expected, actual) {
+            (Ok(expected), Ok(actual)) => (expected, actual),
+            (Err(a), Err(b)) if a == b => return Ok(()),
+            _ => {
+                return Err(Self {
+                    stage,
+                    difference: RowDifference::Error {
+                        expected: expected.as_ref().err().copied(),
+                        actual: actual.as_ref().err().copied(),
+                    },
+                })
+            }
+        };
         if expected == actual {
             return Ok(());
         }
@@ -167,20 +185,20 @@ impl Input {
         plan: &LogicalPlan,
         sql: &str,
         mode: &str,
-    ) -> Vec<Vec<ScalarValue>> {
+    ) -> Outcome {
         let catalog = self.checked(
             ctx.catalog_for_plan_tables(&plan.referenced_tables(), false),
             sql,
             mode,
         );
         let planner = PhysicalPlanner::new_with_stats(ctx.config(), &catalog, Some(ctx));
-        let physical = self.checked(planner.plan(plan), sql, mode);
-        let (batches, _) = self.checked(ctx.execute_physical(&physical), sql, mode);
-        self.checked(
+        let physical = planner.plan(plan).map_err(|e| e.code)?;
+        let (batches, _) = ctx.execute_physical(&physical).map_err(|e| e.code)?;
+        Ok(self.checked(
             concat_batches_to_rows(Arc::new(plan.schema()), &batches),
             sql,
             mode,
-        )
+        ))
     }
 
     fn compare(
@@ -193,17 +211,23 @@ impl Input {
     ) -> Result<(), Mismatch> {
         let query = self.checked(ctx.fixture_query(sql), sql, "bind");
         let bound = query.logical_plan();
-        let mut expected = self.checked(eval_oracle(bound, ctx), sql, "bound oracle");
         let ordered = has_outer_order(bound);
-        if !ordered {
-            expected.sort();
-        }
+        let normalize = |outcome: Outcome| {
+            outcome.map(|mut rows| {
+                if !ordered {
+                    rows.sort();
+                }
+                rows
+            })
+        };
+        let expected = normalize(eval_oracle(bound, ctx).map_err(|e| e.code));
         let optimizer = || Optimizer::for_worker_pool(workers, threshold);
-        let optimized = self.checked(
-            optimizer().optimize_with_trace_and_stats(bound.clone(), Some(ctx)),
-            sql,
-            "optimize",
-        );
+        let optimized = match optimizer().optimize_with_trace_and_stats(bound.clone(), Some(ctx)) {
+            Ok(optimized) => optimized,
+            Err(error) => {
+                return Mismatch::check("optimize", &expected, &Err(error.code()));
+            }
+        };
         if self.direction == "predicates" && sql.starts_with("SELECT a.id,b.id") {
             let mut scans = BTreeMap::new();
             collect_scans(&optimized.plan, &mut scans);
@@ -218,36 +242,29 @@ impl Input {
                 optimized.plan.display_tree()
             );
         }
-        let mut actual = self.physical_rows(ctx, &optimized.plan, sql, "default rules");
-        if !ordered {
-            actual.sort();
-        }
-        Mismatch::check("default rules", &expected, &actual)?;
+        let actual = self.physical_rows(ctx, &optimized.plan, sql, "default rules");
+        Mismatch::check("default rules", &expected, &normalize(actual))?;
         coverage.shapes.insert(shape_hash(&optimized.plan));
         for step in optimized.trace.iter().filter(|step| step.changed) {
             *coverage.rewrites.entry(step.rule_name).or_default() += 1;
         }
         for rule in RULES {
-            let alternate = self.checked(
-                optimizer()
-                    .without_rule(rule)
-                    .optimize_with_stats(bound.clone(), Some(ctx)),
-                sql,
-                rule,
-            );
+            let alternate = optimizer()
+                .without_rule(rule)
+                .optimize_with_stats(bound.clone(), Some(ctx));
             // Without mandatory subquery lowering a bound correlated expression can still
             // be present. The interpreter can execute this logical representation directly.
-            let mut rows = if rule == "SubqueryDecorrelation"
-                && alternate.any_expr(&mut Expr::contains_subquery)
-            {
-                self.checked(eval_oracle(&alternate, ctx), sql, rule)
-            } else {
-                self.physical_rows(ctx, &alternate, sql, rule)
+            let rows = match alternate {
+                Err(error) => Err(error.code()),
+                Ok(alternate)
+                    if rule == "SubqueryDecorrelation"
+                        && alternate.any_expr(&mut Expr::contains_subquery) =>
+                {
+                    eval_oracle(&alternate, ctx).map_err(|e| e.code)
+                }
+                Ok(alternate) => self.physical_rows(ctx, &alternate, sql, rule),
             };
-            if !ordered {
-                rows.sort();
-            }
-            Mismatch::check(rule, &expected, &rows)?;
+            Mismatch::check(rule, &expected, &normalize(rows))?;
         }
         Ok(())
     }
@@ -418,10 +435,7 @@ fn run(direction: &'static str, start: u64, count: u64, workers: usize, threshol
             seed,
             setup: String::new(),
         };
-        for i in 0..if direction == "joins" { 6 } else { 2 } {
-            let name = format!("t{i}");
-            let values = generator::rows(&mut rng, i);
-            let select = format!("SELECT * FROM (VALUES {values}) t(id,k,v)");
+        for (name, select) in generator::tables(direction, &mut rng) {
             input
                 .setup
                 .push_str(&format!("CREATE TABLE {name} AS {select};\n"));

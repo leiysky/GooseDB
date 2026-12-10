@@ -110,7 +110,9 @@ impl SqlBinder<'_> {
             // 2. Unambiguous bare SELECT output alias/column name takes precedence over pre-alias
             //    input expressions (e.g. `SELECT a AS x, -a AS a ORDER BY a`).
             if matches!(&oe.expr.kind, ExprKind::Identifier(_)) {
-                if let Some(bound) = self.bind_order_output(&oe.expr, &prospective_out_scope)? {
+                if let Some(bound) =
+                    self.bind_order_output(&oe.expr, (&prospective_out_scope, from_scope))?
+                {
                     if !bound.contains_aggregate()
                         && !bound.contains_window()
                         && !bound.contains_grouping()
@@ -138,7 +140,9 @@ impl SqlBinder<'_> {
             }
 
             // 4. General expression over visible SELECT outputs (including aliases)
-            if let Some(bound) = self.bind_order_output(&oe.expr, &prospective_out_scope)? {
+            if let Some(bound) =
+                self.bind_order_output(&oe.expr, (&prospective_out_scope, from_scope))?
+            {
                 if !bound.contains_aggregate()
                     && !bound.contains_window()
                     && !bound.contains_grouping()
@@ -285,17 +289,46 @@ impl SqlBinder<'_> {
         })
     }
 
+    /// Binds `expr` over the SELECT outputs. A name resolves to an output first, then to
+    /// a FROM column and then to an enclosing query. Returns `None` when the expression
+    /// reads a FROM column, which the caller binds as a hidden key instead.
     fn bind_order_output(
         &mut self,
         expr: &SqlExpr,
-        scope: &BindScope,
+        (out_scope, from_scope): (&BindScope, &BindScope),
     ) -> exn::Result<Option<Expr>, SqlError> {
-        match self.bind_expr(expr, scope) {
+        if !self.outer_scopes.is_empty() {
+            // The FROM columns shadow every enclosing query.
+            self.outer_scopes.push(from_scope.clone());
+            let shadowed = self.bind_expr(expr, out_scope);
+            self.outer_scopes.pop();
+            match shadowed {
+                Ok(bound) if reads_enclosing_scope(&bound, 1) => return Ok(None),
+                Ok(_) => {}
+                Err(error) if missing_order_column(&error) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        match self.bind_expr(expr, out_scope) {
             Ok(bound) => Ok(Some(bound)),
             Err(error) if missing_order_column(&error) => Ok(None),
             Err(error) => Err(error),
         }
     }
+}
+
+fn reads_enclosing_scope(expr: &Expr, depth: usize) -> bool {
+    expr.any_expr(&mut |e| match e {
+        Expr::OuterColumn { depth: d, .. } => *d == depth,
+        Expr::ScalarSubquery(plan)
+        | Expr::Exists { subquery: plan, .. }
+        | Expr::InSubquery { subquery: plan, .. } => {
+            let mut names = HashSet::new();
+            plan.outer_references(depth + 1, &mut names);
+            !names.is_empty()
+        }
+        _ => false,
+    })
 }
 
 fn build_prospective_scope(
@@ -313,6 +346,15 @@ fn build_prospective_scope(
             Expr::Alias { expr, .. } => expr.as_ref(),
             expr => expr,
         };
+        let label = pe.output_name();
+        // A qualified ORDER BY name refers to an input column before a renamed output.
+        let shadowed = |src: &ScopeCol| {
+            from_scope.cols.iter().any(|c| {
+                c.id != src.id
+                    && c.qualifier_parts == src.qualifier_parts
+                    && c.orig_name.eq_ignore_ascii_case(&label)
+            })
+        };
         let (qualifier_parts, qualifier_suffixes) = match source_expr {
             Expr::Column { id, name, .. } => {
                 let src = if id.is_bound() {
@@ -320,12 +362,12 @@ fn build_prospective_scope(
                 } else {
                     from_scope.cols.iter().find(|c| c.ir_name == *name)
                 };
-                src.map(|c| (c.qualifier_parts.clone(), c.qualifier_suffixes))
+                src.filter(|c| !shadowed(c))
+                    .map(|c| (c.qualifier_parts.clone(), c.qualifier_suffixes))
                     .unwrap_or_default()
             }
             _ => (Vec::new(), false),
         };
-        let label = pe.output_name();
         if !repeated_outputs.insert((label.clone(), source_expr)) {
             continue;
         }
