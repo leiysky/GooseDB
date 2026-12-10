@@ -18,13 +18,16 @@
 use std::sync::Arc;
 
 use fastant::Instant;
+use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 
 use super::bare_column_index;
+use super::dictionary::GroupDictionary;
 use crate::engine::pipeline::run_decomposed_pipeline;
 use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::steps::GlobalSinkResult;
@@ -41,9 +44,313 @@ use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::operators::hash_agg::spill::DistinctAggregation;
 use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
+use crate::operators::hash_agg::HashAggMode;
 use crate::operators::project::ProjectOp;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
+
+pub(super) struct StreamingDistinctPlan {
+    dedup_exec: Arc<HashAggExec>,
+    parent_exec: Arc<HashAggExec>,
+}
+
+fn rewrite_single_distinct_agg_expr(expr: &Expr, distinct_col: &Expr) -> Option<Expr> {
+    match expr {
+        Expr::Alias { expr: inner, name } => Some(Expr::Alias {
+            expr: Box::new(rewrite_single_distinct_agg_expr(inner, distinct_col)?),
+            name: name.clone(),
+        }),
+        Expr::Aggregate {
+            func,
+            args,
+            distinct: true,
+            filter: None,
+            order_by,
+            data_type,
+        } if args.len() == 1
+            && order_by.is_empty()
+            && matches!(
+                func,
+                AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
+            ) =>
+        {
+            Some(Expr::Aggregate {
+                func: *func,
+                args: vec![distinct_col.clone()],
+                distinct: false,
+                filter: None,
+                order_by: vec![],
+                data_type: data_type.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn expr_uses_any_input_slot(expr: &Expr, schema: &Schema, slots: &[usize]) -> bool {
+    if slots.is_empty() {
+        return false;
+    }
+    expr.any_expr(&mut |node| {
+        matches!(node, Expr::Column { .. })
+            && bare_column_index(node, schema).is_some_and(|slot| slots.contains(&slot))
+    })
+}
+
+/// Lowers single-distinct-expression `HashAgg(Single)` into a streaming two-stage pipeline:
+/// Stage 1 deduplicates `(group_keys..., distinct_arg)` through the standard parallel radix +
+/// spillable `HashAggExec`, and streams finalized partitions directly into Stage 2's non-distinct
+/// `HashAggExec` without materializing raw input rows or per-group `TableSet`s.
+pub(super) fn prepare_streaming_distinct_grouping(
+    agg_exec: &HashAggExec,
+    raw_aggr_exprs: &[Expr],
+    input_schema: &Schema,
+    dictionaries: &[GroupDictionary],
+    default_groups: &[Vec<ScalarValue>],
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<Option<StreamingDistinctPlan>, ExecError> {
+    if agg_exec.mode != HashAggMode::Single
+        || agg_exec.positional_groups
+        || !default_groups.is_empty()
+        || agg_exec.agg_specs.is_empty()
+        || agg_exec.agg_specs.len() != raw_aggr_exprs.len()
+    {
+        return Ok(None);
+    }
+    let first = &agg_exec.agg_specs[0];
+    let Some(distinct_expr) = first.arg_expr.as_ref() else {
+        return Ok(None);
+    };
+    let distinct_type = &first.input_type;
+    let all_compatible = agg_exec.agg_specs.iter().all(|spec| {
+        spec.distinct
+            && spec.filter_expr.is_none()
+            && spec.order_by.is_empty()
+            && spec.extra_arg.is_none()
+            && matches!(
+                spec.func,
+                AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
+            )
+            && spec.arg_expr.as_ref() == Some(distinct_expr)
+            && &spec.input_type == distinct_type
+    });
+    if !all_compatible {
+        return Ok(None);
+    }
+    // Dictionary-encoded slots replace raw strings with opaque integer codes. `COUNT` is invariant
+    // under any bijection preserving NULLs, while value-sensitive aggregates require raw values.
+    if !dictionaries.is_empty()
+        && !agg_exec
+            .agg_specs
+            .iter()
+            .all(|spec| spec.func == AggFunc::Count)
+    {
+        let dict_slots: Vec<usize> = dictionaries.iter().map(|d| d.input_slot).collect();
+        if expr_uses_any_input_slot(distinct_expr, input_schema, &dict_slots) {
+            return Ok(None);
+        }
+    }
+
+    let num_groups = agg_exec.group_exprs.len();
+    let mut dedup_group_exprs = Vec::with_capacity(num_groups + 1);
+    dedup_group_exprs.extend(agg_exec.group_exprs.iter().cloned());
+    dedup_group_exprs.push(distinct_expr.clone());
+
+    let mut dedup_fields = Vec::with_capacity(num_groups + 1);
+    for i in 0..num_groups {
+        dedup_fields.push(
+            agg_exec
+                .output_schema
+                .field(i)
+                .clone()
+                .with_name(format!("__dedup_key_{i}"))
+                .with_id(goose_ir::next_column_id()),
+        );
+    }
+    dedup_fields.push(
+        goose_ir::Field::new("__distinct_arg", distinct_type.clone(), true)
+            .with_id(goose_ir::next_column_id()),
+    );
+    let dedup_schema = Arc::new(Schema::new(dedup_fields));
+    let distinct_col_ref = goose_ir::col_ref(&dedup_schema.fields[num_groups]);
+    let Some(parent_aggr_exprs) = raw_aggr_exprs
+        .iter()
+        .map(|expr| rewrite_single_distinct_agg_expr(expr, &distinct_col_ref))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+
+    let dedup_metrics = OperatorMetrics::new_arc();
+    let mut dedup_exec = HashAggExec::new(
+        dedup_group_exprs,
+        &[],
+        input_schema,
+        HashAggMode::Single,
+        Arc::clone(&dedup_schema),
+        ctx.config.aggregate_partitions(),
+        dedup_metrics,
+    )?
+    .with_memory_pool(ctx.memory_pool.as_ref());
+    configure_parallel_groups(&mut dedup_exec, input_schema, ctx);
+
+    let parent_group_exprs: Vec<Expr> = dedup_schema.fields[..num_groups]
+        .iter()
+        .map(goose_ir::col_ref)
+        .collect();
+    let parent_metrics = OperatorMetrics::new_arc();
+    let mut parent_exec = HashAggExec::new(
+        parent_group_exprs,
+        &parent_aggr_exprs,
+        &dedup_schema,
+        HashAggMode::Single,
+        Arc::clone(&agg_exec.output_schema),
+        ctx.config.aggregate_partitions(),
+        parent_metrics,
+    )?
+    .with_memory_pool(ctx.memory_pool.as_ref());
+    configure_parallel_groups(&mut parent_exec, &dedup_schema, ctx);
+
+    Ok(Some(StreamingDistinctPlan {
+        dedup_exec: Arc::new(dedup_exec),
+        parent_exec: Arc::new(parent_exec),
+    }))
+}
+
+pub(super) fn execute_streaming_distinct_grouping(
+    plan: StreamingDistinctPlan,
+    source: PipelineSource,
+    steps: Vec<StreamStep>,
+    final_filter: Option<&FilterOp>,
+    nonowner_global: bool,
+    metrics: &Arc<OperatorMetrics>,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<(ExecutionProfileNode, BatchStream, Arc<HashAggExec>), ExecError> {
+    let StreamingDistinctPlan {
+        dedup_exec,
+        parent_exec,
+    } = plan;
+    let dedup_spill = aggregate_spill_coordinator(&dedup_exec, ctx);
+    let dedup_pipe = run_decomposed_pipeline(
+        source,
+        steps,
+        false,
+        PipelineSinkKind::HashAgg(Arc::clone(&dedup_exec), dedup_spill.clone()),
+        ctx,
+    )?;
+    let GlobalSinkResult::AggStates(dedup_parts) = dedup_pipe.sink_result else {
+        unreachable!()
+    };
+
+    let parent_spill = aggregate_spill_coordinator(&parent_exec, ctx);
+    let make_parent_sink = || {
+        super::sink::AggregateSink::new(
+            Arc::clone(&parent_exec),
+            parent_spill.clone(),
+            ctx.memory_pool.clone(),
+        )
+    };
+    let parent_sinks = parking_lot::Mutex::new(vec![make_parent_sink()]);
+    let parallel_parent = ctx.config.num_drivers > 1
+        && ctx.memory_pool.as_ref().is_none_or(|p| {
+            p.limit_bytes() >= ctx.config.num_drivers.saturating_mul(16 * 1024 * 1024)
+        });
+
+    let dedup_coordinated = dedup_spill
+        .as_ref()
+        .filter(|c| c.handles_finalization(&dedup_parts));
+    let consume = |batch: RowVector| -> exn::Result<Option<RowVector>, ExecError> {
+        ctx.check_cancelled()?;
+        if batch.active_rows() == 0 {
+            return Ok(None);
+        }
+        if parallel_parent {
+            let mut sink = parent_sinks.lock().pop().unwrap_or_else(make_parent_sink);
+            let res = sink.ingest(&batch, None);
+            parent_sinks.lock().push(sink);
+            res?;
+        } else {
+            parent_sinks.lock()[0].ingest(&batch, None)?;
+        }
+        Ok(None)
+    };
+
+    if let Some(coord) = dedup_coordinated {
+        coord.finalize(
+            dedup_parts,
+            Some(&consume),
+            ctx.memory_pool.clone(),
+            ctx.effective_cancelled(),
+            ctx.parent_cancelled,
+        )?;
+    } else {
+        let (states, reservations): (Vec<DriverAggState>, Vec<MemoryReservation>) =
+            dedup_parts.into_iter().unzip();
+        let start = Instant::now();
+        dedup_exec.finalize_with_sink(
+            states,
+            ctx.config.num_drivers,
+            ctx.config.batch_size,
+            Some(&consume),
+        )?;
+        dedup_exec
+            .metrics
+            .add_wall_ns(start.elapsed().as_nanos() as u64);
+        let num_drivers = ctx.config.num_drivers.max(1);
+        if reservations.len() > 1 && num_drivers > 1 {
+            let _ = crate::operators::hash_agg::run_partition_merge_tasks(
+                reservations,
+                num_drivers,
+                |reservation| {
+                    drop(reservation);
+                    Ok(Vec::<()>::new())
+                },
+            );
+        } else {
+            drop(reservations);
+        }
+    }
+
+    let parent_states: Vec<(DriverAggState, MemoryReservation)> = parent_sinks
+        .into_inner()
+        .into_iter()
+        .map(super::sink::AggregateSink::finish)
+        .collect::<exn::Result<Vec<_>, ExecError>>()?;
+
+    let out_batches = finalize_standard_grouping_states(
+        &parent_exec,
+        parent_spill.as_ref(),
+        parent_states,
+        final_filter,
+        None,
+        nonowner_global,
+        ctx,
+    )?;
+
+    let dedup_snap = dedup_exec.metrics.snapshot();
+    let parent_snap = parent_exec.metrics.snapshot();
+    metrics.add_rows_in(dedup_snap.rows_in);
+    metrics.add_batches_in(dedup_snap.batches_in);
+    metrics.add_rows_out(parent_snap.rows_out);
+    metrics.add_batches_out(parent_snap.batches_out);
+    metrics.add_output_bytes(parent_snap.output_bytes);
+    metrics.add_wall_ns(
+        dedup_snap
+            .wall_time_ns
+            .saturating_add(parent_snap.wall_time_ns),
+    );
+    metrics.add_spilled_bytes(
+        dedup_snap
+            .spilled_bytes
+            .saturating_add(parent_snap.spilled_bytes),
+    );
+    metrics.add_spill_files(
+        dedup_snap
+            .spill_files
+            .saturating_add(parent_snap.spill_files),
+    );
+    Ok((dedup_pipe.profile, out_batches, parent_exec))
+}
 
 pub(super) fn execute_raw_spill_grouping(
     mut agg_exec_inner: HashAggExec,
