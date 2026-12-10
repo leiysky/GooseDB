@@ -53,7 +53,7 @@ fn scan_columns(plan: &LogicalPlan) -> Option<(&TableScanSpec, Vec<usize>)> {
     let LogicalPlan::TableScan(scan) = base else {
         return None;
     };
-    if scan.limit.is_some() || scan.key_set.is_some() || !scan.filters.is_empty() {
+    if scan.limit.is_some() || !scan.key_sets.is_empty() || !scan.filters.is_empty() {
         return None;
     }
     if let Some(projection) = &scan.projection {

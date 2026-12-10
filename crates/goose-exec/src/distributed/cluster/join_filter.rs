@@ -198,27 +198,30 @@ pub(super) fn applied_scan_rows<'a>(
         .reduce(f64::min)
 }
 
+/// Rows passing the most selective scan membership.
 fn filtered_scan_rows(
     spec: &TableScanSpec,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
 ) -> Option<f64> {
-    let set = spec.key_set.as_ref()?;
     let source = catalog.get(&spec.table_name)?;
-    let domain = source
-        .estimated_distinct_count(&spec.schema.fields.get(set.slot)?.name)?
-        .max(1);
-    let occupied: u64 = set.words.iter().map(|w| u64::from(w.count_ones())).sum();
-    let bits = set.words.len().checked_mul(64)? as u64;
-    let mut fraction = occupied as f64 / domain as f64;
-    if set.max.abs_diff(set.base) >= bits {
-        fraction = fraction.max(occupied as f64 / bits.max(1) as f64);
-    }
-    Some(
-        source
-            .estimated_row_count()
-            .map(goose_ir::stats::Estimate::costing_value)? as f64
-            * fraction.min(1.),
-    )
+    let rows = source
+        .estimated_row_count()
+        .map(goose_ir::stats::Estimate::costing_value)? as f64;
+    spec.key_sets
+        .iter()
+        .filter_map(|set| {
+            let domain = source
+                .estimated_distinct_count(&spec.schema.fields.get(set.slot)?.name)?
+                .max(1);
+            let occupied: u64 = set.words.iter().map(|w| u64::from(w.count_ones())).sum();
+            let bits = set.words.len().checked_mul(64)? as u64;
+            let mut fraction = occupied as f64 / domain as f64;
+            if set.is_bloom || set.max.abs_diff(set.base) >= bits {
+                fraction = fraction.max(occupied as f64 / bits.max(1) as f64);
+            }
+            Some(rows * fraction.min(1.))
+        })
+        .reduce(f64::min)
 }
 
 /// A completed exchange can prune a grouped peer before its partial aggregate.
@@ -518,7 +521,7 @@ pub(super) struct ScanDomain {
     min: i64,
     max: i64,
     mask: u64,
-    set: Option<Box<goose_ir::ScanKeySet>>,
+    set: Option<goose_ir::ScanKeySet>,
 }
 
 impl From<KeyRange> for ScanDomain {
@@ -532,41 +535,92 @@ impl From<KeyRange> for ScanDomain {
     }
 }
 
+/// Bloom probes per key (`BloomFilter::insert_block_hash`).
+const BLOOM_PROBES: f64 = 3.0;
+/// A Bloom holding at least this fraction of the target column's distinct values
+/// rejects too few rows to pay for its per-row probe.
+const USELESS_BLOOM_KEY_FRACTION: f64 = 0.85;
+
+/// Estimated fraction of target rows a membership passes, and whether it is worth
+/// probing. `target_ndv` is the distinct count of the scanned column, when known.
+fn pass_rate(set: &goose_ir::ScanKeySet, target_ndv: Option<u64>) -> (f64, bool) {
+    let ones: u64 = set.words.iter().map(|w| u64::from(w.count_ones())).sum();
+    let bits = (set.words.len() as u64).saturating_mul(64).max(1);
+    let span = set.max.abs_diff(set.base).saturating_add(1);
+    if !(set.is_bloom || span > bits) {
+        return (ones as f64 / span.min(bits) as f64, true);
+    }
+    let p = ones as f64 / bits as f64;
+    let false_positive = p.powi(3);
+    let Some(ndv) = target_ndv.filter(|&n| n > 0) else {
+        return (false_positive, true);
+    };
+    // Expected fill after n distinct inserts is 1 - exp(-k n / m); invert it.
+    let keys = -(bits as f64 / BLOOM_PROBES) * (1.0 - p).max(1e-9).ln();
+    let ndv = ndv as f64;
+    (
+        (keys / ndv).min(1.0).max(false_positive),
+        keys < USELESS_BLOOM_KEY_FRACTION * ndv,
+    )
+}
+
 impl ScanDomain {
-    pub(super) fn attach_kind(&self, spec: &mut TableScanSpec, slot: usize, kind: FilterKind) {
+    pub(super) fn attach_kind(
+        &self,
+        spec: &mut TableScanSpec,
+        slot: usize,
+        kind: FilterKind,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+    ) {
         match kind {
-            FilterKind::Equality => self.attach(spec, slot),
+            FilterKind::Equality => self.attach(spec, slot, catalog),
             FilterKind::RangeBound(op) => {
                 apply_range_bound(spec, slot, op, self.min, self.max, self.mask);
             }
         }
     }
 
-    pub(super) fn attach(&self, spec: &mut TableScanSpec, slot: usize) {
+    /// Every published range remains conjunctive. A scan keeps at most one
+    /// membership per column, the most selective on a collision, and the most
+    /// selective ones within the exchange key and word limits.
+    pub(super) fn attach(
+        &self,
+        spec: &mut TableScanSpec,
+        slot: usize,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+    ) {
         apply(spec, slot, self.min, self.max, self.mask);
-        if let Some(set) = &self.set {
-            // Every published range remains conjunctive. A scan has one dense
-            // membership slot; keep the sparser observed bitmap on a collision.
-            fn occupancy(set: &goose_ir::ScanKeySet) -> f64 {
-                let occupied: u64 = set.words.iter().map(|w| u64::from(w.count_ones())).sum();
-                let domain = set
-                    .max
-                    .abs_diff(set.base)
-                    .saturating_add(1)
-                    .min(set.words.len() as u64 * 64);
-                occupied as f64 / domain.max(1) as f64
-            }
-            if spec
-                .key_set
-                .as_ref()
-                .is_some_and(|old| occupancy(old) < occupancy(set))
-            {
-                return;
-            }
-            let mut mapped = set.clone();
-            mapped.slot = slot;
-            spec.key_set = Some(mapped);
+        let Some(set) = &self.set else {
+            return;
+        };
+        let source = catalog.get(&spec.table_name);
+        let rate = |set: &goose_ir::ScanKeySet| {
+            let ndv = source.and_then(|source| {
+                source.estimated_distinct_count(&spec.schema.field(set.slot).name)
+            });
+            pass_rate(set, ndv)
+        };
+        let mut mapped = set.clone();
+        mapped.slot = slot;
+        let (new_rate, useful) = rate(&mapped);
+        if !useful {
+            return;
         }
+        let mut sets = std::mem::take(&mut spec.key_sets);
+        match sets.iter_mut().find(|old| old.slot == slot) {
+            Some(old) if rate(old).0 <= new_rate => {}
+            Some(old) => *old = mapped,
+            None => sets.push(mapped),
+        }
+        let words =
+            |sets: &[goose_ir::ScanKeySet]| -> usize { sets.iter().map(|s| s.words.len()).sum() };
+        while sets.len() > KeyRange::MAX_FILTER_KEYS || words(&sets) > KeyRange::MAX_WORDS {
+            let worst = (0..sets.len())
+                .max_by(|&a, &b| rate(&sets[a]).0.total_cmp(&rate(&sets[b]).0))
+                .expect("over a limit implies a membership");
+            sets.swap_remove(worst);
+        }
+        spec.key_sets = sets;
     }
 }
 
@@ -863,6 +917,87 @@ mod tests {
         assert_eq!(key_source_exchange(&ordered, 1), None);
     }
 
+    fn int_schema(names: &[&str]) -> goose_ir::Schema {
+        goose_ir::Schema::new(
+            names
+                .iter()
+                .map(|n| goose_ir::Field::new(*n, DataType::Int64, true))
+                .collect(),
+        )
+    }
+
+    /// A table that reports per-column distinct counts and no rows.
+    struct DistinctCounts {
+        inner: goose_vector::MemoryTableSource,
+        ndv: HashMap<&'static str, u64>,
+    }
+
+    impl TableSource for DistinctCounts {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn schema(&self) -> &goose_ir::Schema {
+            self.inner.schema()
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            self.inner.estimated_size_bytes()
+        }
+        fn estimated_distinct_count(&self, column: &str) -> Option<u64> {
+            self.ndv.get(column).copied()
+        }
+        fn plan_morsels(
+            &self,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            size: usize,
+        ) -> exn::Result<
+            (Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats),
+            goose_vector::IoError,
+        > {
+            self.inner.plan_morsels(projection, filters, size)
+        }
+        fn read_morsel(
+            &self,
+            morsel: &goose_vector::IoMorsel,
+            size: usize,
+        ) -> exn::Result<Vec<goose_vector::RowVector>, goose_vector::IoError> {
+            self.inner.read_morsel(morsel, size)
+        }
+    }
+
+    fn catalog_with(
+        table: &str,
+        schema: &goose_ir::Schema,
+        ndv: &[(&'static str, u64)],
+    ) -> HashMap<String, Arc<dyn TableSource>> {
+        let source = DistinctCounts {
+            inner: goose_vector::MemoryTableSource::new(table, schema.clone(), vec![]),
+            ndv: ndv.iter().copied().collect(),
+        };
+        HashMap::from([(table.to_owned(), Arc::new(source) as Arc<dyn TableSource>)])
+    }
+
+    /// A Bloom summary of `keys` in a ring of `words`, as a shared producer Bloom.
+    fn bloom_domain(words: usize, keys: impl Iterator<Item = i64>) -> ScanDomain {
+        let mut range = KeyRange {
+            words: vec![0; words],
+            is_bloom: true,
+            ..Default::default()
+        };
+        keys.for_each(|k| range.insert(k, None));
+        let domain = ScanDomain::from(range);
+        assert!(domain.set.as_ref().is_some_and(|set| set.is_bloom));
+        domain
+    }
+
+    fn occupancy(set: &goose_ir::ScanKeySet) -> f64 {
+        let ones: u64 = set.words.iter().map(|w| u64::from(w.count_ones())).sum();
+        ones as f64 / (set.words.len() * 64) as f64
+    }
+
     #[test]
     fn colliding_memberships_keep_the_sparser_observed_domain_in_both_orders() {
         let mut sparse = KeyRange {
@@ -878,21 +1013,141 @@ mod tests {
         }
         let domains = [ScanDomain::from(sparse), ScanDomain::from(dense)];
         assert!(domains.iter().all(|d| d.set.is_some()));
-        let schema = goose_ir::Schema::new(
-            ["a", "b"]
-                .into_iter()
-                .map(|n| goose_ir::Field::new(n, DataType::Int64, true))
-                .collect(),
-        );
+        let schema = int_schema(&["a", "b"]);
+        let none = HashMap::new();
         for order in [[0, 1], [1, 0]] {
+            // Different columns keep one membership each.
             let mut spec = TableScanSpec::new("t", schema.clone());
             for i in order {
-                domains[i].attach(&mut spec, i);
+                domains[i].attach(&mut spec, i, &none);
             }
-            assert_eq!(spec.key_set.unwrap().slot, 0);
+            let mut slots: Vec<_> = spec.key_sets.iter().map(|set| set.slot).collect();
+            slots.sort_unstable();
+            assert_eq!(slots, [0, 1]);
             assert!(spec.filters.iter().any(|f| f.to_string().contains("a")));
             assert!(spec.filters.iter().any(|f| f.to_string().contains("b")));
+            // One column keeps the sparser membership.
+            let mut spec = TableScanSpec::new("t", schema.clone());
+            for i in order {
+                domains[i].attach(&mut spec, 1, &none);
+            }
+            assert_eq!(spec.key_sets.len(), 1);
+            assert_eq!(spec.key_sets[0].slot, 1);
+            assert_eq!(
+                spec.key_sets[0].words,
+                domains[0].set.as_ref().unwrap().words
+            );
         }
+    }
+
+    #[test]
+    fn a_selective_bloom_survives_an_unselective_one_on_another_key() {
+        // A filtered dimension keeps 5% of a 2M-value part key, while its supplier
+        // key covers 90% of a 10K-value domain in a sparser ring.
+        let schema = int_schema(&["partkey", "suppkey"]);
+        let catalog = catalog_with(
+            "lineitem",
+            &schema,
+            &[("partkey", 2_000_000), ("suppkey", 10_000)],
+        );
+        let part = bloom_domain(1 << 14, (0..100_000).map(|i| i * 20 + 3));
+        let supp = bloom_domain(1 << 12, (0..9_000).map(|i| i + 1));
+        let (part_set, supp_set) = (part.set.as_ref().unwrap(), supp.set.as_ref().unwrap());
+        // Raw occupancy alone would prefer the unselective supplier membership.
+        assert!(occupancy(supp_set) < occupancy(part_set));
+        let (part_rate, part_useful) = pass_rate(part_set, Some(2_000_000));
+        let (supp_rate, supp_useful) = pass_rate(supp_set, Some(10_000));
+        assert!(part_useful && part_rate < 0.06, "{part_rate}");
+        assert!(!supp_useful && supp_rate > 0.85, "{supp_rate}");
+        for first_part in [true, false] {
+            let mut spec = TableScanSpec::new("lineitem", schema.clone());
+            let order = if first_part {
+                [(&part, 0), (&supp, 1)]
+            } else {
+                [(&supp, 1), (&part, 0)]
+            };
+            for (domain, slot) in order {
+                domain.attach(&mut spec, slot, &catalog);
+            }
+            assert_eq!(spec.key_sets.len(), 1);
+            assert_eq!(spec.key_sets[0].slot, 0);
+            assert_eq!(spec.key_sets[0].words, part_set.words);
+            // Both committed ranges still apply.
+            assert!(spec
+                .filters
+                .iter()
+                .any(|f| f.to_string().contains("partkey")));
+            assert!(spec
+                .filters
+                .iter()
+                .any(|f| f.to_string().contains("suppkey")));
+        }
+    }
+
+    #[test]
+    fn selective_blooms_on_two_columns_both_filter_the_scan() {
+        let schema = int_schema(&["a", "b"]);
+        let catalog = catalog_with("t", &schema, &[("a", 1_000_000), ("b", 1_000_000)]);
+        let a = bloom_domain(1 << 13, (0..20_000).map(|i| i * 50));
+        let b = bloom_domain(1 << 13, (0..20_000).map(|i| i * 50 + 25));
+        let mut spec = TableScanSpec::new("t", schema.clone());
+        a.attach(&mut spec, 0, &catalog);
+        b.attach(&mut spec, 1, &catalog);
+        assert_eq!(spec.key_sets.len(), 2);
+        let filters: Vec<_> = spec
+            .key_sets
+            .iter()
+            .map(|set| {
+                (
+                    set.slot,
+                    goose_vector::RuntimeFilter::from_exchange_keys(schema.field(set.slot), set),
+                )
+            })
+            .collect();
+        // Rows matching both keys, either key alone, or neither.
+        let rows: [(i64, i64); 4] = [(500, 525), (500, 7), (11, 525), (13, 17)];
+        let column = |pick: fn(&(i64, i64)) -> i64| {
+            goose_vector::Vector::from_scalars(
+                &DataType::Int64,
+                &rows
+                    .iter()
+                    .map(|r| ScalarValue::Int64(pick(r)))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let columns = [column(|r| r.0), column(|r| r.1)];
+        let mut selection = None;
+        for (slot, rf) in &filters {
+            selection = Some(rf.eval_on_vector(&columns[*slot], selection.as_ref()));
+        }
+        let selection = selection.unwrap();
+        assert_eq!(selection.active_count(), 1);
+        assert!(selection.iter_selected().eq([0]));
+    }
+
+    #[test]
+    fn scan_memberships_keep_the_most_selective_within_the_key_limit() {
+        let names: Vec<String> = (0..=KeyRange::MAX_FILTER_KEYS)
+            .map(|i| format!("c{i}"))
+            .collect();
+        let schema = int_schema(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let none = HashMap::new();
+        let mut spec = TableScanSpec::new("t", schema);
+        // Column i keeps i + 1 of every 64 values; the last is the densest.
+        for slot in 0..=KeyRange::MAX_FILTER_KEYS {
+            let mut range = KeyRange {
+                words: vec![0; 16],
+                ..Default::default()
+            };
+            (0..1_024)
+                .filter(|k| k % 64 <= slot as i64)
+                .for_each(|k| range.insert(k, None));
+            ScanDomain::from(range).attach(&mut spec, slot, &none);
+        }
+        let mut slots: Vec<_> = spec.key_sets.iter().map(|set| set.slot).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, (0..KeyRange::MAX_FILTER_KEYS).collect::<Vec<_>>());
     }
 
     #[test]
@@ -900,7 +1155,7 @@ mod tests {
         let summarize = |keys: &[i64], admitted: bool| {
             let mut range = KeyRange::default();
             if admitted {
-                range.words = vec![0; KeyRange::MAX_WORDS];
+                range.words = vec![0; 1 << 12];
             }
             for &x in keys {
                 range.insert(x, None);
@@ -1043,6 +1298,7 @@ mod tests {
             Field::new("q32", DataType::Int32, true),
             Field::new("q64", DataType::Int64, true),
         ]);
+        let none = HashMap::new();
         let domain_of = |vals: &[i64]| {
             let mut r = KeyRange::default();
             for &v in vals {
@@ -1053,12 +1309,17 @@ mod tests {
 
         // Empty / all-NULL build -> lit(false).
         let mut spec = TableScanSpec::new("inv", schema.clone());
-        domain_of(&[]).attach_kind(&mut spec, 0, FilterKind::RangeBound(BinaryOp::Lt));
+        domain_of(&[]).attach_kind(&mut spec, 0, FilterKind::RangeBound(BinaryOp::Lt), &none);
         assert_eq!(spec.filters, vec![lit(false)]);
 
         // Int32 probe `< max(100i64)` -> `q32 <= 99i32`.
         let mut spec = TableScanSpec::new("inv", schema.clone());
-        domain_of(&[10, 100]).attach_kind(&mut spec, 0, FilterKind::RangeBound(BinaryOp::Lt));
+        domain_of(&[10, 100]).attach_kind(
+            &mut spec,
+            0,
+            FilterKind::RangeBound(BinaryOp::Lt),
+            &none,
+        );
         assert_eq!(
             spec.filters,
             vec![binary(
@@ -1074,6 +1335,7 @@ mod tests {
             &mut spec,
             0,
             FilterKind::RangeBound(BinaryOp::Lt),
+            &none,
         );
         assert_eq!(spec.filters, vec![lit(false)]);
 
@@ -1083,17 +1345,28 @@ mod tests {
             &mut spec,
             0,
             FilterKind::RangeBound(BinaryOp::Lt),
+            &none,
         );
         assert!(spec.filters.is_empty());
 
         // Int64 probe `> i64::MAX` -> impossible -> lit(false) without overflow.
         let mut spec = TableScanSpec::new("inv", schema.clone());
-        domain_of(&[i64::MAX]).attach_kind(&mut spec, 1, FilterKind::RangeBound(BinaryOp::Gt));
+        domain_of(&[i64::MAX]).attach_kind(
+            &mut spec,
+            1,
+            FilterKind::RangeBound(BinaryOp::Gt),
+            &none,
+        );
         assert_eq!(spec.filters, vec![lit(false)]);
 
         // Int64 probe `>= i64::MIN` -> tautology -> no filter added.
         let mut spec = TableScanSpec::new("inv", schema.clone());
-        domain_of(&[i64::MIN]).attach_kind(&mut spec, 1, FilterKind::RangeBound(BinaryOp::GtEq));
+        domain_of(&[i64::MIN]).attach_kind(
+            &mut spec,
+            1,
+            FilterKind::RangeBound(BinaryOp::GtEq),
+            &none,
+        );
         assert!(spec.filters.is_empty());
     }
 }

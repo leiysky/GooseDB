@@ -887,7 +887,7 @@ fn extract_witness_scan<'a>(
     let PhysicalPlan::Scan { spec } = plan else {
         return None;
     };
-    if spec.limit.is_some() || spec.key_set.is_some() {
+    if spec.limit.is_some() || !spec.key_sets.is_empty() {
         return None;
     }
     for f in &spec.filters {
@@ -1128,7 +1128,7 @@ fn match_stacked_witness<'a>(
     let mut fused_table_spec = base_spec.clone();
     fused_table_spec.projection = Some(proj_cols);
     fused_table_spec.filters = shared_filters;
-    fused_table_spec.key_set = None;
+    fused_table_spec.key_sets.clear();
     fused_table_spec.limit = None;
     let cond_pred = cond_preds.into_iter().reduce(goose_ir::Expr::and);
     let mut fused_scan = PhysicalPlan::Scan {

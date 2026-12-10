@@ -343,26 +343,33 @@ impl RuntimeFilter {
         }
     }
 
-    /// Narrow exchange summaries encode exact offsets. Wide summaries store a
-    /// fixed-size blocked Bloom in the same words, shared across scan readers.
+    /// Narrow exchange summaries encode exact offsets. Bloom summaries, explicit or
+    /// wider than their ring, store a fixed-size blocked Bloom in the same words,
+    /// shared across scan readers.
     pub fn from_exchange_keys(field: &goose_ir::Field, set: &goose_ir::ScanKeySet) -> Self {
         let span = set.max.abs_diff(set.base);
         let capacity = set.words.len() as u64 * 64;
+        let is_bloom = set.is_bloom || span >= capacity;
         let occupied: u64 = set.words.iter().map(|w| u64::from(w.count_ones())).sum();
-        let density = occupied as f64 / span.saturating_add(1).min(capacity) as f64;
+        let domain = if is_bloom {
+            capacity
+        } else {
+            span.saturating_add(1).min(capacity)
+        };
+        let density = occupied as f64 / domain.max(1) as f64;
         let ty = if field.data_type == DataType::Int32 {
             &DataType::Int32
         } else {
             &DataType::Int64
         };
-        let (bitset, sel) = if span >= capacity {
+        let (bitset, sel) = if is_bloom {
             (None, density.powi(3))
         } else {
             (Some(set.words.clone().into()), density)
         };
         let mut rf = Self::from_int_domain(&field.name, ty, set.base, set.max, bitset, sel)
             .expect("exchange key bounds fit target width");
-        if span >= capacity {
+        if is_bloom {
             if let RuntimeFilterKind::Int32 { bloom, .. } | RuntimeFilterKind::Int64 { bloom, .. } =
                 &mut rf.kind
             {

@@ -119,14 +119,14 @@ Each attempt writes one immutable data segment, with a hash prefix in its name. 
 
 ## Cross-stage filters
 
-A join in one stage can send a key filter to a scan in another stage, in either direction. The filter is a `KeyRange`: either an exact window over the occupied key span, or a Bloom filter. The Bloom filter's size is a power of two, chosen from the estimated key count and the memory headroom, up to 2 MiB.
+A join in one stage can send a key filter to a scan in another stage, in either direction. The filter is a `KeyRange`: either an exact window over the occupied key span, or a Bloom filter. Its size is a power of two, chosen from the estimated key count (capped by the key's distinct count) and the memory headroom, up to 128 MiB. A filter larger than 128 KiB is one Bloom filter shared by all drivers of a producer; a producer that observes only a few keys still reports them as an exact window. A smaller filter is kept by each driver as an exact window until the observed key span outgrows it.
 
 The edge is conditional: it is used only when it is expected to pay off.
 
 - If observed filters turn out not to be selective, a right-side build falls back to running without them.
 - Selective keys are traced across stages through grouped probes and merge projections.
 - A completed semi-join filter is priced before it is used.
-- On contested probe scans, a sparser key set (`key_set`) is retained.
+- A probe scan keeps at most one key set per column (`key_sets`), the more selective one when two filters target the same column. A Bloom filter expected to hold most of the scanned column's distinct values is not attached; its key range still applies.
 
 ## Adaptive execution
 

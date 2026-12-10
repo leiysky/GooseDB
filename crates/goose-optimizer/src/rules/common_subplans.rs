@@ -149,7 +149,7 @@ fn filtered_scan(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>, Vec<Expr>)
     let LogicalPlan::TableScan(scan) = input.as_ref() else {
         return None;
     };
-    if scan.limit.is_some() || scan.key_set.is_some() {
+    if scan.limit.is_some() || !scan.key_sets.is_empty() {
         return None;
     }
     let schema = input.schema();

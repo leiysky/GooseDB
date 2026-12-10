@@ -117,12 +117,14 @@ pub struct BucketStat {
 }
 
 /// Mergeable statistics for an ordinary signed integer equality key. The fixed mask
-/// is an exact set when the total range spans at most 64 values.
+/// is an exact set when the total range spans at most 64 values. The words hold an
+/// exact ring while the observed range fits it, and a blocked Bloom once `is_bloom`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRange {
     pub min: i64,
     pub max: i64,
     pub mask: u64,
+    pub(crate) is_bloom: bool,
     pub(crate) words: Vec<u64>,
 }
 
@@ -132,6 +134,7 @@ impl Default for KeyRange {
             min: i64::MAX,
             max: i64::MIN,
             mask: 0,
+            is_bloom: false,
             words: Vec::new(),
         }
     }
@@ -141,14 +144,15 @@ impl KeyRange {
     /// Maximum number of cross-stage filter columns summarized per exchange.
     pub(crate) const MAX_FILTER_KEYS: usize = 8;
     /// A producer and its consumers agree on one bounded power-of-two word count.
-    /// 1M 64-bit words (8 MiB, 67M bits) keeps large multi-million-key selective
-    /// builds well below the 75% Bloom saturation cutoff while smaller builds
-    /// still size proportionally via `capacity()`.
-    pub(crate) const MAX_WORDS: usize = 1 << 20;
+    /// 16M 64-bit words (128 MiB, 1G bits) keep a Bloom over ~268M distinct keys at
+    /// 16 bits per key, below the 75% saturation cutoff, and fit one 256 MiB frame.
+    /// Smaller builds still size proportionally via `capacity()`.
+    pub(crate) const MAX_WORDS: usize = 1 << 24;
+    /// Power-of-two word count for `rows` distinct keys, at most `MAX_WORDS`.
     pub(crate) fn capacity(rows: Option<f64>) -> usize {
         rows.map_or(4096, |n| {
-            let keys = (n.ceil() as usize).min(Self::MAX_WORDS * 4);
-            goose_vector::BloomFilter::estimated_bytes(keys) / 8
+            let keys = (n.max(0.).ceil() as usize).min(Self::MAX_WORDS * 4);
+            (goose_vector::BloomFilter::estimated_bytes(keys) / 8).min(Self::MAX_WORDS)
         })
     }
 
@@ -160,9 +164,51 @@ impl KeyRange {
         goose_vector::BloomFilter::insert_block_hash(words, goose_ir::hash::hash_u64(value as u64));
     }
 
+    /// Concurrent `hash_value` into a Bloom ring shared by a producer's drivers.
+    pub(crate) fn insert_shared(words: &[std::sync::atomic::AtomicU64], value: i64) {
+        goose_vector::BloomFilter::insert_block_hash_atomic(
+            words,
+            goose_ir::hash::hash_u64(value as u64),
+        );
+    }
+
+    /// Summary of keys a producer inserted with `insert_shared`. When it also kept
+    /// every observed key and their span fits the ring, they replay exactly.
+    pub(crate) fn from_shared(
+        min: i64,
+        max: i64,
+        mask: u64,
+        mut words: Vec<u64>,
+        observed: Option<Vec<i64>>,
+    ) -> Self {
+        if let Some(keys) = observed.filter(|_| Self::word_count(min, max) <= words.len() as u64) {
+            words.fill(0);
+            let mut exact = Self {
+                words,
+                ..Self::default()
+            };
+            // Every key lies in `min..=max`, so the ring never needs conversion.
+            keys.into_iter().for_each(|key| exact.insert(key, None));
+            debug_assert_eq!((exact.min, exact.max, exact.mask), (min, max, mask));
+            return exact;
+        }
+        Self {
+            min,
+            max,
+            mask,
+            is_bloom: true,
+            words,
+        }
+    }
+
     // Convert once, while the exact ring still uniquely identifies every key.
     fn promote(&mut self, pool: Option<&std::sync::Arc<MemoryPool>>) {
-        if self.mask == 0 || self.words.is_empty() || self.wide(self.min, self.max) {
+        if self.is_bloom || self.mask == 0 || self.words.is_empty() {
+            return;
+        }
+        if self.wide(self.min, self.max) {
+            // An exact ring is never wider than its capacity. Treat it as already hashed.
+            self.is_bloom = true;
             return;
         }
         let capacity = self.words.len();
@@ -182,6 +228,7 @@ impl KeyRange {
                 bits &= bits - 1;
             }
         }
+        self.is_bloom = true;
     }
 
     pub(crate) fn insert(&mut self, value: i64, pool: Option<&std::sync::Arc<MemoryPool>>) {
@@ -196,7 +243,7 @@ impl KeyRange {
         self.mask |= 1 << (value as u64 & 63);
         let capacity = self.words.len();
         if capacity != 0 {
-            if self.wide(self.min, self.max) {
+            if self.is_bloom || self.wide(self.min, self.max) {
                 Self::hash_value(&mut self.words, value);
             } else {
                 self.words[(value as u64 as usize / 64) & (capacity - 1)] |=
@@ -211,12 +258,12 @@ impl KeyRange {
 
     // An exact ring only uses the words between its extrema, including wraparound.
     // Bloom uses the full ring in its original order, independent of the observed minimum.
-    fn wire_span(min: i64, max: i64, mask: u64, capacity: usize) -> (usize, usize) {
+    fn wire_span(min: i64, max: i64, mask: u64, capacity: usize, is_bloom: bool) -> (usize, usize) {
         if capacity == 0 || mask == 0 {
             return (0, 0);
         }
         let span = Self::word_count(min, max);
-        if span > capacity as u64 {
+        if is_bloom || span > capacity as u64 {
             (0, capacity)
         } else {
             (min.div_euclid(64) as usize & (capacity - 1), span as usize)
@@ -237,7 +284,7 @@ impl KeyRange {
             self.words = Vec::new();
             other.words = Vec::new();
         }
-        if !self.words.is_empty() && self.wide(min, max) {
+        if !self.words.is_empty() && (self.is_bloom || other.is_bloom || self.wide(min, max)) {
             self.promote(pool);
             other.promote(pool);
         }
@@ -248,25 +295,31 @@ impl KeyRange {
             for (a, b) in self.words.iter_mut().zip(other.words) {
                 *a |= b;
             }
+            self.is_bloom |= other.is_bloom;
         } else {
             self.words = Vec::new();
         }
     }
 
-    pub(crate) fn into_scan_set(mut self, slot: usize) -> Option<Box<goose_ir::ScanKeySet>> {
+    pub(crate) fn into_scan_set(mut self, slot: usize) -> Option<goose_ir::ScanKeySet> {
         if self.words.is_empty() || self.max.abs_diff(self.min) < 64 {
             return None;
         }
         let base = self.min & !63;
         let capacity = self.words.len();
-        let len = Self::word_count(base, self.max).min(capacity as u64) as usize;
-        let bloom = self.wide(self.min, self.max);
+        let bloom = self.is_bloom || self.wide(self.min, self.max);
+        // A Bloom ring is addressed by hash, so every word stays in place.
+        let len = if bloom {
+            capacity
+        } else {
+            Self::word_count(base, self.max).min(capacity as u64) as usize
+        };
         if !bloom {
             self.words
                 .rotate_left((base as u64 as usize / 64) & (capacity - 1));
+            self.words.truncate(len);
+            self.words.shrink_to_fit();
         }
-        self.words.truncate(len);
-        self.words.shrink_to_fit();
         let distinct: u64 = self.words.iter().map(|w| u64::from(w.count_ones())).sum();
         // A near-dense membership adds per-row work with little rejection.
         (if bloom {
@@ -274,13 +327,12 @@ impl KeyRange {
         } else {
             distinct * 2 <= self.max.abs_diff(self.min).saturating_add(1)
         })
-        .then(|| {
-            Box::new(goose_ir::ScanKeySet {
-                base,
-                max: self.max,
-                slot,
-                words: std::sync::Arc::new(self.words),
-            })
+        .then(|| goose_ir::ScanKeySet {
+            base,
+            max: self.max,
+            slot,
+            is_bloom: bloom,
+            words: std::sync::Arc::new(self.words),
         })
     }
 }
@@ -879,10 +931,12 @@ fn write_bucket_stats(w: &mut BufWriter, stats: &[BucketStat]) {
             w.i64(key.min);
             w.i64(key.max);
             w.u64(key.mask);
+            w.bool(key.is_bloom);
             // An empty range carries no membership words; its ring is never consulted.
             let capacity = if key.mask == 0 { 0 } else { key.words.len() };
             w.u32(capacity as u32);
-            let (start, count) = KeyRange::wire_span(key.min, key.max, key.mask, capacity);
+            let (start, count) =
+                KeyRange::wire_span(key.min, key.max, key.mask, capacity, key.is_bloom);
             for i in 0..count {
                 w.u64(key.words[(start + i) & (capacity - 1)]);
             }
@@ -894,8 +948,10 @@ fn write_bucket_stats(w: &mut BufWriter, stats: &[BucketStat]) {
     });
 }
 
+/// Membership words may exceed the generic collection item limit, up to `MAX_WORDS`,
+/// but never the encoded input that remains.
 pub(super) fn read_key_words(r: &mut BufReader<'_>) -> exn::Result<Vec<u64>, DistributedError> {
-    let n = r.collection_len()?;
+    let n = r.u32()? as usize;
     if n > KeyRange::MAX_WORDS || n > r.remaining() / 8 {
         return Err(DistributedError::data_corruption("Invalid integer membership length").into());
     }
@@ -928,6 +984,7 @@ fn read_bucket_stats(r: &mut BufReader<'_>) -> exn::Result<Vec<BucketStat>, Dist
             let min = r.i64()?;
             let max = r.i64()?;
             let mask = r.u64()?;
+            let is_bloom = r.bool()?;
             let capacity = r.u32()? as usize;
             if (mask != 0 && min > max)
                 || capacity > KeyRange::MAX_WORDS
@@ -946,6 +1003,7 @@ fn read_bucket_stats(r: &mut BufReader<'_>) -> exn::Result<Vec<BucketStat>, Dist
                         min,
                         max,
                         mask,
+                        is_bloom,
                         words: Vec::new(),
                     },
                 ));
@@ -958,7 +1016,7 @@ fn read_bucket_stats(r: &mut BufReader<'_>) -> exn::Result<Vec<BucketStat>, Dist
                 )
                 .into());
             }
-            let (start, count) = KeyRange::wire_span(min, max, mask, capacity);
+            let (start, count) = KeyRange::wire_span(min, max, mask, capacity, is_bloom);
             if count > r.remaining() / 8 {
                 return Err(
                     DistributedError::data_corruption("Truncated integer membership").into(),
@@ -974,6 +1032,7 @@ fn read_bucket_stats(r: &mut BufReader<'_>) -> exn::Result<Vec<BucketStat>, Dist
                     min,
                     max,
                     mask,
+                    is_bloom,
                     words,
                 },
             ));

@@ -72,7 +72,7 @@ fn heterogeneous_parquet_workers_enumerate_identical_splits() {
             schema,
             projection: None,
             filters: vec![],
-            key_set: None,
+            key_sets: Vec::new(),
             limit: None,
         },
     };

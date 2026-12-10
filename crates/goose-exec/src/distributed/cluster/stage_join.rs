@@ -401,8 +401,13 @@ pub(super) fn join_edge(
             }
         }
     }
-    if lh && rh {
-        let edge = right_build(right).route(left, env);
+    // The right exchange is cut before the left side, so its committed keys reach
+    // left scans in the same or later stages. A co-partitioned left side has no
+    // top-level exchange to inline, so it only consumes the keys.
+    if rh && (lh || right_can_filter) {
+        let mut build = right_build(right);
+        build.promote &= lh;
+        let edge = build.route(left, env);
         return (edge.promote || !edge.keys.is_empty()).then_some(edge);
     }
     if !matches!(

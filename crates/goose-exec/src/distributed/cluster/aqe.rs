@@ -1016,7 +1016,7 @@ mod tests {
                 projection,
                 filters,
                 limit: None,
-                key_set: None,
+                key_sets: Vec::new(),
             },
         }
     }
@@ -1342,7 +1342,7 @@ mod tests {
                 projection: None,
                 filters: vec![],
                 limit: None,
-                key_set: None,
+                key_sets: Vec::new(),
             },
         };
         let fact_scan = PhysicalPlan::Scan {
@@ -1352,7 +1352,7 @@ mod tests {
                 projection: None,
                 filters: vec![],
                 limit: None,
-                key_set: None,
+                key_sets: Vec::new(),
             },
         };
         let plan = PhysicalPlan::Exchange {
