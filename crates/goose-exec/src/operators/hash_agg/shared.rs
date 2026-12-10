@@ -1674,6 +1674,7 @@ fn probe_i64_pieces_into(
         let Vector::Flat(flat) = &key_vec else {
             unreachable!("I64 StageCol emits FlatVector");
         };
+        tbl.check_group_capacity(flat.len())?;
         gids.clear();
         tbl.probe_integer_batch(flat, None, &[], gids);
         update_accs_from_stage(&mut tbl.accs, gids, part.arg_cols, arg_bufs, true)?;
@@ -1695,6 +1696,7 @@ fn probe_utf8_pieces_into(
         let Vector::Flat(flat) = &key_vec else {
             unreachable!("Utf8 StageCol emits FlatVector");
         };
+        tbl.check_group_capacity(hashes.len())?;
         gids.clear();
         gids.reserve(hashes.len());
         tbl.probe_utf8_batch(flat, &hashes, None, true, headroom, gids);
@@ -1723,6 +1725,7 @@ fn probe_row_pieces_into(
         let readers: Vec<KeyColReader<'_>> =
             resolved.iter().map(ResolvedKeyVec::as_reader).collect();
         let num_rows = part.num_rows;
+        tbl.check_group_capacity(num_rows)?;
         gids.clear();
         gids.reserve(num_rows);
         tbl.keys.prepare_batch_readers(&readers, headroom);

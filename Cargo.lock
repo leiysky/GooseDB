@@ -1397,6 +1397,7 @@ dependencies = [
  "goose-function",
  "goose-io",
  "goose-ir",
+ "goose-optimizer",
  "goose-vector",
  "parking_lot 0.13.0",
  "proptest",

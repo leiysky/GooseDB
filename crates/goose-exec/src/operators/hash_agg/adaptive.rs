@@ -115,6 +115,19 @@ pub(crate) enum AdaptiveState<K: GroupKeyStore> {
 }
 
 impl<K: GroupKeyStore> AdaptiveState<K> {
+    /// Rejects a batch of `rows` before any table could exhaust its group IDs.
+    pub(super) fn check_group_capacity(
+        &self,
+        rows: usize,
+    ) -> exn::Result<(), crate::error::ExecError> {
+        match self {
+            Self::Local { table, .. } => table.check_group_capacity(rows),
+            Self::Partitioned { partitions, .. } => partitions
+                .iter()
+                .try_for_each(|table| table.check_group_capacity(rows)),
+        }
+    }
+
     pub(crate) fn approx_memory_bytes(&self) -> usize {
         self.approx_memory_bytes_dedup(&mut SharedSlabs::default())
     }

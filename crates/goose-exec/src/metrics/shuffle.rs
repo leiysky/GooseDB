@@ -204,8 +204,10 @@ impl ShuffleMetric {
 
 pub type ShuffleCounters = BTreeMap<ShuffleMetric, u64>;
 // Bound both live peer handles and the ClearJob payload. Eight dense edges encode
-// to less than 16 KiB of JSON even with every counter set to u64::MAX.
-pub(crate) const MAX_PEERS: usize = 192;
+// to less than 16 KiB of JSON even with every counter set to u64::MAX. The cap
+// admits an edge to every peer of a 256-worker exchange with headroom for the
+// coordinator and concurrent exchanges.
+pub(crate) const MAX_PEERS: usize = 512;
 const PER_EXCHANGE: usize = 8;
 pub(crate) const HASH_SAMPLE: usize = 256;
 

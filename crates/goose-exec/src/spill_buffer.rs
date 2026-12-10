@@ -1600,4 +1600,60 @@ mod tests {
         let expected: Vec<i64> = (0..(total_batches * rows_per_batch) as i64).collect();
         assert_eq!(sorted, expected);
     }
+
+    #[test]
+    fn sixteen_drivers_pop_and_churn_reservations_within_the_pool_limit() {
+        use std::sync::atomic::AtomicI64;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        const DRIVERS: usize = 16;
+        const BATCHES: usize = 128;
+        const ROWS: usize = 64;
+        const LIMIT: usize = 1 << 20;
+        let pool = MemoryPool::new(LIMIT);
+        let mut buffer = SpillableBatchBuffer::new(
+            Some(pool.clone()),
+            None,
+            OperatorMetrics::new_arc(),
+            "ContendedStream",
+        );
+        for b in 0..BATCHES {
+            buffer.push(batch((b * ROWS) as i64, ROWS)).unwrap();
+        }
+        let stream = buffer.finish().unwrap();
+        assert!(pool.reserved_bytes() > 0);
+
+        let rows = AtomicUsize::new(0);
+        let total = AtomicI64::new(0);
+        let workers = crate::pool::MorselThreadPool::new(DRIVERS);
+        workers.scope(DRIVERS, &|driver| {
+            let mut churn = MemoryReservation::new(Some(pool.clone()), "Churn");
+            while let Some(popped) = stream.next_batch().unwrap() {
+                rows.fetch_add(popped.num_rows, Relaxed);
+                for row in 0..popped.num_rows {
+                    let ScalarValue::Int64(v) = popped.column(0).get_scalar(row) else {
+                        panic!("expected an Int64 row");
+                    };
+                    total.fetch_add(v, Relaxed);
+                }
+                // Sixteen drivers together request more than the remaining headroom.
+                for step in 1..=8 {
+                    let bytes = step * 1024 * (driver + 1);
+                    if churn.try_grow(bytes).is_ok() {
+                        churn.shrink(bytes);
+                    }
+                }
+            }
+            assert_eq!(churn.bytes(), 0);
+        });
+
+        let n = BATCHES * ROWS;
+        assert_eq!(rows.into_inner(), n);
+        assert_eq!(total.into_inner(), (n * (n - 1) / 2) as i64);
+        assert!(stream.next_batch().unwrap().is_none());
+        drop(stream);
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert!(pool.peak_bytes() <= LIMIT);
+    }
 }

@@ -1146,6 +1146,7 @@ impl HashAggExec {
         num_rows: usize,
         values_in: &IngestValues,
     ) -> exn::Result<(), ExecError> {
+        adaptive.check_group_capacity(active_n)?;
         let flat_holder;
         let flat = match key_vec {
             Vector::Flat(f) => f,
@@ -1206,6 +1207,7 @@ impl HashAggExec {
         num_rows: usize,
         values_in: &IngestValues,
     ) -> exn::Result<(), ExecError> {
+        adaptive.check_group_capacity(active_n)?;
         let large_slab_headroom = super::table::StringArena::headroom(self.memory_pool.as_deref());
         if let (
             Vector::Dictionary(dict),
@@ -1380,6 +1382,7 @@ impl HashAggExec {
         } else {
             active_indices.len()
         };
+        adaptive.check_group_capacity(active_n)?;
         if let AdaptiveState::Local {
             table,
             gids_buf,

@@ -979,6 +979,40 @@ pub(crate) trait GroupKeyStore: Send + Sync + Sized {
     fn allocated_key_bytes(&self, slabs: &mut SharedSlabs) -> usize;
 }
 
+/// Slot entries hold `u32` group IDs and `u32::MAX` marks an empty slot, so one
+/// table assigns at most `u32::MAX` groups (IDs `0..u32::MAX`).
+pub(crate) const MAX_GROUPS: usize = u32::MAX as usize;
+
+/// Rejects a batch that could assign the empty-slot sentinel as a group ID.
+/// `additional` is an upper bound on the groups the batch can insert.
+pub(crate) fn check_group_capacity(
+    num_groups: usize,
+    additional: usize,
+) -> exn::Result<(), crate::error::ExecError> {
+    if num_groups.saturating_add(additional) > MAX_GROUPS {
+        exn::bail!(crate::error::ExecError::new(
+            goose_ir::ErrorCode::QuotaExceeded,
+            format!(
+                "Hash aggregation table holds {num_groups} groups; {additional} more would exceed \
+                 the per-table limit of {MAX_GROUPS}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Assigns the next dense group ID. Fallible batch entry points call
+/// [`check_group_capacity`] first, so this never reaches the empty-slot sentinel.
+#[inline(always)]
+fn next_group_id(num_groups: &mut usize) -> u32 {
+    let gid = u32::try_from(*num_groups)
+        .ok()
+        .filter(|&gid| gid != u32::MAX)
+        .expect("group capacity is checked before insertion");
+    *num_groups += 1;
+    gid
+}
+
 pub(crate) struct AggHashTable<K: GroupKeyStore> {
     pub(super) slots: Vec<u32>,
     pub(super) hashes: Vec<u64>,
@@ -1036,6 +1070,14 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         self.num_groups - usize::from(self.keys.null_group().is_some())
     }
 
+    /// See [`check_group_capacity`].
+    pub(super) fn check_group_capacity(
+        &self,
+        additional: usize,
+    ) -> exn::Result<(), crate::error::ExecError> {
+        check_group_capacity(self.num_groups, additional)
+    }
+
     pub(super) fn needs_slots(&self, additional: usize) -> bool {
         (self.indexed_groups() + additional) * 10 >= self.slots.len() * 7
     }
@@ -1049,6 +1091,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         additional: usize,
         charge: &mut crate::memory_pool::MemoryReservation,
     ) -> exn::Result<(), crate::error::ExecError> {
+        self.check_group_capacity(additional)?;
         let target = self.slot_target(additional);
         if target > self.slots.len() {
             self.grow_slots(target, charge)?;
@@ -1128,8 +1171,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                         idx = (idx + 1) & new_mask;
                     }
                 }
-                let gid = self.num_groups as u32;
-                self.num_groups += 1;
+                let gid = next_group_id(&mut self.num_groups);
                 insert_key(&mut self.keys);
                 if K::CACHE_HASH {
                     self.hashes.push(hash);
@@ -1199,6 +1241,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         other: &mut Self,
         retained: &mut crate::memory_pool::MemoryReservation,
     ) -> exn::Result<(), crate::error::ExecError> {
+        self.check_group_capacity(other.num_groups)?;
         let before = self.num_groups;
         let extra = other.num_groups.min(self.num_groups.max(64) / 2);
         let ctx = self
@@ -1538,8 +1581,7 @@ impl GroupKeyStore for I64KeyStore {
         if let Some(gid) = self.null_group {
             return gid;
         }
-        let gid = *num_groups as u32;
-        *num_groups += 1;
+        let gid = next_group_id(num_groups);
         self.keys.push(0);
         accs.push_group();
         self.null_group = Some(gid);
@@ -1813,8 +1855,7 @@ impl GroupKeyStore for Utf8KeyStore {
         if let Some(gid) = self.null_group {
             return gid;
         }
-        let gid = *num_groups as u32;
-        *num_groups += 1;
+        let gid = next_group_id(num_groups);
         self.views.push(StringView::default());
         hashes.push(0);
         accs.push_group();
@@ -2399,11 +2440,10 @@ impl GenericAggTable {
 
     #[inline]
     pub(super) fn insert_group_at(&mut self, slot: usize, hash: u64) -> u32 {
-        let gid = self.num_groups as u32;
+        let gid = next_group_id(&mut self.num_groups);
         self.hashes.push(hash);
         self.accs.push_group();
         self.slots[slot] = gid;
-        self.num_groups += 1;
         gid
     }
 
@@ -2478,5 +2518,26 @@ mod large_slab_tests {
         let unrelated = Arc::new(vec![StringBuffer::Owned(Arc::new(vec![0; size]))]);
         assert!(arena.prepare_shared_input(&unrelated, usize::MAX).is_none());
         assert!(arena.prepare_shared_input(&unrelated, usize::MAX).is_none());
+    }
+}
+
+#[cfg(test)]
+mod group_id_tests {
+    use super::*;
+
+    #[test]
+    fn group_capacity_rejects_the_empty_slot_sentinel_before_insertion() {
+        assert!(check_group_capacity(MAX_GROUPS - 1, 1).is_ok());
+        let error = check_group_capacity(MAX_GROUPS - 1, 2).unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::QuotaExceeded);
+        assert!(check_group_capacity(MAX_GROUPS, 1).is_err());
+        assert!(check_group_capacity(usize::MAX, usize::MAX).is_err());
+
+        let mut groups = MAX_GROUPS - 1;
+        assert_eq!(next_group_id(&mut groups), u32::MAX - 1);
+        assert_eq!(groups, MAX_GROUPS);
+        let mut full = MAX_GROUPS;
+        let insert = std::panic::catch_unwind(move || next_group_id(&mut full));
+        assert!(insert.is_err(), "group u32::MAX must never be assigned");
     }
 }
