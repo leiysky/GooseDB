@@ -41,8 +41,8 @@ use crate::pread::PreadFile;
 /// Maximum uncompressed bytes per LZ4 compression block (`4 MiB`).
 const SPILL_LZ4_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const SPILL_BUF_WRITER_BYTES: usize = 256 * 1024;
-/// Larger sequential buffer for coalesced exchange spill shards (bounded to <=8 open writers).
-const EXCHANGE_SPILL_BUF_WRITER_BYTES: usize = 1024 * 1024;
+/// Sequential buffer per coalesced exchange spill shard (bounded to <=16 MiB across 256 shards).
+const EXCHANGE_SPILL_BUF_WRITER_BYTES: usize = 64 * 1024;
 /// Bounded LRU cache of open positional readers per query spill directory. Keeps concurrent
 /// multi-partition shuffle readback free of open/close thrashing while bounding FDs.
 const MAX_READ_CACHE_FDS: usize = 16;
