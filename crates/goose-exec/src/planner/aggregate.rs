@@ -437,28 +437,39 @@ fn analyze_distributed_distinct(
             .data_type
             .clone();
         if *distinct {
-            if filter.is_some()
-                || args.len() != 1
+            if args.len() != 1
                 || !is_decomposable_distinct_func(*func)
                 || contains_sample_priority(&args[0])
+                || filter.as_deref().is_some_and(contains_sample_priority)
             {
                 return Ok(None);
             }
-            let d_expr = &args[0];
-            let d_idx = if let Some(pos) = distinct_exprs.iter().position(|e| e == d_expr) {
+            let dt = args[0].data_type(input_schema).map_err(ExecError::from)?;
+            if dt == DataType::Null {
+                return Ok(None);
+            }
+            // Every decomposable distinct aggregate ignores NULL inputs, so a row the
+            // filter rejects contributes exactly what a NULL argument does. CASE
+            // evaluates the argument only on rows whose predicate is true.
+            let d_expr = match filter {
+                Some(pred) => Expr::Case {
+                    operand: None,
+                    when_then: vec![(pred.as_ref().clone(), args[0].clone())],
+                    else_expr: Some(Box::new(Expr::Literal(ScalarValue::Null(dt.clone())))),
+                    data_type: dt.clone(),
+                },
+                None => args[0].clone(),
+            };
+            let d_idx = if let Some(pos) = distinct_exprs.iter().position(|e| *e == d_expr) {
                 pos
             } else {
-                let dt = d_expr.data_type(input_schema).map_err(ExecError::from)?;
-                if dt == DataType::Null {
-                    return Ok(None);
-                }
                 let slot = if let Some(s) = distinct_slot_types.iter().position(|t| t == &dt) {
                     s
                 } else {
                     distinct_slot_types.push(dt);
                     distinct_slot_types.len() - 1
                 };
-                distinct_exprs.push(d_expr.clone());
+                distinct_exprs.push(d_expr);
                 distinct_slot_of.push(slot);
                 distinct_exprs.len() - 1
             };

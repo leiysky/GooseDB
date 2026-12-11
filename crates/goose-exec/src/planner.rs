@@ -567,7 +567,38 @@ impl<'a> PhysicalPlanner<'a> {
                 }
             }
             LogicalPlan::Sink { input, spec } => {
-                let mut inp = self.plan_node(input, num_workers, sizes)?;
+                // Each worker writes a file for every partition value it holds. Hashing
+                // rows by the partition columns gives each value a single writer.
+                let input_schema = input.schema();
+                let part_exprs = (num_workers > 1
+                    && !spec.partition_by.is_empty()
+                    && !spec.is_single_file_target()
+                    && !matches!(spec.format, SinkFormat::Memory | SinkFormat::Custom(_)))
+                .then(|| {
+                    spec.partition_by
+                        .iter()
+                        .map(|name| Some(col_ref(input_schema.field(input_schema.index_of(name)?))))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .flatten();
+                let mut inp = match &part_exprs {
+                    Some(keys) => {
+                        let inp = self.plan_with_preference(input, num_workers, sizes, keys)?;
+                        // A single stream, or a hash on any subset of the partition
+                        // columns, already gives every partition value one writer.
+                        let part = Partitioning::Hash(keys.clone(), num_workers);
+                        if properties::delivered_distribution(&inp).colocates(
+                            &inp.schema(),
+                            &part,
+                            true,
+                        ) {
+                            inp
+                        } else {
+                            Required::partition(part, num_workers, true).enforce(inp)
+                        }
+                    }
+                    None => self.plan_node(input, num_workers, sizes)?,
+                };
                 if spec.is_single_file_target() {
                     inp = wrap_single_exchange(inp, num_workers);
                 }
