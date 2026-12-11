@@ -63,6 +63,68 @@ impl DecimalAverage {
     }
 }
 
+/// A DISTINCT set with the heap bytes its entries own. Entries are only ever
+/// added, so the total stays exact without walking the set to measure it.
+#[derive(Clone, Debug)]
+pub struct SeenSet<T> {
+    entries: TableSet<T>,
+    heap: usize,
+}
+
+impl<T> Default for SeenSet<T> {
+    fn default() -> Self {
+        Self {
+            entries: TableSet::default(),
+            heap: 0,
+        }
+    }
+}
+
+impl<T: std::hash::Hash + Eq> SeenSet<T> {
+    /// Adds `entry`, which owns `heap` bytes outside the table, if it is new.
+    fn insert(&mut self, entry: T, heap: usize) -> bool {
+        let added = self.entries.insert(entry);
+        if added {
+            self.heap = self.heap.saturating_add(heap);
+        }
+        added
+    }
+
+    fn contains(&self, entry: &T) -> bool {
+        self.entries.contains(entry)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.entries.iter()
+    }
+
+    /// Table capacity at `slot` bytes per entry plus the entries' heap bytes.
+    fn bytes(&self, slot: usize) -> usize {
+        self.entries
+            .capacity()
+            .saturating_mul(slot)
+            .saturating_add(self.heap)
+    }
+}
+
+impl SeenSet<ScalarValue> {
+    fn insert_value(&mut self, value: &ScalarValue) -> bool {
+        let value = value.clone();
+        let heap = scalar_heap_bytes(&value);
+        self.insert(value, heap)
+    }
+}
+
+impl SeenSet<Box<[ScalarValue]>> {
+    fn insert_row(&mut self, row: Box<[ScalarValue]>) -> bool {
+        let heap = row.iter().fold(0usize, |acc, v| {
+            acc.saturating_add(std::mem::size_of::<ScalarValue>())
+                .saturating_add(scalar_heap_bytes(v))
+        });
+        self.insert(row, heap)
+    }
+}
+
 fn replay_distinct_row(inner: &mut AggSlot, row: &[ScalarValue], has_extra: bool) {
     let extra = has_extra.then(|| row.get(1).cloned()).flatten();
     let keys = usize::from(extra.is_some()) + 1;
@@ -77,15 +139,15 @@ fn replay_distinct_row(inner: &mut AggSlot, row: &[ScalarValue], has_extra: bool
 pub enum AggSlot {
     Extended(Box<extended::ExtendedAgg>),
     Count(u64),
-    CountDistinct(TableSet<ScalarValue>),
+    CountDistinct(SeenSet<ScalarValue>),
     Distinct {
-        seen: TableSet<ScalarValue>,
+        seen: SeenSet<ScalarValue>,
         inner: Box<AggSlot>,
     },
     /// DISTINCT over the argument tuple `[value, extra?, sort keys...]`. Every sort key
     /// is itself an argument, so the tuple has the same distinct rows as the arguments.
     DistinctRows {
-        seen: TableSet<Box<[ScalarValue]>>,
+        seen: SeenSet<Box<[ScalarValue]>>,
         inner: Box<AggSlot>,
         has_extra: bool,
     },
@@ -133,13 +195,13 @@ impl AggSlot {
             let has_row_extra = spec.extra_arg.is_some() && !spec.capabilities().config_extra_arg;
             if has_row_extra || !spec.ordering().is_empty() {
                 return Self::DistinctRows {
-                    seen: TableSet::default(),
+                    seen: SeenSet::default(),
                     inner,
                     has_extra: has_row_extra,
                 };
             }
             return Self::Distinct {
-                seen: TableSet::default(),
+                seen: SeenSet::default(),
                 inner,
             };
         }
@@ -149,7 +211,7 @@ impl AggSlot {
                 mean: 0.0,
                 m2: 0.0,
             },
-            AggFunc::Count if spec.distinct => Self::CountDistinct(TableSet::default()),
+            AggFunc::Count if spec.distinct => Self::CountDistinct(SeenSet::default()),
             AggFunc::Count => Self::Count(0),
             AggFunc::Sum => match spec.output_type {
                 DataType::UInt64 => Self::SumU64 {
@@ -187,38 +249,21 @@ impl AggSlot {
         }
     }
 
+    /// Constant time: DISTINCT sets carry the heap bytes of their entries.
     #[inline]
     pub(super) fn approx_memory_bytes(&self) -> usize {
-        fn set_bytes(set: &TableSet<ScalarValue>) -> usize {
-            let entry_bytes = std::mem::size_of::<ScalarValue>().saturating_add(1);
-            let heap = set
-                .iter()
-                .fold(0usize, |acc, v| acc.saturating_add(scalar_heap_bytes(v)));
-            set.capacity()
-                .saturating_mul(entry_bytes)
-                .saturating_add(heap)
-        }
+        let value_slot = std::mem::size_of::<ScalarValue>().saturating_add(1);
         match self {
             Self::Extended(state) => state.memory_bytes(),
-            Self::CountDistinct(set) => set_bytes(set),
-            Self::Distinct { seen, inner } => set_bytes(seen)
+            Self::CountDistinct(seen) => seen.bytes(value_slot),
+            Self::Distinct { seen, inner } => seen
+                .bytes(value_slot)
                 .saturating_add(std::mem::size_of::<AggSlot>())
                 .saturating_add(inner.approx_memory_bytes()),
-            Self::DistinctRows { seen, inner, .. } => {
-                let entry_bytes = std::mem::size_of::<Box<[ScalarValue]>>().saturating_add(1);
-                let heap = seen
-                    .iter()
-                    .flat_map(|row| row.iter())
-                    .fold(0usize, |acc, v| {
-                        acc.saturating_add(std::mem::size_of::<ScalarValue>())
-                            .saturating_add(scalar_heap_bytes(v))
-                    });
-                seen.capacity()
-                    .saturating_mul(entry_bytes)
-                    .saturating_add(heap)
-                    .saturating_add(std::mem::size_of::<AggSlot>())
-                    .saturating_add(inner.approx_memory_bytes())
-            }
+            Self::DistinctRows { seen, inner, .. } => seen
+                .bytes(std::mem::size_of::<Box<[ScalarValue]>>().saturating_add(1))
+                .saturating_add(std::mem::size_of::<AggSlot>())
+                .saturating_add(inner.approx_memory_bytes()),
             Self::MinMaxScalar { val: Some(v), .. } => scalar_heap_bytes(v),
             _ => 0,
         }
@@ -236,7 +281,7 @@ impl AggSlot {
             Self::Extended(state) if keys.is_empty() => state.add(&value, extra.as_ref()),
             Self::Extended(state) => state.add_ordered(value, extra, keys),
             Self::Distinct { seen, inner } => {
-                if seen.insert(value.clone()) {
+                if seen.insert_value(&value) {
                     inner.add_row(value, extra, keys);
                 }
             }
@@ -249,7 +294,7 @@ impl AggSlot {
                     std::iter::once(value).chain(extra).chain(keys).collect();
                 if !seen.contains(&row) {
                     replay_distinct_row(inner, &row, *has_extra);
-                    seen.insert(row);
+                    seen.insert_row(row);
                 }
             }
             other => other.add_scalar(&value),
@@ -270,7 +315,7 @@ impl AggSlot {
         match self {
             Self::Extended(state) => state.add(sv, None),
             Self::Distinct { seen, inner } => {
-                if seen.insert(sv.clone()) {
+                if seen.insert_value(sv) {
                     inner.add_scalar(sv);
                 }
             }
@@ -292,8 +337,8 @@ impl AggSlot {
                 }
             }
             Self::Count(c) => *c += 1,
-            Self::CountDistinct(set) => {
-                set.insert(sv.clone());
+            Self::CountDistinct(seen) => {
+                seen.insert_value(sv);
             }
             Self::MinMaxScalar { val, is_min, .. } => {
                 update_minmax_scalar(val, sv, *is_min);
@@ -335,8 +380,8 @@ impl AggSlot {
         match (self, other) {
             (Self::Extended(left), Self::Extended(right)) => left.merge(right),
             (Self::Distinct { seen, inner }, Self::Distinct { seen: other, .. }) => {
-                for v in other {
-                    if seen.insert(v.clone()) {
+                for v in other.iter() {
+                    if seen.insert_value(v) {
                         inner.add_scalar(v);
                     }
                 }
@@ -349,8 +394,8 @@ impl AggSlot {
                 },
                 Self::DistinctRows { seen: other, .. },
             ) => {
-                for row in other {
-                    if seen.insert(row.clone()) {
+                for row in other.iter() {
+                    if seen.insert_row(row.clone()) {
                         replay_distinct_row(inner, row, *has_extra);
                     }
                 }
@@ -380,8 +425,8 @@ impl AggSlot {
             ) => merge_variance(n, mean, m2, *b, *bm, *bs),
             (Self::Count(a), Self::Count(b)) => *a += *b,
             (Self::CountDistinct(a), Self::CountDistinct(b)) => {
-                for item in b {
-                    a.insert(item.clone());
+                for item in b.iter() {
+                    a.insert_value(item);
                 }
             }
             (
@@ -459,7 +504,7 @@ impl AggSlot {
                 }
             }
             Self::Count(c) => ScalarValue::Int64(*c as i64),
-            Self::CountDistinct(s) => ScalarValue::Int64(s.len() as i64),
+            Self::CountDistinct(s) => ScalarValue::Int64(s.entries.len() as i64),
             Self::SumU64 { sum, has_val } => {
                 if *has_val {
                     ScalarValue::UInt64(

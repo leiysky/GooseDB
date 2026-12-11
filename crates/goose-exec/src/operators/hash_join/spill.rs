@@ -53,6 +53,8 @@ use crate::spill_arbiter::SpillWork;
 use crate::spill_buffer::spill_decode_scratch;
 use crate::spill_buffer::spill_working_bytes;
 const MAX_SPILL_DEPTH: u8 = 6;
+/// Input bytes packed into one chunked-join table when no pool bounds them.
+const UNPOOLED_CHUNK_BYTES: usize = 64 << 20;
 
 #[inline]
 fn check_cancelled(
@@ -297,13 +299,112 @@ fn partition_batch_by_exprs(
     Ok(buckets)
 }
 
-/// Thread-safe 16-way radix spill writer set for one side (build or probe) of a Grace join.
+/// Coalesce the radix slices of one partition into frames of about this many rows.
+const STAGE_ROWS: usize = 2048;
+/// Upper bound on the rows staged for one partition, in bytes.
+const STAGE_BYTES: usize = 512 << 10;
+
+/// One radix partition's spill file and the slices not yet written to it.
+///
+/// A 64-way split leaves about 64 rows of a 4,096-row batch in each partition,
+/// and a recursive split leaves about one. Writing each slice as its own frame
+/// multiplies frame headers and index entries, so slices accumulate until they
+/// fill a frame. A pool charges the staged rows, and the partitions of one writer
+/// set stage at most an eighth of its limit. A refused charge writes at once.
+pub(crate) struct StagedSpillPartition {
+    pub(crate) writer: Option<Box<dyn SpillFileWriter>>,
+    staged: Vec<RowVector>,
+    staged_rows: usize,
+    staged_bytes: usize,
+    byte_target: usize,
+    rows: usize,
+    reservation: MemoryReservation,
+}
+
+/// Writes one coalesced frame, opening the partition's file on first use.
+pub(crate) type WriteFrame<'a> =
+    dyn FnMut(&mut Option<Box<dyn SpillFileWriter>>, &RowVector) -> exn::Result<(), ExecError> + 'a;
+
+impl StagedSpillPartition {
+    pub(crate) fn new(pool: Option<Arc<MemoryPool>>, parts: usize, label: &'static str) -> Self {
+        let byte_target = pool.as_deref().map_or(STAGE_BYTES, |pool| {
+            (pool.limit_bytes() / parts.max(1) / 8).min(STAGE_BYTES)
+        });
+        Self {
+            writer: None,
+            staged: Vec::new(),
+            staged_rows: 0,
+            staged_bytes: 0,
+            byte_target,
+            rows: 0,
+            reservation: MemoryReservation::new(pool, label),
+        }
+    }
+
+    /// Rows routed to this partition, staged or written.
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Stages `rows`. A full frame, a refused charge or `direct` writes them
+    /// together with the rows staged before them, preserving their order.
+    pub(crate) fn push(
+        &mut self,
+        rows: RowVector,
+        direct: bool,
+        write: &mut WriteFrame<'_>,
+    ) -> exn::Result<(), ExecError> {
+        let bytes = rows.approx_memory_bytes();
+        let charged = !direct
+            && match self.reservation.try_grow(bytes) {
+                Ok(()) => true,
+                Err(err) if err.code == ErrorCode::MemoryLimitExceeded => false,
+                Err(err) => return Err(err),
+            };
+        self.rows += rows.num_rows;
+        self.staged_rows += rows.num_rows;
+        self.staged.push(rows);
+        if charged {
+            self.staged_bytes += bytes;
+            if self.staged_rows < STAGE_ROWS && self.staged_bytes < self.byte_target {
+                return Ok(());
+            }
+        }
+        self.flush(write)
+    }
+
+    /// Writes the staged rows as one frame and releases their charge.
+    pub(crate) fn flush(&mut self, write: &mut WriteFrame<'_>) -> exn::Result<(), ExecError> {
+        let mut staged = std::mem::take(&mut self.staged);
+        self.staged_rows = 0;
+        self.staged_bytes = 0;
+        let frame = match staged.len() {
+            0 => Ok(None),
+            1 => Ok(staged.pop()),
+            _ => RowVector::concat(Arc::clone(&staged[0].schema), &staged)
+                .map(Some)
+                .map_err(ExecError::from_vector),
+        };
+        drop(staged);
+        let result = frame.and_then(|frame| match frame {
+            Some(frame) => write(&mut self.writer, &frame),
+            None => Ok(()),
+        });
+        self.reservation.clear();
+        result
+    }
+}
+
+/// A sealed partition and the number of rows written to it.
+type CountedPartition = (Option<Box<dyn SpillFileReader>>, usize);
+
+/// Thread-safe radix spill writer set for one side (build or probe) of a Grace join.
 pub(crate) struct GracePartitionWriters {
     tag_prefix: &'static str,
     key_exprs: Vec<Expr>,
     spill_runtime: Arc<dyn SpillRuntime>,
     metrics: Arc<OperatorMetrics>,
-    writers: Vec<Mutex<Option<Box<dyn SpillFileWriter>>>>,
+    writers: Vec<Mutex<StagedSpillPartition>>,
     seed: u64,
     first_partition: AtomicUsize,
     filter: Option<Arc<SpillKeyRange>>,
@@ -318,23 +419,72 @@ impl GracePartitionWriters {
         seed: u64,
         parts: usize,
     ) -> Self {
-        let writers = (0..parts).map(|_| Mutex::new(None)).collect();
         Self {
             tag_prefix,
             key_exprs,
             spill_runtime,
             metrics,
-            writers,
+            writers: Self::partitions(None, parts),
             seed,
             first_partition: AtomicUsize::new(0),
             filter: None,
         }
     }
 
+    fn partitions(pool: Option<Arc<MemoryPool>>, parts: usize) -> Vec<Mutex<StagedSpillPartition>> {
+        (0..parts)
+            .map(|_| {
+                Mutex::new(StagedSpillPartition::new(
+                    pool.clone(),
+                    parts,
+                    "GraceSpillStaging",
+                ))
+            })
+            .collect()
+    }
+
+    /// Charges rows staged for coalescing to `pool`. Call before the first write.
+    pub(crate) fn with_memory_pool(mut self, pool: Option<Arc<MemoryPool>>) -> Self {
+        self.writers = Self::partitions(pool, self.writers.len());
+        self
+    }
+
     pub(crate) fn write_batch(&self, batch: RowVector) -> exn::Result<(), ExecError> {
         self.write_partitions(batch, None)
     }
 
+    fn write_frame(
+        &self,
+        slot: &mut Option<Box<dyn SpillFileWriter>>,
+        part: usize,
+        frame: &RowVector,
+        work: Option<&mut SpillWork>,
+    ) -> exn::Result<(), ExecError> {
+        let before = work
+            .as_ref()
+            .and(slot.as_ref())
+            .map_or(0, |w| w.retained_bytes());
+        if slot.is_none() {
+            let tag = format!("{}_d{}_p{}", self.tag_prefix, self.seed, part);
+            let w = self
+                .spill_runtime
+                .create_spill_file(&tag)
+                .map_err(ExecError::from_io)?;
+            self.metrics.add_spill_files(1);
+            *slot = Some(w);
+        }
+        let writer = slot.as_mut().expect("spill writer initialized");
+        let written = writer
+            .write_streaming_batch(frame)
+            .map_err(ExecError::from_io)?;
+        self.metrics.add_spilled_bytes(written);
+        if let Some(work) = work {
+            work.record(written, before, writer.retained_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// A forced spill (`work`) must return memory, so it writes its slices at once.
     fn write_partitions(
         &self,
         batch: RowVector,
@@ -356,6 +506,7 @@ impl GracePartitionWriters {
         )?;
         // Drivers enter the partition writers at different points to avoid a convoy on shard 0.
         let first = self.first_partition.fetch_add(1, Ordering::Relaxed) % buckets.len();
+        let direct = work.is_some();
         for (part, rows) in buckets
             .iter()
             .enumerate()
@@ -370,41 +521,37 @@ impl GracePartitionWriters {
             } else {
                 batch.take(rows)
             };
-            let mut slot = self.writers[part].lock();
-            let before = work
-                .as_ref()
-                .and_then(|_| slot.as_ref())
-                .map_or(0, |w| w.retained_bytes());
-            if slot.is_none() {
-                let tag = format!("{}_d{}_p{}", self.tag_prefix, self.seed, part);
-                let w = self
-                    .spill_runtime
-                    .create_spill_file(&tag)
-                    .map_err(ExecError::from_io)?;
-                self.metrics.add_spill_files(1);
-                *slot = Some(w);
-            }
-            let writer = slot.as_mut().expect("spill writer initialized");
-            let written = writer
-                .write_streaming_batch(&sub)
-                .map_err(ExecError::from_io)?;
-            self.metrics.add_spilled_bytes(written);
-            if let Some(work) = &mut work {
-                work.record(written, before, writer.retained_bytes())?;
-            }
+            self.writers[part]
+                .lock()
+                .push(sub, direct, &mut |slot, frame| {
+                    self.write_frame(slot, part, frame, work.as_deref_mut())
+                })?;
         }
         self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
         Ok(())
     }
 
     pub(crate) fn finish(self) -> exn::Result<Vec<Option<Box<dyn SpillFileReader>>>, ExecError> {
-        let mut readers = Vec::with_capacity(self.writers.len());
-        for slot in self.writers {
-            if let Some(writer) = slot.into_inner() {
-                readers.push(Some(writer.finish().map_err(ExecError::from_io)?));
-            } else {
-                readers.push(None);
-            }
+        Ok(self
+            .finish_counted()?
+            .into_iter()
+            .map(|(reader, _)| reader)
+            .collect())
+    }
+
+    /// Writes the staged rows and seals every partition, also returning its row count.
+    fn finish_counted(mut self) -> exn::Result<Vec<CountedPartition>, ExecError> {
+        let slots = std::mem::take(&mut self.writers);
+        let mut readers = Vec::with_capacity(slots.len());
+        for (part, slot) in slots.into_iter().enumerate() {
+            let mut slot = slot.into_inner();
+            slot.flush(&mut |writer, frame| self.write_frame(writer, part, frame, None))?;
+            let reader = slot
+                .writer
+                .take()
+                .map(|writer| writer.finish().map_err(ExecError::from_io))
+                .transpose()?;
+            readers.push((reader, slot.rows()));
         }
         Ok(readers)
     }
@@ -483,7 +630,7 @@ impl GraceBuildCollector {
             state: Mutex::new(CollectorState::InMemory {
                 batches: Vec::new(),
                 seen_allocs: goose_ir::hash::TableSet::default(),
-                reservation: MemoryReservation::new(memory_pool, "HashJoinBuildCollect"),
+                reservation: MemoryReservation::new(memory_pool.clone(), "HashJoinBuildCollect"),
             }),
             writers: GracePartitionWriters::new(
                 "grace_build",
@@ -492,7 +639,8 @@ impl GraceBuildCollector {
                 metrics,
                 0,
                 parts,
-            ),
+            )
+            .with_memory_pool(memory_pool),
         }
     }
 
@@ -875,7 +1023,14 @@ fn execute_single_partition(
                     &params.null_equals_null,
                 ) {
                     Ok(table) => Some(table),
-                    Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
+                    // A partition beyond the row-ID range repartitions like one
+                    // beyond memory; a chunked join bounds each table's rows.
+                    Err(err)
+                        if matches!(
+                            err.code,
+                            ErrorCode::MemoryLimitExceeded | ErrorCode::Overflow
+                        ) =>
+                    {
                         // The build consumed the buffered batches, so repartitioning
                         // replays the whole partition from its spill file.
                         overflow_next_idx = Some(0);
@@ -933,6 +1088,7 @@ fn repartition_partition(
             seed,
             parts,
         )
+        .with_memory_pool(params.memory_pool.clone())
     };
     let sub_build = writers("grace_build", &params.build_keys);
     let sub_probe = writers("grace_probe", &params.probe_keys);
@@ -952,13 +1108,18 @@ fn repartition_partition(
     })?;
     drop(probe_reader);
 
-    let build_readers = sub_build.finish()?;
+    let build_readers = sub_build.finish_counted()?;
     let probe_readers = sub_probe.finish()?;
-    let no_progress = build_readers.iter().flatten().count() <= 1 || next_depth >= MAX_SPILL_DEPTH;
-    for (b_opt, p_opt) in build_readers.into_iter().zip(probe_readers) {
+    let total_rows = build_readers.iter().map(|(_, rows)| rows).sum::<usize>();
+    let no_progress = build_readers.iter().filter(|(r, _)| r.is_some()).count() <= 1
+        || next_depth >= MAX_SPILL_DEPTH;
+    for ((b_opt, rows), p_opt) in build_readers.into_iter().zip(probe_readers) {
         check_cancelled(params.cancelled, params.parent_cancelled)?;
+        // A child holding nearly all of its parent's rows is dominated by a few
+        // hot keys. Splitting it again would rewrite it with the same outcome.
+        let skewed = total_rows > 1 && rows.saturating_mul(10) >= total_rows.saturating_mul(9);
         match (b_opt, p_opt) {
-            (Some(build), Some(probe)) if no_progress => {
+            (Some(build), Some(probe)) if no_progress || skewed => {
                 chunked_join(&*build, &*probe, params, out_batches)?
             }
             (b, p) => {
@@ -969,7 +1130,9 @@ fn repartition_partition(
     Ok(())
 }
 
-/// Replay one probe frame at a time against each bounded build chunk. Probe
+/// Replay one probe frame at a time against each bounded build chunk. A chunk
+/// packs consecutive build frames up to a third of the pool headroom and at most
+/// `EMPTY_BUCKET` rows, halving its rows when the table does not fit. Probe
 /// matches survive between passes in a one-bit-per-row spill stream. Right-side
 /// matches live only as long as the current build table.
 fn chunked_join(
@@ -1019,124 +1182,159 @@ fn chunked_join(
     )]));
     let mut flags: Option<Box<dyn SpillFileReader>> = None;
     let mut built = false;
-    for bi in 0..build.num_batches() {
-        let batch = build.read_batch(bi).map_err(ExecError::from_io)?;
-        let mut at = 0;
-        let mut chunk = batch.num_rows;
-        while at < batch.num_rows {
-            check_cancelled(params.cancelled, params.parent_cancelled)?;
-            let len = chunk.min(batch.num_rows - at);
-            let piece = if len == batch.num_rows {
-                batch.clone()
-            } else {
-                batch.take(&(at as u32..(at + len) as u32).collect::<Vec<_>>())
-            };
-            let table = match HashJoinTable::build_with_drivers_and_pool(
-                vec![piece],
-                params.build_schema.clone(),
-                &params.build_keys,
-                kind,
-                None,
-                params.metrics.clone(),
-                1,
-                params.memory_pool.clone(),
-                &params.null_equals_null,
-            ) {
-                Ok(table) => table,
-                Err(e) if e.code == ErrorCode::MemoryLimitExceeded && len > 1 => {
-                    chunk = len.div_ceil(2);
-                    continue;
+    // Build rows already read but not yet joined, in file order.
+    let mut pending = std::collections::VecDeque::new();
+    let mut next_frame = 0;
+    let mut row_limit = super::EMPTY_BUCKET as usize;
+    loop {
+        check_cancelled(params.cancelled, params.parent_cancelled)?;
+        // Pack consecutive frames into one table so each probe pass covers as
+        // many build rows as the pool admits, leaving room for the hash index.
+        let budget = params
+            .memory_pool
+            .as_deref()
+            .map_or(UNPOOLED_CHUNK_BYTES, |pool| pool.available_bytes() / 3);
+        let mut pieces = Vec::new();
+        let (mut rows, mut bytes) = (0usize, 0usize);
+        while rows < row_limit {
+            let batch = match pending.pop_front() {
+                Some(batch) => batch,
+                None if next_frame < build.num_batches() => {
+                    next_frame += 1;
+                    build
+                        .read_batch(next_frame - 1)
+                        .map_err(ExecError::from_io)?
                 }
-                Err(e) => return Err(e),
+                None => break,
             };
-            at += len;
-            let last = bi + 1 == build.num_batches() && at == batch.num_rows;
-            let mut next = if track && !last {
-                params.metrics.add_spill_files(1);
-                Some(
-                    params
-                        .spill_runtime
-                        .create_spill_file("grace_probe_matches")
-                        .map_err(ExecError::from_io)?,
-                )
-            } else {
-                None
-            };
-            let mut scratch = JoinProbeScratch::default();
-            for pi in 0..probe.num_batches() {
-                check_cancelled(params.cancelled, params.parent_cancelled)?;
-                let p = probe.read_batch(pi).map_err(ExecError::from_io)?;
-                let n = p.num_rows;
-                let mut matches = if let Some(previous) = &flags {
-                    let stored = previous.read_batch(pi).map_err(ExecError::from_io)?;
-                    let FlatVector::Boolean { values, .. } = stored.column(0).to_flat() else {
-                        unreachable!()
-                    };
-                    (0..n).map(|i| values.is_set(i)).collect::<Vec<_>>()
-                } else {
-                    vec![false; if track { n } else { 0 }]
-                };
-                let mut cols = p.columns.clone();
-                cols.push(Arc::new(Vector::Flat(FlatVector::Int64 {
-                    values: goose_vector::AlignedBuffer::from((0..n as i64).collect::<Vec<_>>()),
-                    nulls: None,
-                })));
-                let tagged_batch = RowVector::new_with_rows(tagged.clone(), cols, n)
-                    .map_err(ExecError::from_vector)?;
-                let spec = ProbeSpec {
-                    probe_keys: &params.probe_keys,
-                    residual_filter: params.residual_filter.as_ref(),
-                    output_schema: &joined,
-                    output_projection: None,
-                    batch_size: params.batch_size,
-                };
-                table.probe_with_scratch(&tagged_batch, &spec, &mut scratch, |result| {
-                    if track {
-                        // A semi chunk returns its whole probe batch with only the
-                        // matched rows selected, so only active rows record a match.
-                        for r in result.active_indices() {
-                            let ScalarValue::Int64(index) =
-                                result.column(probe_width).get_scalar(r)
-                            else {
-                                unreachable!()
-                            };
-                            matches[index as usize] = true;
-                        }
-                    }
-                    if !left_only {
-                        out(projected_batch(
-                            &params.output_schema,
-                            result.num_rows,
-                            params.output_projection.as_ref(),
-                            probe_width,
-                            Some(params.build_schema.len()),
-                            |i| result.columns[i].clone(),
-                            |i| result.columns[probe_width + 1 + i].clone(),
-                        )?)?;
-                    }
-                    Ok(())
-                })?;
-                if let Some(writer) = next.as_mut() {
-                    let bits = Vector::Flat(FlatVector::Boolean {
-                        values: Bitmap::from_bools(&matches),
-                        len: n,
-                        nulls: None,
-                    });
-                    let b = RowVector::new(flag_schema.clone(), vec![Arc::new(bits)])
-                        .map_err(ExecError::from_vector)?;
-                    params
-                        .metrics
-                        .add_spilled_bytes(writer.write_batch(&b).map_err(ExecError::from_io)?);
-                } else if track {
-                    emit_probe_outcome(&p, &matches, params, out)?;
-                }
+            if batch.num_rows == 0 {
+                continue;
             }
-            flags = next
-                .map(|w| w.finish().map_err(ExecError::from_io))
-                .transpose()?;
-            built = true;
-            params.emit_unmatched(&table, out)?;
+            let size = batch.approx_memory_bytes();
+            if !pieces.is_empty() && bytes.saturating_add(size) > budget {
+                pending.push_front(batch);
+                break;
+            }
+            let take = batch.num_rows.min(row_limit - rows);
+            if take < batch.num_rows {
+                pending.push_front(batch.slice(take, batch.num_rows - take));
+                pieces.push(batch.slice(0, take));
+            } else {
+                pieces.push(batch);
+            }
+            rows += take;
+            bytes = bytes.saturating_add(size);
         }
+        if pieces.is_empty() {
+            break;
+        }
+        let table = match HashJoinTable::build_with_drivers_and_pool(
+            pieces.clone(),
+            params.build_schema.clone(),
+            &params.build_keys,
+            kind,
+            None,
+            params.metrics.clone(),
+            1,
+            params.memory_pool.clone(),
+            &params.null_equals_null,
+        ) {
+            Ok(table) => table,
+            Err(e) if e.code == ErrorCode::MemoryLimitExceeded && rows > 1 => {
+                row_limit = rows.div_ceil(2);
+                for piece in pieces.into_iter().rev() {
+                    pending.push_front(piece);
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        drop(pieces);
+        let last = pending.is_empty() && next_frame == build.num_batches();
+        let mut next = if track && !last {
+            params.metrics.add_spill_files(1);
+            Some(
+                params
+                    .spill_runtime
+                    .create_spill_file("grace_probe_matches")
+                    .map_err(ExecError::from_io)?,
+            )
+        } else {
+            None
+        };
+        let mut scratch = JoinProbeScratch::default();
+        for pi in 0..probe.num_batches() {
+            check_cancelled(params.cancelled, params.parent_cancelled)?;
+            let p = probe.read_batch(pi).map_err(ExecError::from_io)?;
+            let n = p.num_rows;
+            let mut matches = if let Some(previous) = &flags {
+                let stored = previous.read_batch(pi).map_err(ExecError::from_io)?;
+                let FlatVector::Boolean { values, .. } = stored.column(0).to_flat() else {
+                    unreachable!()
+                };
+                (0..n).map(|i| values.is_set(i)).collect::<Vec<_>>()
+            } else {
+                vec![false; if track { n } else { 0 }]
+            };
+            let mut cols = p.columns.clone();
+            cols.push(Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: goose_vector::AlignedBuffer::from((0..n as i64).collect::<Vec<_>>()),
+                nulls: None,
+            })));
+            let tagged_batch = RowVector::new_with_rows(tagged.clone(), cols, n)
+                .map_err(ExecError::from_vector)?;
+            let spec = ProbeSpec {
+                probe_keys: &params.probe_keys,
+                residual_filter: params.residual_filter.as_ref(),
+                output_schema: &joined,
+                output_projection: None,
+                batch_size: params.batch_size,
+            };
+            table.probe_with_scratch(&tagged_batch, &spec, &mut scratch, |result| {
+                if track {
+                    // A semi chunk returns its whole probe batch with only the
+                    // matched rows selected, so only active rows record a match.
+                    for r in result.active_indices() {
+                        let ScalarValue::Int64(index) = result.column(probe_width).get_scalar(r)
+                        else {
+                            unreachable!()
+                        };
+                        matches[index as usize] = true;
+                    }
+                }
+                if !left_only {
+                    out(projected_batch(
+                        &params.output_schema,
+                        result.num_rows,
+                        params.output_projection.as_ref(),
+                        probe_width,
+                        Some(params.build_schema.len()),
+                        |i| result.columns[i].clone(),
+                        |i| result.columns[probe_width + 1 + i].clone(),
+                    )?)?;
+                }
+                Ok(())
+            })?;
+            if let Some(writer) = next.as_mut() {
+                let bits = Vector::Flat(FlatVector::Boolean {
+                    values: Bitmap::from_bools(&matches),
+                    len: n,
+                    nulls: None,
+                });
+                let b = RowVector::new(flag_schema.clone(), vec![Arc::new(bits)])
+                    .map_err(ExecError::from_vector)?;
+                params
+                    .metrics
+                    .add_spilled_bytes(writer.write_batch(&b).map_err(ExecError::from_io)?);
+            } else if track {
+                emit_probe_outcome(&p, &matches, params, out)?;
+            }
+        }
+        flags = next
+            .map(|w| w.finish().map_err(ExecError::from_io))
+            .transpose()?;
+        built = true;
+        params.emit_unmatched(&table, out)?;
     }
     // Trailing empty build batches leave the last chunk's flags pending, and an
     // empty build never probes at all; settle every probe row either way.
@@ -1341,5 +1539,131 @@ mod arbitration_tests {
         }
         assert!(counts.into_iter().all(|occurrences| occurrences == 13));
         assert_eq!(outside.get_row(17), [ScalarValue::Int64(17)]);
+    }
+
+    fn int_batch(schema: &Arc<Schema>, keys: impl Iterator<Item = i64>) -> RowVector {
+        let keys: Vec<_> = keys.map(ScalarValue::Int64).collect();
+        RowVector::new(
+            schema.clone(),
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Int64, &keys).unwrap(),
+            )],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn radix_slices_coalesce_into_frames_and_release_their_staging_charge() {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let batches = 16;
+        let rows = 4096;
+        for (limit, max_frames) in [(256 << 20, 1), (1 << 20, batches - 1)] {
+            let pool = MemoryPool::new(limit);
+            let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+            let writers = GracePartitionWriters::new(
+                "coalesce",
+                vec![goose_ir::col("k")],
+                runtime,
+                OperatorMetrics::new_arc(),
+                0,
+                64,
+            )
+            .with_memory_pool(Some(pool.clone()));
+            for b in 0..batches {
+                let start = (b * rows) as i64;
+                writers
+                    .write_batch(int_batch(&schema, start..start + rows as i64))
+                    .unwrap();
+            }
+            assert!(
+                pool.reserved_bytes() > 0,
+                "slices must be staged and charged"
+            );
+            let readers = writers.finish().unwrap();
+            assert_eq!(pool.reserved_bytes(), 0);
+            let mut seen = vec![false; batches * rows];
+            for reader in readers.iter().flatten() {
+                // Each partition receives about 64 rows of every batch. Without
+                // staging it would hold one frame per batch.
+                assert!(
+                    reader.num_batches() <= max_frames,
+                    "{} frames under a {limit}-byte pool",
+                    reader.num_batches()
+                );
+                for index in 0..reader.num_batches() {
+                    let batch = reader.read_batch(index).unwrap();
+                    for row in 0..batch.num_rows {
+                        let ScalarValue::Int64(key) = batch.column(0).get_scalar(row) else {
+                            panic!("expected integer key")
+                        };
+                        assert!(!std::mem::replace(&mut seen[key as usize], true));
+                    }
+                }
+            }
+            assert!(seen.into_iter().all(|row| row));
+        }
+    }
+
+    #[test]
+    fn chunked_join_packs_build_frames_into_few_probe_passes() {
+        let probe_schema = Arc::new(Schema::new(vec![Field::new("pk", DataType::Int64, false)]));
+        let build_schema = Arc::new(Schema::new(vec![Field::new("bk", DataType::Int64, true)]));
+        let runtime: Arc<dyn SpillRuntime> =
+            Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        let write = |schema: &Arc<Schema>, frames: i64, rows: i64| {
+            let mut writer = runtime.create_spill_file("chunked_join_test").unwrap();
+            for frame in 0..frames {
+                writer
+                    .write_batch(&int_batch(schema, frame * rows..(frame + 1) * rows))
+                    .unwrap();
+            }
+            writer.finish().unwrap()
+        };
+        // 200 frames of 8 build rows, as a recursive split of a hot partition leaves them.
+        let build = write(&build_schema, 200, 8);
+        let probe = write(&probe_schema, 4, 1000);
+        for pool in [None, Some(MemoryPool::new(64 << 20))] {
+            let metrics = OperatorMetrics::new_arc();
+            let source = GraceSource {
+                partitions: Vec::new(),
+                join_type: JoinType::Left,
+                probe_schema: probe_schema.clone(),
+                build_schema: build_schema.clone(),
+                output_schema: Arc::new(probe_schema.merge(&build_schema)),
+                probe_keys: vec![goose_ir::col("pk")],
+                build_keys: vec![goose_ir::col("bk")],
+                null_equals_null: vec![false],
+                residual_filter: None,
+                output_projection: None,
+                metrics: metrics.clone(),
+                spill_runtime: runtime.clone(),
+            };
+            let params = GraceJoinParams {
+                plan: &source,
+                batch_size: 1024,
+                drivers: 1,
+                memory_pool: pool.clone(),
+                cancelled: None,
+                parent_cancelled: None,
+            };
+            let (mut rows, mut matched) = (0, 0);
+            chunked_join(&*build, &*probe, &params, &mut |batch| {
+                rows += batch.active_rows();
+                for row in batch.active_indices() {
+                    if let ScalarValue::Int64(key) = batch.column(1).get_scalar(row) {
+                        assert_eq!(batch.column(0).get_scalar(row), ScalarValue::Int64(key));
+                        matched += 1;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!((rows, matched), (4000, 1600));
+            // One table covers every frame, so no pass carries probe matches to a next one.
+            assert_eq!(metrics.spill_files.load(Ordering::Relaxed), 0);
+            if let Some(pool) = pool {
+                assert_eq!(pool.reserved_bytes(), 0);
+            }
+        }
     }
 }

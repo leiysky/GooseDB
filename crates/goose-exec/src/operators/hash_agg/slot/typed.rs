@@ -15,9 +15,14 @@
 //! Flat typed columnar accumulators: one column of per-group state for each
 //! aggregate, with monomorphized inner loops and no per-row dispatch.
 
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_vector::FlatVector;
 
 use super::f64_gt_sql;
 use super::f64_lt_sql;
@@ -30,9 +35,129 @@ use crate::operators::hash_agg::count_distinct::DistinctCounts;
 use crate::operators::hash_agg::extended;
 use crate::operators::hash_agg::numeric::NumericAcc;
 
+/// String, binary and variant extrema with the heap bytes their values own,
+/// adjusted on each update so accounting never walks the groups.
+pub(in crate::operators::hash_agg) struct ViewExtremaCol {
+    col: ViewExtrema,
+    heap: usize,
+}
+
+impl ViewExtremaCol {
+    fn new(is_min: bool) -> Self {
+        Self {
+            col: ViewExtrema {
+                values: Vec::new(),
+                is_min,
+            },
+            heap: 0,
+        }
+    }
+
+    /// Applies one row at a time so each replaced value adjusts the total.
+    pub(super) fn update(&mut self, flat: &FlatVector, rows: impl Iterator<Item = (usize, usize)>) {
+        for (group, row) in rows {
+            let before = scalar_heap_bytes(&self.col.values[group]);
+            self.col.update(flat, std::iter::once((group, row)));
+            self.replaced(before, group);
+        }
+    }
+
+    pub(super) fn add_scalar(&mut self, group: usize, value: &ScalarValue) {
+        let before = scalar_heap_bytes(&self.col.values[group]);
+        self.col.add_scalar(group, value);
+        self.replaced(before, group);
+    }
+
+    fn replaced(&mut self, before: usize, group: usize) {
+        self.heap = self.heap - before + scalar_heap_bytes(&self.col.values[group]);
+    }
+
+    fn bytes(&self) -> usize {
+        self.col
+            .values
+            .capacity()
+            .saturating_mul(size_of::<ScalarValue>())
+            .saturating_add(self.heap)
+    }
+}
+
+impl std::ops::Deref for ViewExtremaCol {
+    type Target = ViewExtrema;
+
+    fn deref(&self) -> &ViewExtrema {
+        &self.col
+    }
+}
+
+/// Row-at-a-time states with the dynamic bytes they own. Updates through this
+/// column adjust the total by the change in the touched state. Writes through
+/// `DerefMut` cannot report that change, so the next measurement recounts.
+pub(in crate::operators::hash_agg) struct FallbackSlots {
+    slots: Vec<AggSlot>,
+    dynamic: AtomicUsize,
+    recount: AtomicBool,
+}
+
+impl FallbackSlots {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            dynamic: AtomicUsize::new(0),
+            recount: AtomicBool::new(false),
+        }
+    }
+
+    fn push(&mut self, slot: AggSlot) {
+        let dynamic = self.dynamic.get_mut();
+        *dynamic = dynamic.saturating_add(slot.approx_memory_bytes());
+        self.slots.push(slot);
+    }
+
+    fn reserve(&mut self, extra: usize) {
+        self.slots.reserve(extra);
+    }
+
+    fn update(&mut self, group: usize, apply: impl FnOnce(&mut AggSlot)) {
+        let slot = &mut self.slots[group];
+        let before = slot.approx_memory_bytes();
+        apply(slot);
+        let after = slot.approx_memory_bytes();
+        let dynamic = self.dynamic.get_mut();
+        *dynamic = dynamic.saturating_sub(before).saturating_add(after);
+    }
+
+    /// Bytes the states own beyond their inline size.
+    fn dynamic_bytes(&self) -> usize {
+        if !self.recount.load(Ordering::Relaxed) {
+            return self.dynamic.load(Ordering::Relaxed);
+        }
+        let total = self.slots.iter().fold(0usize, |sum, slot| {
+            sum.saturating_add(slot.approx_memory_bytes())
+        });
+        self.dynamic.store(total, Ordering::Relaxed);
+        self.recount.store(false, Ordering::Relaxed);
+        total
+    }
+}
+
+impl std::ops::Deref for FallbackSlots {
+    type Target = Vec<AggSlot>;
+
+    fn deref(&self) -> &Vec<AggSlot> {
+        &self.slots
+    }
+}
+
+impl std::ops::DerefMut for FallbackSlots {
+    fn deref_mut(&mut self) -> &mut Vec<AggSlot> {
+        *self.recount.get_mut() = true;
+        &mut self.slots
+    }
+}
+
 pub(in crate::operators::hash_agg) enum TypedAccCol {
     Numeric(NumericAcc),
-    ViewExtrema(ViewExtrema),
+    ViewExtrema(ViewExtremaCol),
     Distinct(DistinctCounts),
     Count(Vec<u64>),
     SumI64 {
@@ -57,7 +182,7 @@ pub(in crate::operators::hash_agg) enum TypedAccCol {
         has_val: Vec<u8>,
         is_min: bool,
     },
-    Fallback(Vec<AggSlot>),
+    Fallback(FallbackSlots),
 }
 
 impl TypedAccCol {
@@ -66,7 +191,7 @@ impl TypedAccCol {
             return if spec.func == AggFunc::Count {
                 Self::Distinct(DistinctCounts::new(&spec.input_type))
             } else {
-                Self::Fallback(Vec::new())
+                Self::Fallback(FallbackSlots::new())
             };
         }
         if let Some(col) = NumericAcc::new(spec) {
@@ -102,32 +227,26 @@ impl TypedAccCol {
                         }
                     }
                     DataType::Utf8 | DataType::Binary | DataType::Variant => {
-                        Self::ViewExtrema(ViewExtrema {
-                            values: Vec::new(),
-                            is_min,
-                        })
+                        Self::ViewExtrema(ViewExtremaCol::new(is_min))
                     }
                     DataType::Float32 | DataType::Float64 => Self::ExtremumF64 {
                         vals: Vec::new(),
                         has_val: Vec::new(),
                         is_min,
                     },
-                    _ => Self::Fallback(Vec::new()),
+                    _ => Self::Fallback(FallbackSlots::new()),
                 }
             }
-            _ => Self::Fallback(Vec::new()),
+            _ => Self::Fallback(FallbackSlots::new()),
         }
     }
 
+    /// Constant time in the number of groups, so a driver can recharge its
+    /// state after every batch.
     pub(super) fn approx_memory_bytes(&self, spec: &AggSpec) -> usize {
         match self {
             Self::Numeric(col) => col.approx_memory_bytes(),
-            Self::ViewExtrema(col) => col.values.iter().fold(
-                col.values
-                    .capacity()
-                    .saturating_mul(size_of::<ScalarValue>()),
-                |sum, v| sum.saturating_add(scalar_heap_bytes(v)),
-            ),
+            Self::ViewExtrema(col) => col.bytes(),
             Self::Distinct(col) => col.approx_memory_bytes(),
             Self::Count(v) => v.capacity().saturating_mul(std::mem::size_of::<u64>()),
             Self::SumI64 { sums, has_val } => sums
@@ -162,9 +281,7 @@ impl TypedAccCol {
                         .len()
                         .saturating_mul(size_of::<extended::ExtendedAgg>())
                 } else {
-                    slots.iter().fold(0usize, |sum, slot| {
-                        sum.saturating_add(slot.approx_memory_bytes())
-                    })
+                    slots.dynamic_bytes()
                 };
                 slots
                     .capacity()
@@ -212,7 +329,10 @@ impl TypedAccCol {
             }
             Self::Distinct(col) => col.push(),
             Self::Numeric(col) => col.push(),
-            Self::ViewExtrema(col) => col.values.push(ScalarValue::Null(spec.output_type.clone())),
+            Self::ViewExtrema(col) => col
+                .col
+                .values
+                .push(ScalarValue::Null(spec.output_type.clone())),
             Self::Fallback(v) => v.push(AggSlot::new(spec)),
         }
     }
@@ -247,7 +367,7 @@ impl TypedAccCol {
             }
             Self::Distinct(col) => col.reserve(extra),
             Self::Numeric(col) => col.reserve(extra),
-            Self::ViewExtrema(col) => col.values.reserve(extra),
+            Self::ViewExtrema(col) => col.col.values.reserve(extra),
             Self::Fallback(v) => v.reserve(extra),
         }
     }
@@ -346,7 +466,7 @@ impl TypedAccCol {
             (Self::Distinct(a), Self::Distinct(b)) => a.merge(dst, b, src),
             (Self::Numeric(a), Self::Numeric(b)) => a.merge(dst, b, src),
             (Self::ViewExtrema(a), Self::ViewExtrema(b)) => a.add_scalar(dst, &b.values[src]),
-            (Self::Fallback(a), Self::Fallback(b)) => a[dst].merge(&b[src]),
+            (Self::Fallback(a), Self::Fallback(b)) => a.update(dst, |slot| slot.merge(&b[src])),
             _ => unreachable!(),
         }
     }
@@ -422,7 +542,89 @@ impl TypedAccCol {
             Self::Distinct(col) => col.add(gid, sv),
             Self::Numeric(col) => col.add_scalar(gid, sv),
             Self::ViewExtrema(col) => col.add_scalar(gid, sv),
-            Self::Fallback(slots) => slots[gid].add_scalar(sv),
+            Self::Fallback(slots) => slots.update(gid, |slot| slot.add_scalar(sv)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::Expr;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+
+    use super::*;
+
+    fn spec(func: AggFunc, distinct: bool) -> AggSpec {
+        let schema = Schema::new(vec![Field::new("v", DataType::Utf8, true)]);
+        let expr = Expr::Aggregate {
+            func,
+            args: vec![goose_ir::col("v")],
+            distinct,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Utf8,
+        };
+        AggSpec::from_expr(&expr, &schema).unwrap()
+    }
+
+    fn text(group: usize, round: usize) -> ScalarValue {
+        ScalarValue::Utf8("x".repeat(1 + (group * 7 + round * 13) % 97))
+    }
+
+    #[test]
+    fn variable_width_states_account_their_heap_without_walking_groups() {
+        let groups = 10_000;
+        for spec in [spec(AggFunc::Min, false), spec(AggFunc::Max, true)] {
+            let mut col = TypedAccCol::new(&spec);
+            for group in 0..groups {
+                col.push_default(&spec);
+                col.add_scalar_at(group, &text(group, 0));
+            }
+            let mut other = TypedAccCol::new(&spec);
+            for group in 0..groups {
+                other.push_default(&spec);
+                other.add_scalar_at(group, &text(group, 1));
+            }
+            for group in 0..groups {
+                col.add_scalar_at(group, &text(group, 2));
+                col.merge_entry_from(group, &other, group);
+            }
+            let walked = match &col {
+                TypedAccCol::ViewExtrema(col) => col
+                    .values
+                    .iter()
+                    .map(scalar_heap_bytes)
+                    .sum::<usize>()
+                    .saturating_add(col.values.capacity() * size_of::<ScalarValue>()),
+                TypedAccCol::Fallback(slots) => slots
+                    .iter()
+                    .map(AggSlot::approx_memory_bytes)
+                    .sum::<usize>()
+                    .saturating_add(slots.capacity() * size_of::<AggSlot>()),
+                _ => unreachable!("variable-width state"),
+            };
+            assert_eq!(col.approx_memory_bytes(&spec), walked);
+            // The tracked totals do not read the groups.
+            if let TypedAccCol::Fallback(slots) = &col {
+                assert!(!slots.recount.load(Ordering::Relaxed));
+            }
+        }
+
+        // Writes outside the column's own updates force one recount.
+        let spec = spec(AggFunc::Max, true);
+        let mut col = TypedAccCol::new(&spec);
+        col.push_default(&spec);
+        let before = col.approx_memory_bytes(&spec);
+        let TypedAccCol::Fallback(slots) = &mut col else {
+            unreachable!()
+        };
+        slots[0].add_scalar(&ScalarValue::Utf8("y".repeat(4096)));
+        let after = col.approx_memory_bytes(&spec);
+        assert!(after >= before + 4096, "{before} -> {after}");
+        let TypedAccCol::Fallback(slots) = &col else {
+            unreachable!()
+        };
+        assert!(!slots.recount.load(Ordering::Relaxed));
     }
 }

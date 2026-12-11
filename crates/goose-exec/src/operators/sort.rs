@@ -264,6 +264,13 @@ fn sort_batches_parallel_with_reservation(
     reservation: &mut MemoryReservation,
 ) -> exn::Result<Vec<RowVector>, ExecError> {
     let total_rows: usize = batches.iter().map(|b| b.active_rows()).sum();
+    // Row indices are u32. A larger run reports a memory miss before copying any
+    // input, so an external sort writes it as smaller sorted runs instead.
+    if total_rows > u32::MAX as usize {
+        exn::bail!(ExecError::memory_limit_exceeded(format!(
+            "Sort run of {total_rows} rows exceeds the u32 row index limit"
+        )));
+    }
     let input_bytes = estimate_batches_bytes(batches);
     let copied_bytes = batches
         .iter()

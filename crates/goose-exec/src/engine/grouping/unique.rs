@@ -406,6 +406,12 @@ where
     use std::sync::atomic::AtomicU8;
     use std::sync::atomic::Ordering;
 
+    // Row IDs are stored as `u32` and `row + 1` marks an occupied slot, so every
+    // row and its successor must fit without wrapping to the empty marker.
+    if num_rows >= u32::MAX as usize {
+        return Ok(BuildColUniqueCheck::Unsupported);
+    }
+
     // 1. Cheap single-thread prefix check rejects non-unique columns in microseconds.
     let prefix = num_rows.min(BUILD_UNIQUE_PREFIX_ROWS);
     let prefix_cap = (prefix * 2).next_power_of_two().max(64);
@@ -807,6 +813,26 @@ mod tests {
             batch(&[Some(3), Some(5)]),
             batch(&[Some(4), Some(3)])
         ]));
+    }
+
+    #[test]
+    fn view_unique_check_declines_row_counts_beyond_u32_row_ids() {
+        let config = crate::ExecutionConfig::default();
+        let catalog = std::collections::HashMap::new();
+        let ctx = ExecutionContext::local(&config, &catalog);
+        // `row + 1` of the last row would wrap to the empty-slot marker, so the
+        // check must decline before reading a single row.
+        for num_rows in [u32::MAX as usize, u32::MAX as usize + 1, usize::MAX] {
+            let result = verify_view_slice_unique(
+                num_rows,
+                None,
+                |_| unreachable!("no row is hashed"),
+                |_, _| unreachable!("no row is compared"),
+                &ctx,
+            )
+            .unwrap();
+            assert_eq!(result, BuildColUniqueCheck::Unsupported);
+        }
     }
 
     #[test]

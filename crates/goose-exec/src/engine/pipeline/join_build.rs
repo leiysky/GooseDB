@@ -542,14 +542,17 @@ pub(super) fn execute_grace_join_step(
     );
     let probe_schema = Arc::new(left.schema());
     let build_schema = Arc::new(right.schema());
-    let probe_writers = Arc::new(GracePartitionWriters::new(
-        "grace_probe",
-        spilled.probe_keys.clone(),
-        Arc::clone(&spill_rt),
-        Arc::clone(&spilled.metrics),
-        0,
-        spilled.build_readers.len(),
-    ));
+    let probe_writers = Arc::new(
+        GracePartitionWriters::new(
+            "grace_probe",
+            spilled.probe_keys.clone(),
+            Arc::clone(&spill_rt),
+            Arc::clone(&spilled.metrics),
+            0,
+            spilled.build_readers.len(),
+        )
+        .with_memory_pool(ctx.memory_pool.clone()),
+    );
     let left_pipe = match probe_input {
         GraceProbeInput::Plan(plan, mut filters) => {
             filters.extend(spilled.filter);

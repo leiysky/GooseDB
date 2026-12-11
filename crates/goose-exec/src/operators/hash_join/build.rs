@@ -1123,12 +1123,11 @@ impl HashJoinTable {
                 });
             }
         }
-        let compacted = {
-            let _phase = goose_ir::timeline::phase("compact input");
-            compact_batches_fast(batches, drivers)
-        };
-        let n = compacted.iter().try_fold(0usize, |rows, batch| {
-            rows.checked_add(batch.num_rows)
+        // Compaction keeps exactly the active rows. Count them first so an input
+        // beyond the row-ID range fails before it is copied; a spilled partition
+        // treats this overflow as a signal to split its build into chunks.
+        let n = batches.iter().try_fold(0usize, |rows, batch| {
+            rows.checked_add(batch.active_rows())
                 .ok_or_else(|| ExecError::overflow("Hash join build row count overflow"))
         })?;
         // u32::MAX is the chain terminator and must never identify a row.
@@ -1137,6 +1136,10 @@ impl HashJoinTable {
                 "Hash join build has too many rows for its row IDs",
             )));
         }
+        let compacted = {
+            let _phase = goose_ir::timeline::phase("compact input");
+            compact_batches_fast(batches, drivers)
+        };
 
         let key_ordinal = |key: &Expr| {
             let expr = match key {

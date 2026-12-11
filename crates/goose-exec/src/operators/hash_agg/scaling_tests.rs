@@ -45,8 +45,13 @@ fn batch_probe_checks_keys_at_wrapped_neighbor_before_reusing_a_group() {
         Vector::from_scalars(&DataType::Int32, &[10, 20, 30].map(ScalarValue::Int32)).unwrap();
     let resolved = ResolvedKeyVec::from_vector(&col);
     let readers = [resolved.as_reader()];
-    let home = table.slots.len() as u64 - 1;
-    let other = home + table.slots.len() as u64;
+    let mask = table.slots.len() - 1;
+    let [home, other]: [u64; 2] = (0u64..)
+        .filter(|&h| super::table::slot_hash(h) as usize & mask == mask)
+        .take(2)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
     let hashes = [home, other, other];
     let mut groups = Vec::new();
 

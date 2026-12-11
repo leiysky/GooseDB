@@ -45,6 +45,7 @@ use crate::error::ExecError;
 use crate::memory_pool::spill_partitions;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::hash_join::spill::StagedSpillPartition;
 use crate::spill_arbiter::SpillWork;
 use crate::spill_buffer::charge_batch;
 use crate::spill_buffer::finish_spill_partitions;
@@ -139,7 +140,7 @@ pub(crate) struct AggSpillCoordinator {
     pub(super) partial_schema: Arc<Schema>,
     spill_runtime: Arc<dyn SpillRuntime>,
     pub(super) batch_size: usize,
-    writers: Vec<Mutex<Option<Box<dyn SpillFileWriter>>>>,
+    writers: Vec<Mutex<StagedSpillPartition>>,
     drivers: usize,
     spilled: AtomicBool,
     /// Rotates the first partition each flush visits, so concurrent drivers
@@ -163,7 +164,15 @@ impl AggSpillCoordinator {
         )
         .max(drivers.clamp(1, 64).next_power_of_two());
         let partial_schema = exec.partial_state_schema();
-        let writers = (0..parts).map(|_| Mutex::new(None)).collect();
+        let writers = (0..parts)
+            .map(|_| {
+                Mutex::new(StagedSpillPartition::new(
+                    exec.memory_pool.clone(),
+                    parts,
+                    "HashAggSpillStaging",
+                ))
+            })
+            .collect();
         Self {
             exec,
             partial_schema,
@@ -374,21 +383,38 @@ impl AggSpillCoordinator {
         let start = self.next_start.fetch_add(1, Ordering::Relaxed) % buckets.len().max(1);
         let mut buckets: Vec<_> = buckets.into_iter().enumerate().collect();
         buckets.rotate_left(start);
+        // A forced spill must return memory, so it writes its slices at once.
+        let direct = work.is_some();
         for (part, rows) in buckets {
             if rows.is_empty() {
                 continue;
             }
             let sub_batch = slice_partition_rows(batch, &rows);
-            let mut slot = self.writers[part].lock();
-            let before = work
-                .as_ref()
-                .and_then(|_| slot.as_ref())
-                .map_or(0, |w| w.retained_bytes());
-            let writer = self.open_spill_writer(&mut slot, seed, part)?;
-            let written = self.write_partial(writer, &sub_batch)?;
-            if let Some(work) = &mut work {
-                work.record(written, before, writer.retained_bytes())?;
-            }
+            self.writers[part]
+                .lock()
+                .push(sub_batch, direct, &mut |slot, frame| {
+                    self.write_frame(slot, seed, part, frame, work.as_deref_mut())
+                })?;
+        }
+        Ok(())
+    }
+
+    fn write_frame(
+        &self,
+        slot: &mut Option<Box<dyn SpillFileWriter>>,
+        depth: u64,
+        part: usize,
+        frame: &RowVector,
+        work: Option<&mut SpillWork>,
+    ) -> exn::Result<(), ExecError> {
+        let before = work
+            .as_ref()
+            .and(slot.as_ref())
+            .map_or(0, |w| w.retained_bytes());
+        let writer = self.open_spill_writer(slot, depth, part)?;
+        let written = self.write_partial(writer, frame)?;
+        if let Some(work) = work {
+            work.record(written, before, writer.retained_bytes())?;
         }
         Ok(())
     }
@@ -413,8 +439,10 @@ impl AggSpillCoordinator {
         }
 
         let mut readers = Vec::new();
-        for slot in &self.writers {
-            if let Some(writer) = slot.lock().take() {
+        for (part, slot) in self.writers.iter().enumerate() {
+            let mut slot = slot.lock();
+            slot.flush(&mut |writer, frame| self.write_frame(writer, 0, part, frame, None))?;
+            if let Some(writer) = slot.writer.take() {
                 readers.push(writer.finish().map_err(ExecError::from_io)?);
             }
         }
@@ -564,51 +592,48 @@ impl AggSpillCoordinator {
             spill_working_bytes(reader.as_ref(), 2).unwrap_or(0),
             memory_pool.as_deref(),
         );
-        let mut counts = vec![0usize; parts];
-        let mut sub_writers: Vec<Option<Box<dyn SpillFileWriter>>> =
-            (0..parts).map(|_| None).collect();
+        let mut sub_writers: Vec<_> = (0..parts)
+            .map(|_| StagedSpillPartition::new(memory_pool.clone(), parts, "HashAggSpillStaging"))
+            .collect();
         let mut hash_buf = Vec::new();
-
-        let mut write_sub = |batch: &RowVector,
-                             sub_writers: &mut [Option<Box<dyn SpillFileWriter>>],
-                             hash_buf: &mut Vec<u64>|
-         -> exn::Result<(), ExecError> {
-            let buckets = partition_batch_by_leading_keys(batch, num_keys, seed, hash_buf, parts);
-            for (part, rows) in buckets.into_iter().enumerate() {
-                if rows.is_empty() {
-                    continue;
-                }
-                let sub_batch = slice_partition_rows(batch, &rows);
-                counts[part] += rows.len();
-                let writer =
-                    self.open_spill_writer(&mut sub_writers[part], u64::from(next_depth), part)?;
-                self.write_partial(writer, &sub_batch)?;
+        let write = |part: usize| {
+            move |slot: &mut Option<Box<dyn SpillFileWriter>>, frame: &RowVector| {
+                self.write_frame(slot, u64::from(next_depth), part, frame, None)
             }
-            Ok(())
         };
 
         for batch_idx in 0..reader.num_batches() {
             check_cancelled(cancelled, parent_cancelled)?;
             let (batch, _input_charge) =
                 read_partial(reader.as_ref(), batch_idx, memory_pool.clone())?;
-            if batch.num_rows > 0 {
-                write_sub(&batch, &mut sub_writers, &mut hash_buf)?;
+            if batch.num_rows == 0 {
+                continue;
+            }
+            let buckets =
+                partition_batch_by_leading_keys(&batch, num_keys, seed, &mut hash_buf, parts);
+            for (part, rows) in buckets.into_iter().enumerate() {
+                if !rows.is_empty() {
+                    let sub_batch = slice_partition_rows(&batch, &rows);
+                    sub_writers[part].push(sub_batch, false, &mut write(part))?;
+                }
             }
         }
         drop(reader);
 
-        if counts.iter().filter(|&&n| n > 0).count() <= 1 {
+        if sub_writers.iter().filter(|w| w.rows() > 0).count() <= 1 {
             exn::bail!(ExecError::memory_limit_exceeded(
                 "Aggregate spill partition made no progress"
             ));
         }
         let mut sub_readers = Vec::with_capacity(parts);
-        for writer_opt in sub_writers {
-            if let Some(writer) = writer_opt {
-                sub_readers.push(Some(writer.finish().map_err(ExecError::from_io)?));
-            } else {
-                sub_readers.push(None);
-            }
+        for (part, mut slot) in sub_writers.into_iter().enumerate() {
+            slot.flush(&mut write(part))?;
+            sub_readers.push(
+                slot.writer
+                    .take()
+                    .map(|writer| writer.finish().map_err(ExecError::from_io))
+                    .transpose()?,
+            );
         }
 
         for reader_opt in sub_readers {
