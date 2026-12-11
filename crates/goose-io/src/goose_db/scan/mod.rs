@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(super) mod coalesce;
+pub(crate) mod cursor;
+mod local_uring;
+pub(super) mod packed_exec;
 mod prefetch;
 mod read;
 mod stats;
@@ -240,11 +244,11 @@ pub struct GooseTableSource {
 /// Zstd dictionary bytes) shared across sub-stripe morsels of the same split stripe so each
 /// split stripe reads and decodes its metadata exactly once.
 pub(super) struct SharedColMeta {
-    index: PageIndex,
+    pub(super) index: PageIndex,
     pub(super) dict: Option<Arc<goose_vector::Vector>>,
-    fsst: Option<Arc<FsstTable>>,
-    raw_zdict: Option<Bytes>,
-    narrow_decimal_i64: bool,
+    pub(super) fsst: Option<Arc<FsstTable>>,
+    pub(super) raw_zdict: Option<Bytes>,
+    pub(super) narrow_decimal_i64: bool,
     /// Optional whole-column data slice prefetched once on unfiltered sub-stripe scans so all
     /// morsels of a split stripe share a single coalesced I/O without per-morsel syscalls.
     pub(super) prefetched_data: Option<Bytes>,
@@ -261,39 +265,45 @@ impl std::fmt::Debug for SharedStripeMeta {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct GooseMorsel {
-    location: String,
-    catalog: Arc<CatalogView>,
-    stripe_run: StripeRun,
-    stripe_local_idx: usize,
-    stripe_id: u64,
-    /// Full row count of the backing stripe (used for page-index validation).
-    num_rows: usize,
-    /// Estimated rows owned by this morsel (equal to `num_rows` unless split by `page_range`).
-    estimated_rows: usize,
-    /// Optional sub-stripe `[start_page, end_page)` range for page-level parallel morsel
-    /// splitting.
-    page_range: Option<(usize, usize)>,
-    /// Shared per-stripe column metadata cache for sub-stripe morsels of a split stripe.
-    pub(super) shared_meta: Option<Arc<SharedStripeMeta>>,
-    /// Ensures `shared_meta.remaining_morsels` is decremented at most once across eager release
-    /// and `Drop` (preventing leaks on `LIMIT` or cancellation).
-    shared_released: AtomicBool,
-    /// Optional cross-stripe async prefetch ticket on remote object-store scans.
-    prefetch: Option<Arc<PrefetchMorselTicket>>,
-    estimated_bytes: u64,
-    needed_cols: Vec<usize>,
-    schema: Arc<Schema>,
-    pub(super) predicates: Vec<(usize, Vec<EarlyPredicate>)>,
-    projection: Vec<usize>,
-    output_schema: Arc<Schema>,
+pub(crate) struct GooseMorselSourceCtx {
+    pub(super) reader: LocationReader,
+    pub(super) scan_options: ObjectStoreScanOptions,
+    pub(super) scan_metrics: Arc<GooseScanCounters>,
+    pub(super) scratch_pool: Arc<parking_lot::Mutex<Vec<(PageDecodeScratch, V2StripeDecomp)>>>,
 }
 
-impl GooseMorsel {
-    fn release_shared_meta(&self) {
-        if self.shared_released.swap(true, Ordering::AcqRel) {
+impl std::fmt::Debug for GooseMorselSourceCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GooseMorselSourceCtx")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct GooseMorselLease {
+    pub(super) shared_meta: Option<Arc<SharedStripeMeta>>,
+    pub(super) prefetch: Option<Arc<PrefetchMorselTicket>>,
+    released: AtomicBool,
+}
+
+impl GooseMorselLease {
+    pub(super) fn new(
+        shared_meta: Option<Arc<SharedStripeMeta>>,
+        prefetch: Option<Arc<PrefetchMorselTicket>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            shared_meta,
+            prefetch,
+            released: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn release(&self) {
+        if self.released.swap(true, Ordering::AcqRel) {
             return;
+        }
+        if let Some(ticket) = &self.prefetch {
+            ticket.release();
         }
         if let Some(shared) = &self.shared_meta {
             let mut cur = shared.remaining_morsels.load(Ordering::Acquire);
@@ -315,19 +325,141 @@ impl GooseMorsel {
             }
         }
     }
+}
 
-    fn release_resources(&self) {
-        if let Some(ticket) = &self.prefetch {
-            ticket.release();
-        }
-        self.release_shared_meta();
+impl Drop for GooseMorselLease {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
-impl Drop for GooseMorsel {
-    fn drop(&mut self) {
-        self.release_resources();
+#[derive(Clone, Debug)]
+pub(super) struct GooseFilterStage {
+    pub(super) local_col: usize,
+    pub(super) orig_col: usize,
+    pub(super) est_selectivity: f64,
+    pub(super) is_unprojected_advisory: bool,
+    pub(super) preds: Vec<EarlyPredicate>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct GoosePushedAggPlan {
+    /// Specs with `output_slot` / `left_slot` / `right_slot` mapped to `local_col`
+    /// (`0..needed_cols.len()`).
+    pub(super) aggs: Vec<goose_vector::ScanAggSpec>,
+    pub(super) partial_schema: Arc<Schema>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GooseMorsel {
+    pub(super) source_ctx: Arc<GooseMorselSourceCtx>,
+    pub(super) location: String,
+    pub(super) catalog: Arc<CatalogView>,
+    pub(super) stripe_run: StripeRun,
+    pub(super) stripe_local_idx: usize,
+    pub(super) stripe_id: u64,
+    pub(super) stripe_row_offset: u64,
+    pub(super) delete_positions: Option<Arc<roaring::RoaringTreemap>>,
+    /// Full row count of the backing stripe (used for page-index validation).
+    pub(super) num_rows: usize,
+    /// Estimated rows owned by this morsel (equal to `num_rows` unless split by `page_range`).
+    pub(super) estimated_rows: usize,
+    /// Optional sub-stripe `[start_page, end_page)` range for page-level parallel morsel
+    /// splitting.
+    pub(super) page_range: Option<(usize, usize)>,
+    pub(in crate::goose_db) shared_meta: Option<Arc<SharedStripeMeta>>,
+    /// Refcounted shared metadata + prefetch ticket lease across derived morsel clones.
+    pub(super) lease: Arc<GooseMorselLease>,
+    pub(super) estimated_bytes: u64,
+    pub(super) needed_cols: Vec<usize>,
+    pub(super) schema: Arc<Schema>,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "inspected by white-box morsel planning tests")
+    )]
+    pub(in crate::goose_db) predicates: Vec<(usize, Vec<EarlyPredicate>)>,
+    pub(super) stages: Vec<GooseFilterStage>,
+    pub(super) filter_feedback: Option<Arc<crate::table_source::AdaptiveFilterFeedback>>,
+    pub(super) projection: Vec<usize>,
+    pub(super) output_schema: Arc<Schema>,
+    /// Per-`local_col` flag opting `Decimal(1..=18, _)` output decoding into 64-bit
+    /// `FlatVector::Int64`.
+    pub(super) narrow_decimal_cols: Vec<bool>,
+    /// Optional compressed-domain pushed morsel aggregate specification.
+    pub(super) pushed_agg: Option<Arc<GoosePushedAggPlan>>,
+}
+
+impl GooseMorsel {
+    #[inline]
+    pub(super) fn prefetch(&self) -> Option<&Arc<PrefetchMorselTicket>> {
+        self.lease.prefetch.as_ref()
     }
+
+    pub(super) fn release_resources(&self) {
+        self.lease.release();
+    }
+
+    #[inline]
+    pub(super) fn is_instant_count_star(&self) -> bool {
+        self.stages.is_empty()
+            && self.page_range.is_none()
+            && self.pushed_agg.as_ref().is_some_and(|p| {
+                p.aggs
+                    .iter()
+                    .all(|a| matches!(a.op, goose_vector::ScanAggOp::CountStar))
+            })
+    }
+
+    pub(super) fn active_output_local_cols(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut push = |lc: usize| {
+            if !out.contains(&lc) {
+                out.push(lc);
+            }
+        };
+        if let Some(plan) = &self.pushed_agg {
+            for agg in &plan.aggs {
+                match agg.op {
+                    goose_vector::ScanAggOp::CountStar => {}
+                    goose_vector::ScanAggOp::CountCol { output_slot }
+                    | goose_vector::ScanAggOp::SumCol { output_slot }
+                    | goose_vector::ScanAggOp::MinCol { output_slot }
+                    | goose_vector::ScanAggOp::MaxCol { output_slot } => push(output_slot),
+                    goose_vector::ScanAggOp::SumAdjustedProduct {
+                        left_slot,
+                        right_slot,
+                        ..
+                    } => {
+                        push(left_slot);
+                        push(right_slot);
+                    }
+                }
+            }
+        } else {
+            for &lc in &self.projection {
+                push(lc);
+            }
+        }
+        out
+    }
+}
+
+/// Attaches a file-level Iceberg position-delete / Puffin DV bitmap to a `.goose` morsel.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired into Iceberg v2/v3 position-delete and Puffin deletion-vector reader"
+    )
+)]
+pub(crate) fn with_goose_delete_positions(
+    morsel: &IoMorsel,
+    delete_positions: Arc<roaring::RoaringTreemap>,
+) -> Option<IoMorsel> {
+    let gm = morsel.downcast_custom::<GooseMorsel>()?;
+    let mut next = gm.clone();
+    next.delete_positions = Some(delete_positions);
+    Some(IoMorsel::custom(next))
 }
 
 impl CustomMorsel for GooseMorsel {
@@ -337,19 +469,26 @@ impl CustomMorsel for GooseMorsel {
     fn estimated_rows(&self) -> usize {
         self.estimated_rows
     }
+    fn planned_scan_bytes(&self) -> Option<u64> {
+        Some(self.estimated_bytes)
+    }
     fn estimated_storage_bytes(&self) -> Option<u64> {
         Some(self.estimated_bytes)
     }
     fn pending_io_signal(&self) -> Option<(Arc<dyn goose_vector::IoWakeSignal>, u64)> {
-        self.prefetch
-            .as_deref()
-            .and_then(PrefetchMorselTicket::pending_io_signal)
+        if self.is_instant_count_star() {
+            return None;
+        }
+        self.prefetch()
+            .and_then(|t| PrefetchMorselTicket::pending_io_signal(t.as_ref()))
     }
 
     fn waiting_for_io(&self) -> bool {
-        self.prefetch
-            .as_deref()
-            .is_some_and(PrefetchMorselTicket::waiting_for_io)
+        if self.is_instant_count_star() {
+            return false;
+        }
+        self.prefetch()
+            .is_some_and(|t| PrefetchMorselTicket::waiting_for_io(t.as_ref()))
     }
 
     fn io_state(&self) -> goose_vector::MorselIoState {
@@ -362,8 +501,133 @@ impl CustomMorsel for GooseMorsel {
     fn locality_key(&self) -> Option<&str> {
         Some(&self.location)
     }
+    fn locality_offset(&self) -> u64 {
+        self.page_range.map_or(0, |(s, _)| s as u64)
+    }
     fn locality_sub_id(&self) -> u64 {
         self.stripe_id
+    }
+
+    fn with_narrow_decimal_outputs(&self, output_slots: &[usize]) -> Option<Arc<dyn CustomMorsel>> {
+        if self.pushed_agg.is_some() {
+            return None;
+        }
+        let sv = self
+            .catalog
+            .stripe_by_loc(self.stripe_run, self.stripe_local_idx)
+            .ok()?;
+        let mut narrow = self.narrow_decimal_cols.clone();
+        if narrow.len() != self.needed_cols.len() {
+            narrow.resize(self.needed_cols.len(), false);
+        }
+        let mut changed = false;
+        for &out_slot in output_slots {
+            let Some(&local_col) = self.projection.get(out_slot) else {
+                continue;
+            };
+            let dt = &self.schema.field(local_col).data_type;
+            let orig_col = self.needed_cols[local_col];
+            let is_phys_narrow = sv
+                .column(orig_col)
+                .and_then(|c| c.paged_meta())
+                .is_ok_and(|p| p.is_narrow_decimal(dt));
+            if is_phys_narrow && !narrow[local_col] {
+                narrow[local_col] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return None;
+        }
+        let mut next = self.clone();
+        next.narrow_decimal_cols = narrow;
+        Some(Arc::new(next))
+    }
+
+    fn with_pushed_aggregates(
+        &self,
+        aggs: &[goose_vector::ScanAggSpec],
+        partial_schema: Arc<Schema>,
+    ) -> Option<Arc<dyn CustomMorsel>> {
+        if aggs.is_empty() {
+            return None;
+        }
+        let sv = self
+            .catalog
+            .stripe_by_loc(self.stripe_run, self.stripe_local_idx)
+            .ok()?;
+        let check_col = |local_col: usize| -> bool {
+            let dt = &self.schema.field(local_col).data_type;
+            if matches!(dt, goose_ir::DataType::Decimal(..)) {
+                let orig = self.needed_cols[local_col];
+                sv.column(orig)
+                    .and_then(|c| c.paged_meta())
+                    .is_ok_and(|p| p.is_narrow_decimal(dt))
+            } else {
+                true
+            }
+        };
+        let mut mapped = Vec::with_capacity(aggs.len());
+        for spec in aggs {
+            let op = match spec.op {
+                goose_vector::ScanAggOp::CountStar => goose_vector::ScanAggOp::CountStar,
+                goose_vector::ScanAggOp::CountCol { output_slot } => {
+                    let lc = *self.projection.get(output_slot)?;
+                    goose_vector::ScanAggOp::CountCol { output_slot: lc }
+                }
+                goose_vector::ScanAggOp::SumCol { output_slot } => {
+                    let lc = *self.projection.get(output_slot)?;
+                    if !check_col(lc) {
+                        return None;
+                    }
+                    goose_vector::ScanAggOp::SumCol { output_slot: lc }
+                }
+                goose_vector::ScanAggOp::MinCol { output_slot } => {
+                    let lc = *self.projection.get(output_slot)?;
+                    if !check_col(lc) {
+                        return None;
+                    }
+                    goose_vector::ScanAggOp::MinCol { output_slot: lc }
+                }
+                goose_vector::ScanAggOp::MaxCol { output_slot } => {
+                    let lc = *self.projection.get(output_slot)?;
+                    if !check_col(lc) {
+                        return None;
+                    }
+                    goose_vector::ScanAggOp::MaxCol { output_slot: lc }
+                }
+                goose_vector::ScanAggOp::SumAdjustedProduct {
+                    left_slot,
+                    right_slot,
+                    right_adj,
+                } => {
+                    let llc = *self.projection.get(left_slot)?;
+                    let rlc = *self.projection.get(right_slot)?;
+                    if !check_col(llc) || !check_col(rlc) {
+                        return None;
+                    }
+                    goose_vector::ScanAggOp::SumAdjustedProduct {
+                        left_slot: llc,
+                        right_slot: rlc,
+                        right_adj,
+                    }
+                }
+            };
+            mapped.push(goose_vector::ScanAggSpec {
+                op,
+                state_kind: spec.state_kind.clone(),
+            });
+        }
+        let mut next = self.clone();
+        next.output_schema = Arc::clone(&partial_schema);
+        next.pushed_agg = Some(Arc::new(GoosePushedAggPlan {
+            aggs: mapped,
+            partial_schema,
+        }));
+        if next.is_instant_count_star() {
+            next.lease.release();
+        }
+        Some(Arc::new(next))
     }
 }
 

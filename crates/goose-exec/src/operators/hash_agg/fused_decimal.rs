@@ -21,6 +21,13 @@
 //! pass while verifying physical magnitude bounds with an `or`-accumulator.
 //! Any wide value, NULL, unsupported encoding, or `DecimalSum` wrap leaves all
 //! accumulators untouched and falls back cleanly to the general evaluator.
+//!
+//! A column may be a dense 128-bit decimal, a dense 64-bit decimal (an `Int64`
+//! vector whose schema field is `DECIMAL(p <= 18, s)`), a dictionary over either
+//! of those, or a broadcast. Each chunk of rows is decoded into 64-bit
+//! coefficients first; a contiguous 64-bit column is read in place.
+
+use std::borrow::Cow;
 
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
@@ -67,22 +74,203 @@ impl ColKey {
         })
     }
 
-    fn resolve_dense<'a>(&self, batch: &'a RowVector) -> Option<(&'a [i128], i8)> {
+    /// Resolves the column's physical coefficients and decimal scale. Rejects NULLs,
+    /// a length that differs from the batch, and dictionary codes out of range.
+    fn resolve<'a>(&self, batch: &'a RowVector) -> Option<(ColInput<'a>, i8)> {
         let idx = batch
             .schema
             .resolve_column(self.id, self.qualifier.as_deref(), &self.name)?;
-        match batch.columns[idx].as_ref() {
+        // A 64-bit physical decimal takes its precision and scale from the schema.
+        let narrow_scale = match batch.schema.fields().get(idx)?.data_type {
+            DataType::Decimal(p @ 1..=18, s) if (0..=(p as i8)).contains(&s) => Some(s),
+            _ => None,
+        };
+        let rows = batch.num_rows;
+        match batch.columns.get(idx)?.as_ref() {
             Vector::Flat(FlatVector::Decimal128 {
                 values,
                 precision: p @ 1..=38,
                 scale,
                 nulls: None,
-            }) if (0..=(*p as i8)).contains(scale) && values.len() == batch.num_rows => {
-                Some((values.as_slice(), *scale))
+            }) if (0..=(*p as i8)).contains(scale) && values.len() == rows => {
+                Some((ColInput::Dense128(values.as_slice()), *scale))
             }
+            Vector::Flat(FlatVector::Int64 {
+                values,
+                nulls: None,
+            }) if values.len() == rows => {
+                Some((ColInput::Dense64(values.as_slice()), narrow_scale?))
+            }
+            Vector::Dictionary(dict) if dict.nulls.is_none() && dict.indices.len() == rows => {
+                let indices = dict.indices.as_slice();
+                let (values, scale) = match dict.values.as_ref() {
+                    Vector::Flat(FlatVector::Decimal128 {
+                        values,
+                        precision: p @ 1..=38,
+                        scale,
+                        nulls: None,
+                    }) if (0..=(*p as i8)).contains(scale) => (
+                        // An entry wider than 64 bits gets a magnitude that fails every
+                        // bound, so only a row that references it rejects the batch.
+                        Cow::Owned(
+                            values
+                                .iter()
+                                .map(|&v| i64::try_from(v).unwrap_or(i64::MAX))
+                                .collect::<Vec<_>>(),
+                        ),
+                        *scale,
+                    ),
+                    Vector::Flat(FlatVector::Int64 {
+                        values,
+                        nulls: None,
+                    }) => (Cow::Borrowed(values.as_slice()), narrow_scale?),
+                    _ => return None,
+                };
+                let max_code = indices.iter().fold(0u32, |max, &code| max.max(code));
+                if !indices.is_empty() && max_code as usize >= values.len() {
+                    return None;
+                }
+                let mag_or = values.iter().fold(0u64, |acc, &v| acc | mag_bits_i64(v));
+                Some((
+                    ColInput::Dict64 {
+                        indices,
+                        values,
+                        mag_or,
+                    },
+                    scale,
+                ))
+            }
+            Vector::Constant(c) if c.len == rows => match c.value {
+                ScalarValue::Decimal128(v, p @ 1..=38, scale)
+                    if (0..=(p as i8)).contains(&scale) =>
+                {
+                    Some((ColInput::Const64(i64::try_from(v).ok()?), scale))
+                }
+                ScalarValue::Int64(v) => Some((ColInput::Const64(v), narrow_scale?)),
+                _ => None,
+            },
             _ => None,
         }
     }
+}
+
+/// Physical coefficients of one decimal column for a batch.
+#[derive(Debug)]
+enum ColInput<'a> {
+    Dense128(&'a [i128]),
+    Dense64(&'a [i64]),
+    /// Every code is in range. `mag_or` combines the magnitude bits of all entries.
+    Dict64 {
+        indices: &'a [u32],
+        values: Cow<'a, [i64]>,
+        mag_or: u64,
+    },
+    Const64(i64),
+}
+
+impl ColInput<'_> {
+    /// Decodes the coefficients of chunk `offset..offset + len` (positions into
+    /// `rows` when it is non-empty). Returns `None` if any decoded coefficient has
+    /// magnitude bits at or above `2^shift`.
+    fn narrow_chunk<'b>(
+        &'b self,
+        rows: &[usize],
+        offset: usize,
+        len: usize,
+        shift: u32,
+        buf: &'b mut Vec<i64>,
+    ) -> Option<&'b [i64]> {
+        let fits = |bits: u64| bits >> shift == 0;
+        buf.clear();
+        let rows = if rows.is_empty() {
+            None
+        } else {
+            Some(&rows[offset..offset + len])
+        };
+        match self {
+            Self::Dense128(values) => {
+                let mut or = 0u128;
+                let mut narrow = |v: i128| {
+                    or |= mag_bits(v);
+                    v as i64
+                };
+                match rows {
+                    None => buf.extend(values[offset..offset + len].iter().map(|&v| narrow(v))),
+                    Some(rs) => buf.extend(rs.iter().map(|&r| narrow(values[r]))),
+                }
+                (or >> shift == 0).then_some(buf.as_slice())
+            }
+            Self::Dense64(values) => {
+                let (chunk, or) = match rows {
+                    None => {
+                        let chunk = &values[offset..offset + len];
+                        (
+                            chunk,
+                            chunk.iter().fold(0u64, |acc, &v| acc | mag_bits_i64(v)),
+                        )
+                    }
+                    Some(rs) => {
+                        let mut or = 0u64;
+                        buf.extend(rs.iter().map(|&r| {
+                            let v = values[r];
+                            or |= mag_bits_i64(v);
+                            v
+                        }));
+                        (buf.as_slice(), or)
+                    }
+                };
+                fits(or).then_some(chunk)
+            }
+            Self::Dict64 {
+                indices,
+                values,
+                mag_or,
+            } => {
+                let values: &[i64] = values;
+                match rows {
+                    None => buf.extend(
+                        indices[offset..offset + len]
+                            .iter()
+                            .map(|&code| values[code as usize]),
+                    ),
+                    Some(rs) => buf.extend(rs.iter().map(|&r| values[indices[r] as usize])),
+                }
+                // Unreferenced entries may be wide; then check the referenced ones.
+                let ok =
+                    fits(*mag_or) || fits(buf.iter().fold(0u64, |acc, &v| acc | mag_bits_i64(v)));
+                ok.then_some(buf.as_slice())
+            }
+            Self::Const64(v) => {
+                if !fits(mag_bits_i64(*v)) {
+                    return None;
+                }
+                buf.resize(len, *v);
+                Some(buf.as_slice())
+            }
+        }
+    }
+}
+
+/// Visit each chunk position with its accumulator slot: group lanes when `gids`
+/// is present, otherwise the four lanes of the single group.
+macro_rules! each_slot {
+    ($gids:expr, $offset:expr, $len:expr, |$pos:ident, $slot:ident| $body:block) => {
+        match $gids {
+            Some(gids) => {
+                let gs = &gids[$offset..$offset + $len];
+                for $pos in 0..$len {
+                    let $slot = gs[$pos] as usize * LANES + ($pos & 3);
+                    $body
+                }
+            }
+            None => {
+                for $pos in 0..$len {
+                    let $slot = $pos & 3;
+                    $body
+                }
+            }
+        }
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -386,6 +574,11 @@ fn mag_bits(v: i128) -> u128 {
     (v as u128) ^ ((v >> 127) as u128)
 }
 
+#[inline(always)]
+fn mag_bits_i64(v: i64) -> u64 {
+    (v as u64) ^ ((v >> 63) as u64)
+}
+
 fn validate_adj(
     adj: &AdjOperand,
     input_scale: i8,
@@ -531,13 +724,13 @@ pub(super) fn try_update(
         {
             return false;
         }
-        let Some((ep_vals, ep_scale)) = c2.factor.resolve_dense(batch) else {
+        let Some((ep_col, ep_scale)) = c2.factor.resolve(batch) else {
             return false;
         };
-        let Some((d_vals, d_scale)) = c2.adj1.input.resolve_dense(batch) else {
+        let Some((d_col, d_scale)) = c2.adj1.input.resolve(batch) else {
             return false;
         };
-        let Some((t_vals, t_scale)) = c2.adj2.input.resolve_dense(batch) else {
+        let Some((t_col, t_scale)) = c2.adj2.input.resolve(batch) else {
             return false;
         };
         const MAX_EP: u128 = 1 << 27;
@@ -580,6 +773,7 @@ pub(super) fn try_update(
         let op1 = c2.adj1.op;
         let op2 = c2.adj2.op;
 
+        let (mut ep_buf, mut d_buf, mut t_buf) = (Vec::new(), Vec::new(), Vec::new());
         let mut offset = 0usize;
         while offset < count {
             let len = (count - offset).min(CHUNK_ROWS);
@@ -589,148 +783,37 @@ pub(super) fn try_update(
             let mut l_s1 = [0i64; SLOTS];
             let mut l_s2 = [0i64; SLOTS];
             let mut l_seen = [0u64; SLOTS];
-            let mut hi_or = 0u128;
-
-            match (gids, rows.is_empty()) {
-                (Some(gids), true) => {
-                    let gs = &gids[offset..offset + len];
-                    let eps = &ep_vals[offset..offset + len];
-                    let ds = &d_vals[offset..offset + len];
-                    let ts = &t_vals[offset..offset + len];
-                    for pos in 0..len {
-                        let ep_v = eps[pos];
-                        let d_v = ds[pos];
-                        let t_v = ts[pos];
-                        hi_or |=
-                            (mag_bits(ep_v) >> 27) | (mag_bits(d_v) >> 11) | (mag_bits(t_v) >> 11);
-                        let ep_i = ep_v as i64;
-                        let d_i = d_v as i64;
-                        let t_i = t_v as i64;
-                        let a1 = op1.apply(d_i, k1);
-                        let a2 = op2.apply(t_i, k2);
-                        let dp = ep_i.wrapping_mul(a1);
-                        let ch = dp.wrapping_mul(a2);
-                        let slot = gs[pos] as usize * LANES + (pos & 3);
-                        if need_ep {
-                            l_ep[slot] = l_ep[slot].wrapping_add(ep_i);
-                        }
-                        if need_d {
-                            l_d[slot] = l_d[slot].wrapping_add(d_i);
-                        }
-                        if need_t {
-                            l_t[slot] = l_t[slot].wrapping_add(t_i);
-                        }
-                        if need_s1 {
-                            l_s1[slot] = l_s1[slot].wrapping_add(dp);
-                        }
-                        l_s2[slot] = l_s2[slot].wrapping_add(ch);
-                        l_seen[slot] += 1;
-                    }
-                }
-                (Some(gids), false) => {
-                    let gs = &gids[offset..offset + len];
-                    let rs = &rows[offset..offset + len];
-                    for pos in 0..len {
-                        let r = rs[pos];
-                        let ep_v = ep_vals[r];
-                        let d_v = d_vals[r];
-                        let t_v = t_vals[r];
-                        hi_or |=
-                            (mag_bits(ep_v) >> 27) | (mag_bits(d_v) >> 11) | (mag_bits(t_v) >> 11);
-                        let ep_i = ep_v as i64;
-                        let d_i = d_v as i64;
-                        let t_i = t_v as i64;
-                        let a1 = op1.apply(d_i, k1);
-                        let a2 = op2.apply(t_i, k2);
-                        let dp = ep_i.wrapping_mul(a1);
-                        let ch = dp.wrapping_mul(a2);
-                        let slot = gs[pos] as usize * LANES + (pos & 3);
-                        if need_ep {
-                            l_ep[slot] = l_ep[slot].wrapping_add(ep_i);
-                        }
-                        if need_d {
-                            l_d[slot] = l_d[slot].wrapping_add(d_i);
-                        }
-                        if need_t {
-                            l_t[slot] = l_t[slot].wrapping_add(t_i);
-                        }
-                        if need_s1 {
-                            l_s1[slot] = l_s1[slot].wrapping_add(dp);
-                        }
-                        l_s2[slot] = l_s2[slot].wrapping_add(ch);
-                        l_seen[slot] += 1;
-                    }
-                }
-                (None, true) => {
-                    let eps = &ep_vals[offset..offset + len];
-                    let ds = &d_vals[offset..offset + len];
-                    let ts = &t_vals[offset..offset + len];
-                    for pos in 0..len {
-                        let ep_v = eps[pos];
-                        let d_v = ds[pos];
-                        let t_v = ts[pos];
-                        hi_or |=
-                            (mag_bits(ep_v) >> 27) | (mag_bits(d_v) >> 11) | (mag_bits(t_v) >> 11);
-                        let ep_i = ep_v as i64;
-                        let d_i = d_v as i64;
-                        let t_i = t_v as i64;
-                        let a1 = op1.apply(d_i, k1);
-                        let a2 = op2.apply(t_i, k2);
-                        let dp = ep_i.wrapping_mul(a1);
-                        let ch = dp.wrapping_mul(a2);
-                        let slot = pos & 3;
-                        if need_ep {
-                            l_ep[slot] = l_ep[slot].wrapping_add(ep_i);
-                        }
-                        if need_d {
-                            l_d[slot] = l_d[slot].wrapping_add(d_i);
-                        }
-                        if need_t {
-                            l_t[slot] = l_t[slot].wrapping_add(t_i);
-                        }
-                        if need_s1 {
-                            l_s1[slot] = l_s1[slot].wrapping_add(dp);
-                        }
-                        l_s2[slot] = l_s2[slot].wrapping_add(ch);
-                        l_seen[slot] += 1;
-                    }
-                }
-                (None, false) => {
-                    let rs = &rows[offset..offset + len];
-                    for (pos, &r) in rs.iter().enumerate() {
-                        let ep_v = ep_vals[r];
-                        let d_v = d_vals[r];
-                        let t_v = t_vals[r];
-                        hi_or |=
-                            (mag_bits(ep_v) >> 27) | (mag_bits(d_v) >> 11) | (mag_bits(t_v) >> 11);
-                        let ep_i = ep_v as i64;
-                        let d_i = d_v as i64;
-                        let t_i = t_v as i64;
-                        let a1 = op1.apply(d_i, k1);
-                        let a2 = op2.apply(t_i, k2);
-                        let dp = ep_i.wrapping_mul(a1);
-                        let ch = dp.wrapping_mul(a2);
-                        let slot = pos & 3;
-                        if need_ep {
-                            l_ep[slot] = l_ep[slot].wrapping_add(ep_i);
-                        }
-                        if need_d {
-                            l_d[slot] = l_d[slot].wrapping_add(d_i);
-                        }
-                        if need_t {
-                            l_t[slot] = l_t[slot].wrapping_add(t_i);
-                        }
-                        if need_s1 {
-                            l_s1[slot] = l_s1[slot].wrapping_add(dp);
-                        }
-                        l_s2[slot] = l_s2[slot].wrapping_add(ch);
-                        l_seen[slot] += 1;
-                    }
-                }
-            }
-            if hi_or != 0 {
+            let (Some(eps), Some(ds), Some(ts)) = (
+                ep_col.narrow_chunk(rows, offset, len, 27, &mut ep_buf),
+                d_col.narrow_chunk(rows, offset, len, 11, &mut d_buf),
+                t_col.narrow_chunk(rows, offset, len, 11, &mut t_buf),
+            ) else {
                 return false;
-            }
+            };
+            let (eps, ds, ts) = (&eps[..len], &ds[..len], &ts[..len]);
+            each_slot!(gids, offset, len, |pos, slot| {
+                let ep_i = eps[pos];
+                let d_i = ds[pos];
+                let t_i = ts[pos];
+                let a1 = op1.apply(d_i, k1);
+                let a2 = op2.apply(t_i, k2);
+                let dp = ep_i.wrapping_mul(a1);
+                let ch = dp.wrapping_mul(a2);
+                if need_ep {
+                    l_ep[slot] = l_ep[slot].wrapping_add(ep_i);
+                }
+                if need_d {
+                    l_d[slot] = l_d[slot].wrapping_add(d_i);
+                }
+                if need_t {
+                    l_t[slot] = l_t[slot].wrapping_add(t_i);
+                }
+                if need_s1 {
+                    l_s1[slot] = l_s1[slot].wrapping_add(dp);
+                }
+                l_s2[slot] = l_s2[slot].wrapping_add(ch);
+                l_seen[slot] += 1;
+            });
             if need_ep {
                 collapse_lanes_i64(&l_ep, num_groups, &mut delta_ep);
             }
@@ -770,10 +853,10 @@ pub(super) fn try_update(
         if !valid_numeric(&s1.agg_indices) {
             return false;
         }
-        let Some((ep_vals, ep_scale)) = s1.factor.resolve_dense(batch) else {
+        let Some((ep_col, ep_scale)) = s1.factor.resolve(batch) else {
             return false;
         };
-        let Some((d_vals, d_scale)) = s1.adj1.input.resolve_dense(batch) else {
+        let Some((d_col, d_scale)) = s1.adj1.input.resolve(batch) else {
             return false;
         };
         const MAX_EP: u128 = 1 << 31;
@@ -792,65 +875,22 @@ pub(super) fn try_update(
         };
         let mut delta = [0i128; SMALL_DECIMAL_GROUPS];
         let op1 = s1.adj1.op;
+        let (mut ep_buf, mut d_buf) = (Vec::new(), Vec::new());
         let mut offset = 0usize;
         while offset < count {
             let len = (count - offset).min(CHUNK_ROWS);
             let mut lanes = [0i64; SLOTS];
-            let mut hi_or = 0u128;
-            match (gids, rows.is_empty()) {
-                (Some(gids), true) => {
-                    let gs = &gids[offset..offset + len];
-                    let eps = &ep_vals[offset..offset + len];
-                    let ds = &d_vals[offset..offset + len];
-                    for pos in 0..len {
-                        let ep_v = eps[pos];
-                        let d_v = ds[pos];
-                        hi_or |= (mag_bits(ep_v) >> 31) | (mag_bits(d_v) >> 14);
-                        let dp = (ep_v as i64).wrapping_mul(op1.apply(d_v as i64, k1));
-                        let slot = gs[pos] as usize * LANES + (pos & 3);
-                        lanes[slot] = lanes[slot].wrapping_add(dp);
-                    }
-                }
-                (Some(gids), false) => {
-                    let gs = &gids[offset..offset + len];
-                    let rs = &rows[offset..offset + len];
-                    for pos in 0..len {
-                        let r = rs[pos];
-                        let ep_v = ep_vals[r];
-                        let d_v = d_vals[r];
-                        hi_or |= (mag_bits(ep_v) >> 31) | (mag_bits(d_v) >> 14);
-                        let dp = (ep_v as i64).wrapping_mul(op1.apply(d_v as i64, k1));
-                        let slot = gs[pos] as usize * LANES + (pos & 3);
-                        lanes[slot] = lanes[slot].wrapping_add(dp);
-                    }
-                }
-                (None, true) => {
-                    let eps = &ep_vals[offset..offset + len];
-                    let ds = &d_vals[offset..offset + len];
-                    for pos in 0..len {
-                        let ep_v = eps[pos];
-                        let d_v = ds[pos];
-                        hi_or |= (mag_bits(ep_v) >> 31) | (mag_bits(d_v) >> 14);
-                        let dp = (ep_v as i64).wrapping_mul(op1.apply(d_v as i64, k1));
-                        let slot = pos & 3;
-                        lanes[slot] = lanes[slot].wrapping_add(dp);
-                    }
-                }
-                (None, false) => {
-                    let rs = &rows[offset..offset + len];
-                    for (pos, &r) in rs.iter().enumerate() {
-                        let ep_v = ep_vals[r];
-                        let d_v = d_vals[r];
-                        hi_or |= (mag_bits(ep_v) >> 31) | (mag_bits(d_v) >> 14);
-                        let dp = (ep_v as i64).wrapping_mul(op1.apply(d_v as i64, k1));
-                        let slot = pos & 3;
-                        lanes[slot] = lanes[slot].wrapping_add(dp);
-                    }
-                }
-            }
-            if hi_or != 0 {
+            let (Some(eps), Some(ds)) = (
+                ep_col.narrow_chunk(rows, offset, len, 31, &mut ep_buf),
+                d_col.narrow_chunk(rows, offset, len, 14, &mut d_buf),
+            ) else {
                 return false;
-            }
+            };
+            let (eps, ds) = (&eps[..len], &ds[..len]);
+            each_slot!(gids, offset, len, |pos, slot| {
+                let dp = eps[pos].wrapping_mul(op1.apply(ds[pos], k1));
+                lanes[slot] = lanes[slot].wrapping_add(dp);
+            });
             collapse_lanes_i64(&lanes, num_groups, &mut delta);
             offset += len;
         }
@@ -862,57 +902,22 @@ pub(super) fn try_update(
         if !valid_numeric(&plain.agg_indices) {
             return false;
         }
-        let Some((vals, _)) = plain.col.resolve_dense(batch) else {
+        let Some((col, _)) = plain.col.resolve(batch) else {
             return false;
         };
         let mut delta = [0i128; SMALL_DECIMAL_GROUPS];
+        let mut buf = Vec::new();
         let mut offset = 0usize;
         while offset < count {
             let len = (count - offset).min(CHUNK_ROWS);
             let mut lanes = [0i64; SLOTS];
-            let mut hi_or = 0u128;
-            match (gids, rows.is_empty()) {
-                (Some(gids), true) => {
-                    let gs = &gids[offset..offset + len];
-                    let vs = &vals[offset..offset + len];
-                    for pos in 0..len {
-                        let v = vs[pos];
-                        hi_or |= mag_bits(v) >> 50;
-                        let slot = gs[pos] as usize * LANES + (pos & 3);
-                        lanes[slot] = lanes[slot].wrapping_add(v as i64);
-                    }
-                }
-                (Some(gids), false) => {
-                    let gs = &gids[offset..offset + len];
-                    let rs = &rows[offset..offset + len];
-                    for pos in 0..len {
-                        let v = vals[rs[pos]];
-                        hi_or |= mag_bits(v) >> 50;
-                        let slot = gs[pos] as usize * LANES + (pos & 3);
-                        lanes[slot] = lanes[slot].wrapping_add(v as i64);
-                    }
-                }
-                (None, true) => {
-                    let vs = &vals[offset..offset + len];
-                    for (pos, &v) in vs.iter().enumerate() {
-                        hi_or |= mag_bits(v) >> 50;
-                        let slot = pos & 3;
-                        lanes[slot] = lanes[slot].wrapping_add(v as i64);
-                    }
-                }
-                (None, false) => {
-                    let rs = &rows[offset..offset + len];
-                    for (pos, &r) in rs.iter().enumerate() {
-                        let v = vals[r];
-                        hi_or |= mag_bits(v) >> 50;
-                        let slot = pos & 3;
-                        lanes[slot] = lanes[slot].wrapping_add(v as i64);
-                    }
-                }
-            }
-            if hi_or != 0 {
+            let Some(vs) = col.narrow_chunk(rows, offset, len, 50, &mut buf) else {
                 return false;
-            }
+            };
+            let vs = &vs[..len];
+            each_slot!(gids, offset, len, |pos, slot| {
+                lanes[slot] = lanes[slot].wrapping_add(vs[pos]);
+            });
             collapse_lanes_i64(&lanes, num_groups, &mut delta);
             offset += len;
         }
@@ -965,6 +970,8 @@ mod tests {
     use goose_ir::Field;
     use goose_ir::Schema;
     use goose_vector::Bitmap;
+    use goose_vector::ConstantVector;
+    use goose_vector::DictionaryVector;
     use goose_vector::SelectivityVector;
 
     use super::*;
@@ -1336,5 +1343,319 @@ mod tests {
         let r1_args = filtered::arguments(&s1_only, &cancel_batch).unwrap();
         filtered::update(&mut r1, 2, None, &[], &r1_args);
         assert_eq!(emit_scalars(&f1, 1), emit_scalars(&r1, 1));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Enc {
+        Dense128,
+        Dense64,
+        Dict128,
+        Dict64,
+    }
+
+    /// Encode `DECIMAL(15, 2)` coefficients. A dictionary gets an extra entry that
+    /// no row references and that no fused bound admits.
+    fn encode(values: &[i128], enc: Enc) -> Arc<Vector> {
+        let narrow = |v: &[i128]| -> Vec<i64> { v.iter().map(|&x| x as i64).collect() };
+        match enc {
+            Enc::Dense128 => dec_vec(values.to_vec(), 15, 2, None),
+            Enc::Dense64 => Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: narrow(values).into(),
+                nulls: None,
+            })),
+            Enc::Dict128 | Enc::Dict64 => {
+                let mut entries = values.to_vec();
+                entries.sort_unstable();
+                entries.dedup();
+                let codes: Vec<u32> = values
+                    .iter()
+                    .map(|v| entries.binary_search(v).unwrap() as u32)
+                    .collect();
+                let inner = if matches!(enc, Enc::Dict128) {
+                    entries.insert(0, 10_i128.pow(20));
+                    Vector::Flat(FlatVector::Decimal128 {
+                        values: entries.into(),
+                        precision: 38,
+                        scale: 2,
+                        nulls: None,
+                    })
+                } else {
+                    entries.insert(0, i128::from(i64::MIN));
+                    Vector::Flat(FlatVector::Int64 {
+                        values: narrow(&entries).into(),
+                        nulls: None,
+                    })
+                };
+                // Entry 0 is the unreferenced one.
+                let codes: Vec<u32> = codes.into_iter().map(|c| c + 1).collect();
+                Arc::new(Vector::Dictionary(DictionaryVector {
+                    indices: codes.into(),
+                    values: Arc::new(inner),
+                    nulls: None,
+                }))
+            }
+        }
+    }
+
+    fn step1_specs(schema: &Schema) -> Arc<Vec<AggSpec>> {
+        let dt = DataType::Decimal(15, 2);
+        let one_minus_d_dt = goose_ir::decimal::arithmetic_type(&dt, BinaryOp::Sub, &dt).unwrap();
+        let disc_price_dt =
+            goose_ir::decimal::arithmetic_type(&dt, BinaryOp::Mul, &one_minus_d_dt).unwrap();
+        let disc_price = Expr::BinaryExpr {
+            left: Box::new(col("ep")),
+            op: BinaryOp::Mul,
+            right: Box::new(Expr::BinaryExpr {
+                left: Box::new(lit(ScalarValue::Decimal128(100, 15, 2))),
+                op: BinaryOp::Sub,
+                right: Box::new(col("d")),
+                data_type: one_minus_d_dt,
+            }),
+            data_type: disc_price_dt,
+        };
+        let agg = |func: AggFunc, arg: Option<Expr>| Expr::Aggregate {
+            func,
+            args: arg.into_iter().collect(),
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Null,
+        };
+        let exprs = [
+            agg(AggFunc::Sum, Some(disc_price)),
+            agg(AggFunc::Sum, Some(col("q"))),
+            agg(AggFunc::Avg, Some(col("t"))),
+            agg(AggFunc::Count, None),
+        ];
+        Arc::new(
+            exprs
+                .iter()
+                .map(|e| AggSpec::from_expr(e, schema).unwrap())
+                .collect(),
+        )
+    }
+
+    /// Runs the fused update on `encoded` for dense grouped, selected grouped and
+    /// global inputs, and compares each with the general path on `reference`.
+    fn assert_fused_matches(specs: &Arc<Vec<AggSpec>>, encoded: &RowVector, reference: &RowVector) {
+        let plan = FusedDecimalPlan::compile(specs).expect("specs should compile");
+        let n = reference.num_rows;
+        let accs = |groups: usize| {
+            let mut a = ColumnarAccs::new(specs.clone());
+            for _ in 0..groups {
+                a.push_group();
+            }
+            a
+        };
+        let gids: Vec<u32> = (0..n).map(|i| (i % 4) as u32).collect();
+        let mask: Vec<bool> = (0..n).map(|i| i % 3 != 0).collect();
+        let sel = SelectivityVector::from_bitmap(Bitmap::from_bools(&mask));
+        let rows: Vec<usize> = sel.iter_selected().collect();
+        let sparse_gids: Vec<u32> = rows.iter().map(|&r| (r % 4) as u32).collect();
+        // (groups, group ids, selected rows, uses a selection)
+        type Case<'a> = (usize, Option<&'a [u32]>, &'a [usize], bool);
+        let cases: [Case<'_>; 4] = [
+            (4, Some(gids.as_slice()), &[][..], false),
+            (4, Some(sparse_gids.as_slice()), rows.as_slice(), true),
+            (1, None, &[][..], false),
+            (1, None, rows.as_slice(), true),
+        ];
+        for (groups, case_gids, case_rows, sparse) in cases {
+            let (encoded, reference) = if sparse {
+                (
+                    encoded.clone().with_selection(sel.clone()),
+                    reference.clone().with_selection(sel.clone()),
+                )
+            } else {
+                (encoded.clone(), reference.clone())
+            };
+            let count = if case_rows.is_empty() {
+                n
+            } else {
+                case_rows.len()
+            };
+            let mut fused = accs(groups);
+            assert!(try_update(
+                &plan, &mut fused, groups, &encoded, case_gids, case_rows, count
+            ));
+            let mut expected = accs(groups);
+            let args = filtered::arguments(specs, &reference).unwrap();
+            filtered::update(&mut expected, count, case_gids, case_rows, &args);
+            assert_eq!(
+                emit_scalars(&fused, groups),
+                emit_scalars(&expected, groups),
+                "groups {groups} sparse {sparse}"
+            );
+        }
+    }
+
+    fn q01_columns(n: usize) -> [Vec<i128>; 4] {
+        let q = (0..n).map(|i| ((i as i128 % 50) + 1) * 100).collect();
+        let ep = (0..n)
+            .map(|i| match i {
+                0 => -(1i128 << 27),
+                1 => (1i128 << 27) - 1,
+                _ => ((i as i128 % 9000) + 100) * 100,
+            })
+            .collect();
+        let d = (0..n)
+            .map(|i| {
+                if i == 2 {
+                    -(1i128 << 11)
+                } else {
+                    i as i128 % 11
+                }
+            })
+            .collect();
+        let t = (0..n).map(|i| i as i128 % 9).collect();
+        [q, ep, d, t]
+    }
+
+    #[test]
+    fn fused_plans_read_narrow_dictionary_and_mixed_encodings_like_decimal128() {
+        let schema = q01_schema();
+        let n = 5000usize;
+        let columns = q01_columns(n);
+        let batch = |encs: [Enc; 4]| {
+            RowVector::new(
+                schema.clone(),
+                columns
+                    .iter()
+                    .zip(encs)
+                    .map(|(values, enc)| encode(values, enc))
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let reference = batch([Enc::Dense128; 4]);
+        let combos = [
+            [Enc::Dense64; 4],
+            [Enc::Dict128; 4],
+            [Enc::Dict64; 4],
+            [Enc::Dense64, Enc::Dense64, Enc::Dict64, Enc::Dict64],
+            [Enc::Dense128, Enc::Dense64, Enc::Dict128, Enc::Dict64],
+            [Enc::Dict64, Enc::Dict128, Enc::Dense64, Enc::Dense128],
+        ];
+        for specs in [q01_specs(&schema), step1_specs(&schema)] {
+            for encs in combos {
+                assert_fused_matches(&specs, &batch(encs), &reference);
+            }
+        }
+
+        // Broadcast discount and tax, as a 128-bit decimal and a 64-bit decimal.
+        let mut constant = columns.clone();
+        constant[2] = vec![6; n];
+        constant[3] = vec![-8; n];
+        let reference = RowVector::new(
+            schema.clone(),
+            constant
+                .iter()
+                .map(|v| dec_vec(v.clone(), 15, 2, None))
+                .collect(),
+        )
+        .unwrap();
+        let broadcast =
+            |value: ScalarValue| Arc::new(Vector::Constant(ConstantVector { value, len: n }));
+        let encoded = RowVector::new(
+            schema.clone(),
+            vec![
+                encode(&constant[0], Enc::Dense64),
+                encode(&constant[1], Enc::Dict64),
+                broadcast(ScalarValue::Decimal128(6, 15, 2)),
+                broadcast(ScalarValue::Int64(-8)),
+            ],
+        )
+        .unwrap();
+        for specs in [q01_specs(&schema), step1_specs(&schema)] {
+            assert_fused_matches(&specs, &encoded, &reference);
+        }
+    }
+
+    #[test]
+    fn fused_plans_reject_wide_referenced_narrow_values_atomically() {
+        let schema = q01_schema();
+        let specs = q01_specs(&schema);
+        let plan = FusedDecimalPlan::compile(&specs).unwrap();
+        let n = 64usize;
+        let [q, ep, d, t] = q01_columns(n);
+        let attempt = |cols: Vec<Arc<Vector>>| {
+            let batch = RowVector::new(schema.clone(), cols).unwrap();
+            let mut acc = ColumnarAccs::new(specs.clone());
+            acc.push_group();
+            let before = emit_scalars(&acc, 1);
+            let applied = try_update(&plan, &mut acc, 1, &batch, None, &[], n);
+            if !applied {
+                assert_eq!(emit_scalars(&acc, 1), before);
+            }
+            applied
+        };
+        let base = || {
+            vec![
+                encode(&q, Enc::Dense64),
+                encode(&ep, Enc::Dense64),
+                encode(&d, Enc::Dict64),
+                encode(&t, Enc::Dict128),
+            ]
+        };
+        assert!(attempt(base()));
+
+        // A dense 64-bit price above 2^27.
+        let mut wide_ep = ep.clone();
+        wide_ep[40] = 1 << 28;
+        let mut cols = base();
+        cols[1] = encode(&wide_ep, Enc::Dense64);
+        assert!(!attempt(cols));
+
+        // A referenced dictionary discount above 2^11, in either entry width.
+        let mut wide_d = d.clone();
+        wide_d[13] = 1 << 12;
+        for enc in [Enc::Dict64, Enc::Dict128] {
+            let mut cols = base();
+            cols[2] = encode(&wide_d, enc);
+            assert!(!attempt(cols));
+        }
+
+        // A broadcast tax above 2^11, and one that does not fit 64 bits.
+        for value in [
+            ScalarValue::Int64(1 << 12),
+            ScalarValue::Decimal128(1 << 70, 38, 2),
+        ] {
+            let mut cols = base();
+            cols[3] = Arc::new(Vector::Constant(ConstantVector { value, len: n }));
+            assert!(!attempt(cols));
+        }
+
+        // NULL dictionary rows and a 64-bit column whose field is not a narrow
+        // decimal are not read.
+        let mut cols = base();
+        let Vector::Dictionary(dict) = cols[2].as_ref() else {
+            unreachable!()
+        };
+        let mut nulls = vec![true; n];
+        nulls[3] = false;
+        cols[2] = Arc::new(Vector::Dictionary(DictionaryVector {
+            nulls: Some(Bitmap::from_bools(&nulls)),
+            ..dict.clone()
+        }));
+        assert!(!attempt(cols));
+        let wide_schema = Arc::new(Schema::new(vec![
+            Field::new("q", DataType::Decimal(15, 2), true),
+            Field::new("ep", DataType::Decimal(15, 2), true),
+            Field::new("d", DataType::Decimal(15, 2), true),
+            Field::new("t", DataType::Decimal(19, 2), true),
+        ]));
+        let batch = RowVector::new(
+            wide_schema,
+            vec![
+                encode(&q, Enc::Dense64),
+                encode(&ep, Enc::Dense64),
+                encode(&d, Enc::Dense64),
+                encode(&t, Enc::Dense64),
+            ],
+        )
+        .unwrap();
+        let mut acc = ColumnarAccs::new(specs.clone());
+        acc.push_group();
+        assert!(!try_update(&plan, &mut acc, 1, &batch, None, &[], n));
     }
 }

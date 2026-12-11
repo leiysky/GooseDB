@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -25,6 +26,7 @@ use crate::kernels::cast::cast_vector;
 use crate::kernels::cmp::eval_comparison;
 use crate::kernels::cmp::eval_logical;
 use crate::kernels::combine_nulls;
+use crate::vector::DictionaryVector;
 use crate::vector::FlatVector;
 use crate::vector::Vector;
 
@@ -49,6 +51,23 @@ pub(super) enum Coefficients<'a> {
     U32(&'a [u32]),
     U64(&'a [u64]),
     Constant(i128),
+    /// Dictionary codes into decimal coefficients. Every code is in range.
+    DictDecimal {
+        indices: &'a [u32],
+        values: &'a [i128],
+    },
+    /// Dictionary codes into 64-bit coefficients. Every code is in range.
+    DictI64 {
+        indices: &'a [u32],
+        values: &'a [i64],
+    },
+}
+
+/// A NULL dictionary row may hold any code. Borrowing the codes requires all of
+/// them to address an entry, so that reading a masked lane cannot go out of bounds.
+fn codes_in_range(indices: &[u32], len: usize) -> bool {
+    let max = indices.iter().fold(0u32, |max, &code| max.max(code));
+    indices.is_empty() || (max as usize) < len
 }
 
 impl<'a> Coefficients<'a> {
@@ -69,6 +88,36 @@ impl<'a> Coefficients<'a> {
                 let (v, s) = goose_ir::decimal::coefficient(&c.value)?;
                 (Self::Constant(v), s)
             }
+            // Inner NULL entries are reported by the vector's null bitmap, which
+            // callers combine before reading any lane.
+            Vector::Dictionary(d) => {
+                let indices = d.indices.as_slice();
+                match d.values.as_ref() {
+                    Vector::Flat(FlatVector::Decimal128 { values, scale, .. })
+                        if codes_in_range(indices, values.len()) =>
+                    {
+                        (
+                            Self::DictDecimal {
+                                indices,
+                                values: values.as_slice(),
+                            },
+                            *scale,
+                        )
+                    }
+                    Vector::Flat(FlatVector::Int64 { values, .. })
+                        if codes_in_range(indices, values.len()) =>
+                    {
+                        (
+                            Self::DictI64 {
+                                indices,
+                                values: values.as_slice(),
+                            },
+                            0,
+                        )
+                    }
+                    _ => return None,
+                }
+            }
             _ => return None,
         })
     }
@@ -86,8 +135,86 @@ impl<'a> Coefficients<'a> {
             Self::U32(v) => i128::from(v[i]),
             Self::U64(v) => i128::from(v[i]),
             Self::Constant(v) => *v,
+            Self::DictDecimal { indices, values } => values[indices[i] as usize],
+            Self::DictI64 { indices, values } => i128::from(values[indices[i] as usize]),
         }
     }
+
+    /// Upper bound on every physical decimal coefficient, including unreferenced
+    /// dictionary entries and masked lanes.
+    fn decimal_bound(&self) -> Option<u128> {
+        match self {
+            Self::Decimal(v) | Self::DictDecimal { values: v, .. } => {
+                Some(decimal_magnitude_bound(v))
+            }
+            Self::Constant(v) => Some(v.unsigned_abs()),
+            _ => None,
+        }
+    }
+}
+
+/// Read a fixed-point operand, borrowing dictionary codes when their entries can be
+/// read directly and otherwise materializing the dictionary.
+fn decimal_coefficients<'a>(
+    v: &'a Vector,
+    holder: &'a mut Option<Vector>,
+) -> exn::Result<Option<(Coefficients<'a>, i8)>, VectorError> {
+    if let Some(found) = Coefficients::from_vector(v) {
+        return Ok(Some(found));
+    }
+    if !matches!(v, Vector::Dictionary(_)) {
+        return Ok(None);
+    }
+    let flat: &'a Vector = holder.insert(Vector::Flat(v.try_to_flat()?));
+    Ok(Coefficients::from_vector(flat))
+}
+
+/// Evaluate a non-NULL broadcast against each dictionary entry once and reuse the
+/// codes. An entry may be unreferenced. If any entry fails (for example a zero
+/// divisor or an overflow), returns `None` so the caller evaluates only the
+/// referenced rows and reports exactly the errors that those rows produce.
+fn eval_dictionary_broadcast(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> Option<Vector> {
+    if !matches!(
+        op,
+        BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::IntDiv
+            | BinaryOp::Mod
+    ) {
+        return None;
+    }
+    let (dict, constant, constant_left) = match (lhs, rhs) {
+        (Vector::Dictionary(d), Vector::Constant(c)) => (d, c, false),
+        (Vector::Constant(c), Vector::Dictionary(d)) => (d, c, true),
+        _ => return None,
+    };
+    let entries = dict.values.as_ref();
+    if constant.value.is_null()
+        || !matches!(entries, Vector::Flat(_))
+        || entries.is_empty()
+        || entries.len() >= dict.indices.len()
+    {
+        return None;
+    }
+    let broadcast = Vector::new_constant(constant.value.clone(), entries.len());
+    let values = if constant_left {
+        eval_binary(&broadcast, op, entries)
+    } else {
+        eval_binary(entries, op, &broadcast)
+    }
+    .ok()?;
+    // Each entry is computed independently, so its result equals the result of any
+    // row that references it. A NULL result entry remains NULL through the codes.
+    if !matches!(values, Vector::Flat(_)) || values.len() != entries.len() {
+        return None;
+    }
+    Some(Vector::Dictionary(DictionaryVector {
+        indices: dict.indices.clone(),
+        values: Arc::new(values),
+        nulls: dict.nulls.clone(),
+    }))
 }
 
 fn decimal_lanes(
@@ -192,6 +319,189 @@ pub fn try_adjusted_decimal_product(
     )
 }
 
+/// One operand of an adjusted product. Dictionary codes are all in range and
+/// the entries have no NULLs.
+#[derive(Clone, Copy)]
+enum ProductOperand<'a> {
+    Flat(&'a [i128]),
+    Dict {
+        indices: &'a [u32],
+        values: &'a [i128],
+    },
+    Constant {
+        value: i128,
+        len: usize,
+    },
+}
+
+impl ProductOperand<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Flat(values) => values.len(),
+            Self::Dict { indices, .. } => indices.len(),
+            Self::Constant { len, .. } => *len,
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, i: usize) -> i128 {
+        match self {
+            Self::Flat(values) => values[i],
+            Self::Dict { indices, values } => values[indices[i] as usize],
+            Self::Constant { value, .. } => *value,
+        }
+    }
+}
+
+/// The physical lanes of one side of a narrow product. Flat rows prove their
+/// magnitude during the multiply; entries and broadcasts are proved once.
+enum NarrowSide<'a> {
+    Rows(&'a [i128]),
+    Codes(&'a [u32], Vec<i64>),
+    Broadcast(i64),
+}
+
+#[inline(always)]
+fn narrow_coefficient(v: i128) -> Option<i64> {
+    i64::try_from(v).ok().filter(|&v| v != i64::MIN)
+}
+
+#[inline(always)]
+fn track_magnitude(bits: &mut [u64; 2], v: i128) -> i64 {
+    let h = (v >> 64) as i64;
+    let s = (h >> 63) as u64;
+    bits[0] |= (v as u64) ^ s;
+    bits[1] |= (h as u64) ^ s;
+    v as i64
+}
+
+#[inline]
+fn tracked_bound(bits: [u64; 2]) -> u128 {
+    (u128::from(bits[0]) | (u128::from(bits[1]) << 64)).saturating_add(1)
+}
+
+/// Narrow product for operands where at least one side is a dictionary or a
+/// broadcast. Each dictionary entry is adjusted and checked once. `None` means
+/// some lane or entry may not fit and the caller must use the checked path.
+fn try_narrow_encoded_products(
+    factor: ProductOperand<'_>,
+    input: ProductOperand<'_>,
+    constant_abs: u128,
+    inner_limit: u128,
+    limit: u128,
+    adjust: impl Fn(i64) -> i64,
+    checked_adjust: impl Fn(i128) -> Option<i128>,
+) -> Option<crate::AlignedBuffer<i128>> {
+    let len = input.len();
+    let max_abs = |entries: &[i64]| -> u128 {
+        u128::from(
+            entries
+                .iter()
+                .fold(0u64, |max, v| max.max(v.unsigned_abs())),
+        )
+    };
+    let (factor_side, factor_entry_bound): (NarrowSide<'_>, u128) = match factor {
+        ProductOperand::Flat(values) => (NarrowSide::Rows(values), 0),
+        ProductOperand::Dict { indices, values } => {
+            let entries = values
+                .iter()
+                .map(|&v| narrow_coefficient(v))
+                .collect::<Option<Vec<_>>>()?;
+            let bound = max_abs(&entries);
+            (NarrowSide::Codes(indices, entries), bound)
+        }
+        ProductOperand::Constant { value, .. } => {
+            let value = narrow_coefficient(value)?;
+            (
+                NarrowSide::Broadcast(value),
+                u128::from(value.unsigned_abs()),
+            )
+        }
+    };
+    let adjust_entry = |x: i128| {
+        checked_adjust(x)
+            .filter(|a| a.unsigned_abs() < inner_limit)
+            .and_then(narrow_coefficient)
+    };
+    let (input_side, input_entry_bound): (NarrowSide<'_>, u128) = match input {
+        ProductOperand::Flat(values) => (NarrowSide::Rows(values), 0),
+        ProductOperand::Dict { indices, values } => {
+            let entries = values
+                .iter()
+                .map(|&x| adjust_entry(x))
+                .collect::<Option<Vec<_>>>()?;
+            let bound = max_abs(&entries);
+            (NarrowSide::Codes(indices, entries), bound)
+        }
+        ProductOperand::Constant { value, .. } => {
+            let value = adjust_entry(value)?;
+            (
+                NarrowSide::Broadcast(value),
+                u128::from(value.unsigned_abs()),
+            )
+        }
+    };
+    let mut f_bits = [0u64; 2];
+    let mut x_bits = [0u64; 2];
+    let product = |f: i64, a: i64| i128::from(f.wrapping_mul(a));
+    let out = match (&factor_side, &input_side) {
+        // Both flat operands use the dedicated single-pass loop.
+        (NarrowSide::Rows(_), NarrowSide::Rows(_)) => return None,
+        (NarrowSide::Rows(f), NarrowSide::Codes(codes, adjusted)) => {
+            crate::AlignedBuffer::from_fn(len, |i| {
+                product(
+                    track_magnitude(&mut f_bits, f[i]),
+                    adjusted[codes[i] as usize],
+                )
+            })
+        }
+        (NarrowSide::Rows(f), &NarrowSide::Broadcast(a)) => {
+            crate::AlignedBuffer::from_fn(len, |i| product(track_magnitude(&mut f_bits, f[i]), a))
+        }
+        (NarrowSide::Codes(codes, factors), NarrowSide::Rows(x)) => {
+            crate::AlignedBuffer::from_fn(len, |i| {
+                product(
+                    factors[codes[i] as usize],
+                    adjust(track_magnitude(&mut x_bits, x[i])),
+                )
+            })
+        }
+        (NarrowSide::Codes(f_codes, factors), NarrowSide::Codes(a_codes, adjusted)) => {
+            crate::AlignedBuffer::from_fn(len, |i| {
+                product(factors[f_codes[i] as usize], adjusted[a_codes[i] as usize])
+            })
+        }
+        (NarrowSide::Codes(codes, factors), &NarrowSide::Broadcast(a)) => {
+            crate::AlignedBuffer::from_fn(len, |i| product(factors[codes[i] as usize], a))
+        }
+        (&NarrowSide::Broadcast(f), NarrowSide::Rows(x)) => {
+            crate::AlignedBuffer::from_fn(len, |i| {
+                product(f, adjust(track_magnitude(&mut x_bits, x[i])))
+            })
+        }
+        (&NarrowSide::Broadcast(f), NarrowSide::Codes(codes, adjusted)) => {
+            crate::AlignedBuffer::from_fn(len, |i| product(f, adjusted[codes[i] as usize]))
+        }
+        (&NarrowSide::Broadcast(f), &NarrowSide::Broadcast(a)) => {
+            crate::AlignedBuffer::new_filled(product(f, a), len)
+        }
+    };
+    let f_bound = match factor_side {
+        NarrowSide::Rows(_) => tracked_bound(f_bits),
+        _ => factor_entry_bound,
+    };
+    let adj_bound = match input_side {
+        NarrowSide::Rows(_) => tracked_bound(x_bits).saturating_add(constant_abs),
+        _ => input_entry_bound,
+    };
+    let ok = f_bound <= i64::MAX as u128
+        && adj_bound <= i64::MAX as u128
+        && adj_bound < inner_limit
+        && f_bound.saturating_mul(adj_bound) <= i64::MAX as u128
+        && f_bound.saturating_mul(adj_bound) < limit;
+    ok.then_some(out)
+}
+
 pub fn try_adjusted_decimal_product_selected(
     factor: &Vector,
     input: &Vector,
@@ -201,23 +511,53 @@ pub fn try_adjusted_decimal_product_selected(
     output: &DataType,
     active: Option<&Bitmap>,
 ) -> Option<Vector> {
-    fn dense<'a>(v: &'a Vector, active: Option<&Bitmap>) -> Option<(&'a [i128], i8)> {
+    fn decimal(v: &Vector) -> Option<(&[i128], i8, Option<&Bitmap>)> {
         match v {
             Vector::Flat(FlatVector::Decimal128 {
                 values,
                 precision: p @ 1..=38,
                 scale,
                 nulls,
-            }) if (0..=(*p as i8)).contains(scale)
-                && (nulls.is_none() || nulls.as_ref() == active) =>
-            {
-                Some((values.as_slice(), *scale))
+            }) if (0..=(*p as i8)).contains(scale) => {
+                Some((values.as_slice(), *scale, nulls.as_ref()))
             }
             _ => None,
         }
     }
-    let (factor, factor_scale) = dense(factor, active)?;
-    let (input, input_scale) = dense(input, active)?;
+    // A NULL row must be exactly an inactive row; the output reports `active`.
+    fn operand<'a>(v: &'a Vector, active: Option<&Bitmap>) -> Option<(ProductOperand<'a>, i8)> {
+        let masked = |nulls: Option<&Bitmap>| nulls.is_none() || nulls == active;
+        match v {
+            Vector::Flat(_) => {
+                let (values, scale, nulls) = decimal(v)?;
+                masked(nulls).then_some((ProductOperand::Flat(values), scale))
+            }
+            Vector::Dictionary(d) => {
+                let (values, scale, inner) = decimal(&d.values)?;
+                let indices = d.indices.as_slice();
+                (inner.is_none()
+                    && masked(d.nulls.as_ref())
+                    && codes_in_range(indices, values.len()))
+                .then_some((ProductOperand::Dict { indices, values }, scale))
+            }
+            Vector::Constant(c) => match &c.value {
+                ScalarValue::Decimal128(value, p @ 1..=38, scale)
+                    if (0..=(*p as i8)).contains(scale) =>
+                {
+                    Some((
+                        ProductOperand::Constant {
+                            value: *value,
+                            len: c.len,
+                        },
+                        *scale,
+                    ))
+                }
+                _ => None,
+            },
+        }
+    }
+    let (factor, factor_scale) = operand(factor, active)?;
+    let (input, input_scale) = operand(input, active)?;
     let (DataType::Decimal(ip @ 1..=38, is), DataType::Decimal(p @ 1..=38, s)) =
         (intermediate, output)
     else {
@@ -236,9 +576,16 @@ pub fn try_adjusted_decimal_product_selected(
     {
         return None;
     }
+    let len = input.len();
     let constant = goose_ir::decimal::rescale(constant, cs, *is).ok()?;
     let inner_limit = 10u128.pow((*ip).into());
     let limit = 10u128.pow((*p).into());
+    let checked_adjust = |x: i128| match adjustment {
+        (BinaryOp::Add, _) => x.checked_add(constant),
+        (BinaryOp::Sub, false) => x.checked_sub(constant),
+        (BinaryOp::Sub, true) => constant.checked_sub(x),
+        _ => None,
+    };
     // Single-pass optimistic narrow i64 multiply + exact magnitude proof: avoids two
     // extra full-array scans of `factor` and `input` before the multiply loop.
     fn try_narrow_products_single_pass(
@@ -279,46 +626,45 @@ pub fn try_adjusted_decimal_product_selected(
             && f_bound.saturating_mul(adj_bound) < limit;
         ok.then_some(out)
     }
-    let fast = if input.len() >= 32 {
-        i64::try_from(constant).ok().and_then(|k| {
-            let cabs = constant.unsigned_abs();
-            match adjustment {
-                (BinaryOp::Add, _) => {
-                    try_narrow_products_single_pass(factor, input, cabs, inner_limit, limit, |x| {
-                        x.wrapping_add(k)
-                    })
+    let cabs = constant.unsigned_abs();
+    // Monomorphize each adjustment so the flat loop keeps a single inlined body.
+    macro_rules! narrow {
+        ($adjust:expr) => {
+            match (factor, input) {
+                (ProductOperand::Flat(f), ProductOperand::Flat(x)) => {
+                    try_narrow_products_single_pass(f, x, cabs, inner_limit, limit, $adjust)
                 }
-                (BinaryOp::Sub, false) => {
-                    try_narrow_products_single_pass(factor, input, cabs, inner_limit, limit, |x| {
-                        x.wrapping_sub(k)
-                    })
-                }
-                (BinaryOp::Sub, true) => {
-                    try_narrow_products_single_pass(factor, input, cabs, inner_limit, limit, |x| {
-                        k.wrapping_sub(x)
-                    })
-                }
-                _ => None,
+                _ => try_narrow_encoded_products(
+                    factor,
+                    input,
+                    cabs,
+                    inner_limit,
+                    limit,
+                    $adjust,
+                    checked_adjust,
+                ),
             }
+        };
+    }
+    let fast = if len >= 32 {
+        i64::try_from(constant).ok().and_then(|k| match adjustment {
+            (BinaryOp::Add, _) => narrow!(|x: i64| x.wrapping_add(k)),
+            (BinaryOp::Sub, false) => narrow!(|x: i64| x.wrapping_sub(k)),
+            (BinaryOp::Sub, true) => narrow!(|x: i64| k.wrapping_sub(x)),
+            _ => None,
         })
     } else {
         None
     };
     let values = match fast {
         Some(out) => out,
-        None => crate::AlignedBuffer::try_from_fn(input.len(), |i| {
+        None => crate::AlignedBuffer::try_from_fn(len, |i| {
             if active.is_some_and(|mask| !mask.is_set(i)) {
                 return Some(0);
             }
-            let x = input[i];
-            let adjusted = match adjustment {
-                (BinaryOp::Add, _) => x.checked_add(constant),
-                (BinaryOp::Sub, false) => x.checked_sub(constant),
-                (BinaryOp::Sub, true) => constant.checked_sub(x),
-                _ => None,
-            }
-            .filter(|x| x.unsigned_abs() < inner_limit)?;
-            checked_decimal_product(factor[i], adjusted).filter(|x| x.unsigned_abs() < limit)
+            let adjusted =
+                checked_adjust(input.get(i)).filter(|x| x.unsigned_abs() < inner_limit)?;
+            checked_decimal_product(factor.get(i), adjusted).filter(|x| x.unsigned_abs() < limit)
         })?,
     };
     Some(Vector::Flat(FlatVector::Decimal128 {
@@ -357,13 +703,15 @@ fn unscaled_arithmetic(
         // `decimal_magnitude_bound(s)` satisfies `|s[i]| <= bound` (equality holds for negative
         // values like `-(10^38 - 1)` whose complement + 1 equals `|x|`). Strict `< limit`
         // guarantees `|a[i] ± b[i]| <= bound(a) + bound(b) < limit` on every lane.
-        let can_wrap = match (left, right) {
-            (Coefficients::Decimal(a), Coefficients::Decimal(b)) => {
-                decimal_magnitude_bound(a).saturating_add(decimal_magnitude_bound(b)) < limit
-            }
-            (Coefficients::Decimal(a), Coefficients::Constant(b))
-            | (Coefficients::Constant(b), Coefficients::Decimal(a)) => {
-                decimal_magnitude_bound(a).saturating_add(b.unsigned_abs()) < limit
+        // A dictionary bound covers every entry, so it also covers each referenced row.
+        let can_wrap = match (left.decimal_bound(), right.decimal_bound()) {
+            (Some(a), Some(b))
+                if !matches!(
+                    (left, right),
+                    (Coefficients::Constant(_), Coefficients::Constant(_))
+                ) =>
+            {
+                a.saturating_add(b) < limit
             }
             _ => false,
         };
@@ -390,7 +738,12 @@ fn unscaled_arithmetic(
             (Coefficients::Constant(a), Coefficients::Decimal(b), false) => {
                 crate::AlignedBuffer::from_fn(len, |i| a.wrapping_sub(b[i]))
             }
-            _ => unreachable!(),
+            (_, _, true) => {
+                crate::AlignedBuffer::from_fn(len, |i| left.get(i).wrapping_add(right.get(i)))
+            }
+            (_, _, false) => {
+                crate::AlignedBuffer::from_fn(len, |i| left.get(i).wrapping_sub(right.get(i)))
+            }
         })
     };
     let values = match op {
@@ -518,6 +871,9 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
     }
     if op.is_comparison() {
         return eval_comparison(lhs, op, rhs);
+    }
+    if let Some(out) = eval_dictionary_broadcast(lhs, op, rhs) {
+        return Ok(out);
     }
 
     let lt = lhs.data_type();
@@ -657,11 +1013,10 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
         if nulls.as_ref().is_some_and(|n| !n.any_set()) {
             return Ok(Vector::new_null(dt, len));
         }
-        let lhs = flatten_dictionary(lhs)?;
-        let rhs = flatten_dictionary(rhs)?;
         let mismatch = || VectorError::type_mismatch("Expected fixed-point operand");
-        let (left, sx) = Coefficients::from_vector(&lhs).ok_or_else(mismatch)?;
-        let (right, sy) = Coefficients::from_vector(&rhs).ok_or_else(mismatch)?;
+        let (mut lhs_flat, mut rhs_flat) = (None, None);
+        let (left, sx) = decimal_coefficients(lhs, &mut lhs_flat)?.ok_or_else(mismatch)?;
+        let (right, sy) = decimal_coefficients(rhs, &mut rhs_flat)?.ok_or_else(mismatch)?;
         if let Some(result) =
             unscaled_arithmetic(&left, &right, (sx, sy), op, (precision, scale), len, &nulls)
         {
@@ -1680,5 +2035,302 @@ mod overflow_tests {
         .expect("inactive overflowing lane must be ignored");
         assert!(masked_out.is_null(5));
         assert!(!masked_out.is_null(6));
+    }
+
+    fn decimal_dict(values: &[i128], codes: &[u32], nulls: Option<Bitmap>) -> Vector {
+        Vector::Dictionary(DictionaryVector {
+            indices: crate::AlignedBuffer::from_slice(codes),
+            values: Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                values: crate::AlignedBuffer::from_slice(values),
+                precision: 15,
+                scale: 2,
+                nulls: None,
+            })),
+            nulls,
+        })
+    }
+
+    fn assert_same_rows(actual: &Vector, expected: &Vector) {
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual.data_type(), expected.data_type());
+        for row in 0..expected.len() {
+            assert_eq!(
+                actual.get_scalar(row),
+                expected.get_scalar(row),
+                "row {row}"
+            );
+        }
+    }
+
+    #[test]
+    fn broadcast_against_dictionary_shares_codes_and_matches_flat() {
+        let n = 64;
+        let entries = [0i128, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let codes: Vec<u32> = (0..n).map(|i| (i % entries.len()) as u32).collect();
+        let valid: Vec<bool> = (0..n).map(|i| i % 7 != 3).collect();
+        for nulls in [None, Some(Bitmap::from_bools(&valid))] {
+            let discount = decimal_dict(&entries, &codes, nulls);
+            let flat = Vector::Flat(discount.to_flat());
+            let one = Vector::new_constant(ScalarValue::Decimal128(100, 15, 2), n);
+            for (op, constant_left) in [
+                (BinaryOp::Sub, true),
+                (BinaryOp::Add, true),
+                (BinaryOp::Mul, false),
+                (BinaryOp::Sub, false),
+            ] {
+                let (actual, expected) = if constant_left {
+                    (
+                        eval_binary(&one, op, &discount).unwrap(),
+                        eval_binary(&one, op, &flat).unwrap(),
+                    )
+                } else {
+                    (
+                        eval_binary(&discount, op, &one).unwrap(),
+                        eval_binary(&flat, op, &one).unwrap(),
+                    )
+                };
+                let (Vector::Dictionary(out), Vector::Dictionary(input)) = (&actual, &discount)
+                else {
+                    panic!("broadcast over a dictionary must stay a dictionary");
+                };
+                assert_eq!(out.values.len(), entries.len());
+                assert_eq!(
+                    out.indices.as_slice().as_ptr(),
+                    input.indices.as_slice().as_ptr()
+                );
+                assert_same_rows(&actual, &expected);
+            }
+        }
+    }
+
+    #[test]
+    fn unreferenced_dictionary_entries_cannot_raise_errors() {
+        let n = 40;
+        // Entry 0 is a zero divisor that no row references.
+        let codes: Vec<u32> = (0..n).map(|i| 1 + (i % 2) as u32).collect();
+        let divisors = decimal_dict(&[0, 500, 250], &codes, None);
+        let ten = Vector::new_constant(ScalarValue::Decimal128(1000, 15, 2), n);
+        let flat = Vector::Flat(divisors.to_flat());
+        for op in [BinaryOp::Div, BinaryOp::Mod] {
+            assert_same_rows(
+                &eval_binary(&ten, op, &divisors).unwrap(),
+                &eval_binary(&ten, op, &flat).unwrap(),
+            );
+        }
+        // Entry 0 overflows on addition and no row references it.
+        let wide = Vector::Dictionary(DictionaryVector {
+            indices: crate::AlignedBuffer::from_slice(&codes),
+            values: Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: crate::AlignedBuffer::from_slice(&[i64::MAX, 1, 2]),
+                nulls: None,
+            })),
+            nulls: None,
+        });
+        let one = Vector::new_constant(ScalarValue::Int64(1), n);
+        assert_same_rows(
+            &eval_binary(&wide, BinaryOp::Add, &one).unwrap(),
+            &eval_binary(&Vector::Flat(wide.to_flat()), BinaryOp::Add, &one).unwrap(),
+        );
+        // An entry referenced only by a NULL row is also ignored.
+        let valid: Vec<bool> = (0..n).map(|i| i != 5).collect();
+        let mut masked_codes = codes.clone();
+        masked_codes[5] = 0;
+        let masked = decimal_dict(
+            &[0, 500, 250],
+            &masked_codes,
+            Some(Bitmap::from_bools(&valid)),
+        );
+        let out = eval_binary(&ten, BinaryOp::Div, &masked).unwrap();
+        assert!(out.is_null(5));
+        assert_same_rows(
+            &out,
+            &eval_binary(&ten, BinaryOp::Div, &Vector::Flat(masked.to_flat())).unwrap(),
+        );
+        // A referenced zero divisor still reports the error.
+        let mut zero_codes = codes;
+        zero_codes[9] = 0;
+        let zero = Vector::Dictionary(DictionaryVector {
+            indices: crate::AlignedBuffer::from_slice(&zero_codes),
+            values: Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: crate::AlignedBuffer::from_slice(&[0, 3, 4]),
+                nulls: None,
+            })),
+            nulls: None,
+        });
+        let int_ten = Vector::new_constant(ScalarValue::Int64(10), n);
+        let err = eval_binary(&int_ten, BinaryOp::IntDiv, &zero).unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::DivisionByZero);
+        // A referenced overflowing entry still reports the error.
+        let mut max_codes = zero_codes.clone();
+        max_codes[9] = 1;
+        max_codes[11] = 0;
+        let overflow = Vector::Dictionary(DictionaryVector {
+            indices: crate::AlignedBuffer::from_slice(&max_codes),
+            values: Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: crate::AlignedBuffer::from_slice(&[i64::MAX, 1, 2]),
+                nulls: None,
+            })),
+            nulls: None,
+        });
+        let err = eval_binary(&overflow, BinaryOp::Add, &one).unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
+    }
+
+    #[test]
+    fn decimal_dictionary_operands_match_flattened_operands() {
+        let n = 50;
+        let prices: Vec<i128> = (0..n).map(|i| (i as i128 - 25) * 12_345).collect();
+        let valid: Vec<bool> = (0..n).map(|i| i % 9 != 4).collect();
+        let price = |nulls: Option<Bitmap>| {
+            Vector::Flat(FlatVector::Decimal128 {
+                values: crate::AlignedBuffer::from_slice(&prices),
+                precision: 15,
+                scale: 2,
+                nulls,
+            })
+        };
+        let codes: Vec<u32> = (0..n).map(|i| (i * 7 % 11) as u32).collect();
+        let entries: Vec<i128> = (0..11).map(|i| i * 3 - 10).collect();
+        let dict_valid: Vec<bool> = (0..n).map(|i| i % 5 != 2).collect();
+        // A NULL row may carry an out-of-range code; it must not be read.
+        let mut stray = codes.clone();
+        stray[2] = 999;
+        let dicts = [
+            decimal_dict(&entries, &codes, None),
+            decimal_dict(&entries, &codes, Some(Bitmap::from_bools(&dict_valid))),
+            decimal_dict(&entries, &stray, Some(Bitmap::from_bools(&dict_valid))),
+        ];
+        for flat in [price(None), price(Some(Bitmap::from_bools(&valid)))] {
+            for dict in &dicts {
+                let dict_flat = Vector::Flat(dict.to_flat());
+                for op in [BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul] {
+                    assert_same_rows(
+                        &eval_binary(&flat, op, dict).unwrap(),
+                        &eval_binary(&flat, op, &dict_flat).unwrap(),
+                    );
+                    assert_same_rows(
+                        &eval_binary(dict, op, &flat).unwrap(),
+                        &eval_binary(&dict_flat, op, &flat).unwrap(),
+                    );
+                    assert_same_rows(
+                        &eval_binary(dict, op, &dicts[0]).unwrap(),
+                        &eval_binary(&dict_flat, op, &Vector::Flat(dicts[0].to_flat())).unwrap(),
+                    );
+                }
+            }
+        }
+        // Overflow on a referenced dictionary entry is reported as for a flat operand.
+        let huge = Vector::Dictionary(DictionaryVector {
+            indices: crate::AlignedBuffer::from_slice(&[0u32, 1, 0]),
+            values: Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                values: crate::AlignedBuffer::from_slice(&[10_i128.pow(38) - 1, 1]),
+                precision: 38,
+                scale: 0,
+                nulls: None,
+            })),
+            nulls: None,
+        });
+        let column = Vector::Flat(FlatVector::Decimal128 {
+            values: crate::AlignedBuffer::from_slice(&[1i128, 2, 3]),
+            precision: 38,
+            scale: 0,
+            nulls: None,
+        });
+        let err = eval_binary(&huge, BinaryOp::Add, &column).unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
+    }
+
+    #[test]
+    fn adjusted_product_reads_dictionaries_and_broadcasts_like_flat_vectors() {
+        let n = 64usize;
+        let prices: Vec<i128> = (0..n).map(|i| (i as i128 - 20) * 123_456).collect();
+        let entries: Vec<i128> = (0..11).collect();
+        let codes: Vec<u32> = (0..n).map(|i| (i * 5 % 11) as u32).collect();
+        let lit = ScalarValue::Decimal128(100, 15, 2);
+        let inter = DataType::Decimal(16, 2);
+        let out_dt = DataType::Decimal(31, 4);
+        let active = Bitmap::from_bools(&(0..n).map(|i| i % 6 != 1).collect::<Vec<_>>());
+        let flat_price = |nulls: Option<Bitmap>| {
+            Vector::Flat(FlatVector::Decimal128 {
+                values: crate::AlignedBuffer::from_slice(&prices),
+                precision: 15,
+                scale: 2,
+                nulls,
+            })
+        };
+        let price_codes: Vec<u32> = (0..n as u32).collect();
+        for mask in [None, Some(&active)] {
+            let nulls = mask.cloned();
+            let discount = decimal_dict(&entries, &codes, nulls.clone());
+            let price_dict = decimal_dict(&prices, &price_codes, nulls.clone());
+            let broadcast = Vector::new_constant(ScalarValue::Decimal128(4_321, 15, 2), n);
+            let factors = [flat_price(nulls.clone()), price_dict, broadcast];
+            let inputs = [
+                discount.clone(),
+                Vector::Flat(discount.to_flat()),
+                Vector::new_constant(ScalarValue::Decimal128(7, 15, 2), n),
+            ];
+            for factor in &factors {
+                for input in &inputs {
+                    for adjustment in [
+                        (BinaryOp::Add, false),
+                        (BinaryOp::Sub, false),
+                        (BinaryOp::Sub, true),
+                    ] {
+                        let flat_factor = Vector::Flat(factor.to_flat()).with_active_rows(mask);
+                        let flat_input = Vector::Flat(input.to_flat()).with_active_rows(mask);
+                        let expected = try_adjusted_decimal_product_selected(
+                            &Vector::Flat(flat_factor.unwrap().to_flat()),
+                            &Vector::Flat(flat_input.unwrap().to_flat()),
+                            &lit,
+                            adjustment,
+                            &inter,
+                            &out_dt,
+                            mask,
+                        )
+                        .expect("flat operands take the fused product");
+                        let actual = try_adjusted_decimal_product_selected(
+                            factor, input, &lit, adjustment, &inter, &out_dt, mask,
+                        )
+                        .expect("encoded operands take the fused product");
+                        assert_same_rows(&actual, &expected);
+                    }
+                }
+            }
+        }
+
+        // An unreferenced wide entry rejects the narrow pass but not the product.
+        let mut wide_entries = entries.clone();
+        wide_entries.push(10_i128.pow(20));
+        let wide = decimal_dict(&wide_entries, &codes, None);
+        let wide_out = try_adjusted_decimal_product_selected(
+            &flat_price(None),
+            &wide,
+            &lit,
+            (BinaryOp::Sub, true),
+            &inter,
+            &out_dt,
+            None,
+        )
+        .expect("referenced entries fit the declared types");
+        for (i, &code) in codes.iter().enumerate() {
+            assert_eq!(
+                wide_out.get_scalar(i),
+                ScalarValue::Decimal128(prices[i] * (100 - entries[code as usize]), 31, 4)
+            );
+        }
+        // Dictionary NULLs that differ from the active rows are not fused.
+        let other = Bitmap::from_bools(&(0..n).map(|i| i != 3).collect::<Vec<_>>());
+        let mismatched = decimal_dict(&entries, &codes, Some(other));
+        assert!(try_adjusted_decimal_product_selected(
+            &flat_price(None),
+            &mismatched,
+            &lit,
+            (BinaryOp::Sub, true),
+            &inter,
+            &out_dt,
+            None,
+        )
+        .is_none());
     }
 }

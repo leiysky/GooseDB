@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fs::File;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
@@ -492,22 +491,22 @@ impl LocationReader {
     }
 
     pub(super) fn open_local(path: &Path) -> Result<(Self, Option<u64>), IoError> {
-        if !std::fs::metadata(path).map_err(io_error)?.is_file() {
-            exn::bail!(IoError::invalid_sql(
-                "Goose database must be a regular file"
-            ));
-        }
-        let file = File::open(path).map_err(io_error)?;
-        let meta = file.metadata().map_err(io_error)?;
+        let meta = std::fs::metadata(path).map_err(io_error)?;
         if !meta.is_file() {
             exn::bail!(IoError::invalid_sql(
                 "Goose database must be a regular file"
             ));
         }
-        Ok((
-            Self::Local(Arc::new(PreadFile::from_file(Arc::new(file))?)),
-            Some(meta.len()),
-        ))
+        let pread = PreadFile::open(path)?;
+        let len = parquet::file::reader::Length::len(&pread);
+        Ok((Self::Local(Arc::new(pread)), Some(len)))
+    }
+
+    pub(super) fn as_local(&self) -> Option<&Arc<PreadFile>> {
+        match self {
+            Self::Local(file) => Some(file),
+            Self::Remote(_) => None,
+        }
     }
 
     pub(super) fn root(&self, key: &str, len: Option<u64>) -> Result<CatalogRead, IoError> {

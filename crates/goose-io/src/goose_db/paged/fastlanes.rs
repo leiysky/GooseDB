@@ -437,29 +437,15 @@ pub(super) fn eval_fastlanes_1024_cmp_bitmap(
 }
 
 /// Fixed-width summary of the valid values of a page.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Compressed-domain page summary for scan-level aggregate pushdown"
-    )
-)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct FlSummary {
-    pub(super) count: u64,
-    pub(super) sum: i128,
-    pub(super) min: Option<i64>,
-    pub(super) max: Option<i64>,
+pub(in crate::goose_db) struct FlSummary {
+    pub(in crate::goose_db) count: u64,
+    pub(in crate::goose_db) sum: i128,
+    pub(in crate::goose_db) min: Option<i64>,
+    pub(in crate::goose_db) max: Option<i64>,
 }
 
 impl FlSummary {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Compressed-domain page summary for scan-level aggregate pushdown"
-        )
-    )]
     /// Folds one more valid value into the summary.
     pub(super) fn push(&mut self, v: i64) {
         self.count += 1;
@@ -471,13 +457,6 @@ impl FlSummary {
 
 /// Computes `(count, sum, min, max)` of `base + delta` over the values whose `valid` bit is set
 /// (all values when `valid` is `None`) directly from the packed lanes.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Compressed-domain page summary for scan-level aggregate pushdown"
-    )
-)]
 pub(super) fn aggregate_fastlanes_1024_i64(
     lanes: PackedLanes<'_>,
     base: i64,

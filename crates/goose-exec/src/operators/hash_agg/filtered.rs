@@ -69,7 +69,7 @@ fn zero(v: &ScalarValue) -> bool {
 }
 
 impl AggSpec {
-    pub(super) fn conditional(&self) -> Option<(&Expr, &Expr, Option<&ScalarValue>)> {
+    pub(crate) fn conditional(&self) -> Option<(&Expr, &Expr, Option<&ScalarValue>)> {
         if self.distinct
             || !matches!(
                 self.func,
@@ -519,6 +519,35 @@ fn arguments_with_programs<'a>(
                 return Ok(Argument::Ordinary(Some(Arc::new(result))));
             }
             None => {}
+        }
+        if !spec.distinct && spec.order_by.is_empty() {
+            if let Some(Expr::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            }) = spec.arg_expr.as_ref()
+            {
+                if matches!(
+                    spec.func,
+                    AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max | AggFunc::Count
+                ) {
+                    if let Some(idx) = batch.schema.resolve_column(*id, qualifier.as_deref(), name)
+                    {
+                        let schema_dt = &batch.schema.field(idx).data_type;
+                        let col_vec = &batch.columns[idx];
+                        let is_narrow_dec = matches!(schema_dt, DataType::Decimal(1..=18, _))
+                            && col_vec.data_type() == DataType::Int64;
+                        let passthrough_ok = !is_narrow_dec
+                            || spec.func == AggFunc::Count
+                            || (super::numeric::NumericAcc::new(spec).is_some()
+                                && spec.input_type == *schema_dt);
+                        if passthrough_ok {
+                            return Ok(Argument::Ordinary(Some(Arc::clone(col_vec))));
+                        }
+                    }
+                }
+            }
         }
         Ok(Argument::Ordinary(
             spec.arg_expr

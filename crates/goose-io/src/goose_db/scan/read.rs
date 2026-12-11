@@ -73,7 +73,7 @@ impl GooseTableSource {
         let _release_guard = GooseMorselReleaseGuard(morsel);
         // Fetch any cross-stripe prefetched slices BEFORE acquiring `shared_meta` lock so
         // waiting on an in-flight S3 GET never stalls sibling sub-stripe morsels.
-        let prefetched_chunks = match &morsel.prefetch {
+        let prefetched_chunks = match morsel.prefetch() {
             Some(ticket) => ticket.try_get_chunks()?,
             None => None,
         };
@@ -129,12 +129,12 @@ impl GooseTableSource {
         let mut col_metas: Vec<Option<V2ColMeta>> = (0..col_count).map(|_| None).collect();
         let pred_col_set: Vec<bool> = {
             let mut s = vec![false; col_count];
-            for &(ci, _) in &morsel.predicates {
-                s[ci] = true;
+            for st in &morsel.stages {
+                s[st.local_col] = true;
             }
             s
         };
-        let is_unfiltered = morsel.predicates.is_empty();
+        let is_unfiltered = morsel.stages.is_empty();
         let mut raw_idx: Vec<Option<Bytes>> = vec![None; col_count];
         let mut raw_dict: Vec<Option<Bytes>> = vec![None; col_count];
         let mut raw_fsst: Vec<Option<Bytes>> = vec![None; col_count];
@@ -168,18 +168,20 @@ impl GooseTableSource {
             };
 
         let prefetched_data_for = |col_i: usize, p: &PagedColumnMeta| -> Option<Bytes> {
-            let slice = prefetched_chunks.as_ref()?.get(&col_i)?;
+            let orig_col = morsel.needed_cols[col_i];
+            let slice = prefetched_chunks.as_ref()?.get(&orig_col)?;
             let dl = usize::try_from(p.data_len).ok()?;
             (dl <= slice.data().len()).then(|| slice.data().slice(0..dl))
         };
 
-        if let Some(shared_stripe) = &morsel.shared_meta {
+        if let Some(shared_stripe) = morsel.shared_meta.as_ref() {
             let initial_cols: Vec<usize> = (0..col_count)
                 .filter(|&i| is_unfiltered || pred_col_set[i])
                 .collect();
-            for (i, shared) in self.load_shared_v2_col_metas(
+            for (i, shared) in self.load_shared_v2_col_metas_mapped(
                 shared_stripe,
                 &initial_cols,
+                &morsel.needed_cols,
                 columns,
                 &morsel.schema,
                 is_unfiltered,
@@ -206,7 +208,8 @@ impl GooseTableSource {
                 if !is_unfiltered && !pred_col_set[i] {
                     continue;
                 }
-                if let Some(pre_slice) = prefetched_chunks.as_ref().and_then(|m| m.get(&i)) {
+                let orig_col = morsel.needed_cols[i];
+                if let Some(pre_slice) = prefetched_chunks.as_ref().and_then(|m| m.get(&orig_col)) {
                     let (data, idx, dict, fsst, zdict) =
                         slice_coalesced_paged_col(p, pre_slice.data())?;
                     raw_data[i] = Some(data);
@@ -331,11 +334,11 @@ impl GooseTableSource {
         // Exact per-code predicate results for dictionary columns, one per predicate entry. When
         // the chunk carries a page-level dictionary bitmap and the predicates reject NULL,
         // `DictBitPack` pages that hold no selected code are skipped before they are read.
-        let mut pred_dict_masks: Vec<Option<Vec<bool>>> =
-            Vec::with_capacity(morsel.predicates.len());
-        let mut pred_dict_pages: Vec<Option<Vec<bool>>> =
-            Vec::with_capacity(morsel.predicates.len());
-        for (col_idx, preds) in &morsel.predicates {
+        let mut pred_dict_masks: Vec<Option<Vec<bool>>> = Vec::with_capacity(morsel.stages.len());
+        let mut pred_dict_pages: Vec<Option<Vec<bool>>> = Vec::with_capacity(morsel.stages.len());
+        for stage in &morsel.stages {
+            let col_idx = &stage.local_col;
+            let preds = &stage.preds;
             let meta = col_metas[*col_idx].as_ref();
             let dict_mask = match meta.and_then(|m| m.shared.dict.as_ref()) {
                 Some(dv) => precompute_dict_pred_mask(dv, preds)?,
@@ -358,7 +361,9 @@ impl GooseTableSource {
         let mut surviving_pages: Vec<usize> = Vec::with_capacity(assigned_pages);
         for p_idx in p_start..p_end {
             let mut pruned = false;
-            for (entry_idx, (col_idx, preds)) in morsel.predicates.iter().enumerate() {
+            for (entry_idx, stage) in morsel.stages.iter().enumerate() {
+                let col_idx = &stage.local_col;
+                let preds = &stage.preds;
                 if let Some(meta) = &col_metas[*col_idx] {
                     let page = &meta.shared.index.pages[p_idx];
                     let no_selected_code = page.encoding == PageEncoding::DictBitPack
@@ -564,7 +569,9 @@ impl GooseTableSource {
             .collect();
 
         let mut evaluated_col = vec![false; col_count];
-        for (entry_idx, (col_idx, preds)) in morsel.predicates.iter().enumerate() {
+        for (entry_idx, stage) in morsel.stages.iter().enumerate() {
+            let col_idx = &stage.local_col;
+            let preds = &stage.preds;
             evaluated_col[*col_idx] = true;
             if active_pages.is_empty() {
                 return Ok(());
@@ -698,7 +705,7 @@ impl GooseTableSource {
         let payload_cols: Vec<usize> = (0..col_count)
             .filter(|&i| projected_set[i] && !evaluated_col[i])
             .collect();
-        if let Some(shared_stripe) = &morsel.shared_meta {
+        if let Some(shared_stripe) = morsel.shared_meta.as_ref() {
             let mut missing_payload = Vec::new();
             for &col_idx in &payload_cols {
                 charge_col(&columns[col_idx], &mut charged)?;
@@ -707,9 +714,10 @@ impl GooseTableSource {
                 }
             }
             if !missing_payload.is_empty() {
-                for (col_idx, shared) in self.load_shared_v2_col_metas(
+                for (col_idx, shared) in self.load_shared_v2_col_metas_mapped(
                     shared_stripe,
                     &missing_payload,
+                    &morsel.needed_cols,
                     columns,
                     &morsel.schema,
                     false,
@@ -739,8 +747,9 @@ impl GooseTableSource {
                     let p = &chunk.paged;
                     charge_col(chunk, &mut charged)?;
                     if col_metas[col_idx].is_none() {
+                        let orig_col = morsel.needed_cols[col_idx];
                         if let Some(pre_slice) =
-                            prefetched_chunks.as_ref().and_then(|m| m.get(&col_idx))
+                            prefetched_chunks.as_ref().and_then(|m| m.get(&orig_col))
                         {
                             let (data, idx, dict, fsst, zdict) =
                                 slice_coalesced_paged_col(p, pre_slice.data())?;

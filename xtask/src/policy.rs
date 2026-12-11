@@ -245,6 +245,7 @@ const HOST_BOUNDARIES: &[&str] = &[
 ];
 
 const NON_BLOCKING_SCAN_CURSORS: &[&str] = &[
+    "crates/goose-io/src/goose_db/scan/cursor.rs",
     "crates/goose-io/src/parquet_reader/cursor.rs",
     "crates/goose-io/src/range_source.rs",
 ];

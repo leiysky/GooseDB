@@ -340,6 +340,83 @@ pub trait CustomMorsel: Any + fmt::Debug + Send + Sync {
     fn locality_sub_id(&self) -> u64 {
         0
     }
+
+    /// Requests that projected `Decimal(p <= 18, s)` output slots in `output_slots` be emitted
+    /// directly as 64-bit `FlatVector::Int64` (or `Vector::Dictionary`) without widening to
+    /// 16-byte `FlatVector::Decimal128` when consumed by narrow-aware operators.
+    fn with_narrow_decimal_outputs(
+        &self,
+        _output_slots: &[usize],
+    ) -> Option<Arc<dyn CustomMorsel>> {
+        None
+    }
+
+    /// Fuses ungrouped fixed-width / narrow-decimal `COUNT / SUM / MIN / MAX` aggregations
+    /// directly into the morsel cursor so each morsel emits a 1-row partial-state `RowVector`
+    /// matching `partial_schema` from compressed pages and page-index metadata.
+    fn with_pushed_aggregates(
+        &self,
+        _aggs: &[ScanAggSpec],
+        _partial_schema: Arc<Schema>,
+    ) -> Option<Arc<dyn CustomMorsel>> {
+        None
+    }
+}
+
+/// Literal adjustment applied to the right operand of a fused scan product `SUM(a * (k ± b))`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanAggAdjOp {
+    Add,
+    ConstSub,
+    SubConst,
+}
+
+/// Logical aggregate operation pushed into a storage morsel cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanAggOp {
+    CountStar,
+    CountCol {
+        output_slot: usize,
+    },
+    SumCol {
+        output_slot: usize,
+    },
+    MinCol {
+        output_slot: usize,
+    },
+    MaxCol {
+        output_slot: usize,
+    },
+    /// `SUM(left * right)` or `SUM(left * (k ± right))` over 64-bit integer / narrow decimal
+    /// inputs.
+    SumAdjustedProduct {
+        left_slot: usize,
+        right_slot: usize,
+        right_adj: Option<(ScanAggAdjOp, i64)>,
+    },
+}
+
+/// Partial-state column encoding emitted by a pushed scan aggregate to feed `HashAggMode::Final`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanAggStateKind {
+    /// Single non-null `Int64` count column.
+    CountI64,
+    /// Two nullable `Int64` columns `(lo, hi)` representing a signed `i128` partial sum.
+    SignedIntSum2,
+    /// Single nullable `Decimal128(precision, scale)` partial sum column.
+    DecimalSum1 { precision: u8, scale: i8 },
+    /// Three non-null columns `(count: Int64, low: Decimal(38, scale), high: Decimal(38, 0))`
+    /// matching `WideDecimal::parts` (`RADIX = 10^19`).
+    WideDecimalSum3 { scale: i8 },
+    /// Single nullable scalar extremum column of `output_type`.
+    MinMaxScalar { output_type: goose_ir::DataType },
+}
+
+/// One aggregate expression pushed into a storage scan morsel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanAggSpec {
+    pub op: ScanAggOp,
+    pub state_kind: ScanAggStateKind,
 }
 
 #[derive(Debug, Clone)]
@@ -407,6 +484,28 @@ impl IoMorsel {
         match self {
             Self::Memory(_) => None,
             Self::Custom(m) => m.locality_key().map(|k| (k, m.locality_sub_id())),
+        }
+    }
+
+    pub fn with_narrow_decimal_outputs(&self, output_slots: &[usize]) -> Option<Self> {
+        match self {
+            Self::Custom(m) => m
+                .with_narrow_decimal_outputs(output_slots)
+                .map(Self::Custom),
+            Self::Memory(_) => None,
+        }
+    }
+
+    pub fn with_pushed_aggregates(
+        &self,
+        aggs: &[ScanAggSpec],
+        partial_schema: Arc<Schema>,
+    ) -> Option<Self> {
+        match self {
+            Self::Custom(m) => m
+                .with_pushed_aggregates(aggs, partial_schema)
+                .map(Self::Custom),
+            Self::Memory(_) => None,
         }
     }
 }

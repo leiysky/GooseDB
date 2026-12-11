@@ -31,6 +31,7 @@ use goose_vector::eval_between_selection;
 use goose_vector::eval_cmp_selection_with_active;
 use goose_vector::eval_is_null;
 use goose_vector::select_boolean;
+use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
@@ -175,7 +176,60 @@ pub fn eval_expr_with_active(
                         batch.schema
                     ))
                 })?;
-            Ok(Arc::clone(&batch.columns[idx]))
+            let col = &batch.columns[idx];
+            if let DataType::Decimal(precision, scale) = batch.schema.field(idx).data_type {
+                match col.as_ref() {
+                    Vector::Flat(FlatVector::Int64 { values, nulls }) => {
+                        let widened = goose_vector::AlignedBuffer::from_fn(values.len(), |i| {
+                            i128::from(values[i])
+                        });
+                        return Ok(Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                            values: widened,
+                            precision,
+                            scale,
+                            nulls: nulls.clone(),
+                        })));
+                    }
+                    Vector::Dictionary(dict) => {
+                        if let Vector::Flat(FlatVector::Int64 { values, nulls }) =
+                            dict.values.as_ref()
+                        {
+                            let widened = goose_vector::AlignedBuffer::from_fn(values.len(), |i| {
+                                i128::from(values[i])
+                            });
+                            return Ok(Arc::new(Vector::Dictionary(
+                                goose_vector::DictionaryVector {
+                                    indices: dict.indices.clone(),
+                                    values: Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                                        values: widened,
+                                        precision,
+                                        scale,
+                                        nulls: nulls.clone(),
+                                    })),
+                                    nulls: dict.nulls.clone(),
+                                },
+                            )));
+                        }
+                    }
+                    Vector::Constant(c) => match c.value {
+                        ScalarValue::Int64(v) => {
+                            return Ok(Arc::new(Vector::new_constant(
+                                ScalarValue::Decimal128(i128::from(v), precision, scale),
+                                c.len,
+                            )));
+                        }
+                        ScalarValue::Null(DataType::Int64) => {
+                            return Ok(Arc::new(Vector::new_constant(
+                                ScalarValue::Null(DataType::Decimal(precision, scale)),
+                                c.len,
+                            )));
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            Ok(Arc::clone(col))
         }
         Expr::Literal(sv) => Ok(Arc::new(Vector::new_constant(sv.clone(), n))),
         Expr::Alias { expr, .. } => eval_expr_with_active(expr, batch, active),
