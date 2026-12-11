@@ -49,8 +49,6 @@ use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
 const MAX_SORT_MERGE_FAN_IN: usize = 128;
-// The disk spill runtime caches two full-width groups per query directory.
-const MERGE_READ_FD_BUDGET: usize = 2 * MAX_SORT_MERGE_FAN_IN;
 
 fn sort_overhead_bytes(num_rows: usize, num_sort_exprs: usize) -> usize {
     num_rows.saturating_mul(num_sort_exprs.saturating_mul(8).saturating_add(8))
@@ -1285,10 +1283,7 @@ fn merge_passes(
             .pool
             .as_ref()
             .map_or(usize::MAX, |p| p.available_bytes());
-        let widest_group = groups.iter().map(Vec::len).max().expect("pending merge");
-        let workers = (available / largest.saturating_mul(2).max(1))
-            .min(MERGE_READ_FD_BUDGET / widest_group)
-            .clamp(1, drivers.max(1));
+        let workers = (available / largest.saturating_mul(2).max(1)).clamp(1, drivers.max(1));
         let merge = |group| -> exn::Result<_, ExecError> {
             let mut writer = rt
                 .create_spill_file("sort_merge")

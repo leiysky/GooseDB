@@ -45,7 +45,7 @@ const SPILL_BUF_WRITER_BYTES: usize = 256 * 1024;
 const EXCHANGE_SPILL_BUF_WRITER_BYTES: usize = 64 * 1024;
 /// Bounded LRU cache of open positional readers per query spill directory. Keeps concurrent
 /// multi-partition shuffle readback free of open/close thrashing while bounding FDs.
-const MAX_READ_CACHE_FDS: usize = 256;
+const MAX_READ_CACHE_FDS: usize = 16;
 const COALESCE_MAX_GAP_BYTES: u64 = 64 * 1024;
 const COALESCE_MAX_SPAN_BYTES: u64 = 8 * 1024 * 1024;
 
