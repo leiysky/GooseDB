@@ -67,7 +67,7 @@ pub(super) struct GooseDataFile {
     /// Iceberg field IDs of the stored columns, when the writer assigned them.
     field_ids: Option<Vec<u32>>,
     /// `stripe_id -> (first_row, num_rows, stripe_idx)`, positions counted in row order.
-    stripes: HashMap<u64, (u64, u64, usize)>,
+    pub(super) stripes: HashMap<u64, (u64, u64, usize)>,
 }
 
 impl GooseDataFile {

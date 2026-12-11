@@ -103,8 +103,6 @@ impl IcebergTableWriter {
         validate_distinct_staged_files(staged_files)?;
 
         let meta_dir = table_dir.join("metadata");
-        ensure_directories(table_dir, Path::new("data"))?;
-        ensure_directories(table_dir, Path::new("metadata"))?;
         let existing_uri = if let Some(catalog) = &catalog {
             catalog.existing()?
         } else {
@@ -128,6 +126,7 @@ impl IcebergTableWriter {
         }
         if catalog.is_none()
             && existing_uri.is_none()
+            && table_dir.exists()
             && !crate::sink::discover_parquet_files(table_dir)?.is_empty()
         {
             return Err(exn::Exn::new(IoError::data_corruption(
@@ -147,6 +146,8 @@ impl IcebergTableWriter {
             options,
             now_ms,
         )?;
+        ensure_directories(table_dir, Path::new("data"))?;
+        ensure_directories(table_dir, Path::new("metadata"))?;
 
         let mut artifacts = CommitArtifacts::default();
         let commit_id = new_run_id();

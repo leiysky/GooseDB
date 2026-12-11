@@ -618,3 +618,114 @@ fn store_scans_open_goose_catalogs_from_manifest_lengths() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn existing_goose_table_append_options_and_bound_normalization() {
+    let dir = temp_table("append_opts_and_bounds");
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("f", DataType::Float64, false),
+        Field::new("s", DataType::Utf8, false),
+    ]);
+    let long_s = format!("{}tail", "a".repeat(80));
+    let batch1 = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![
+            Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap()),
+            Arc::new(
+                Vector::from_scalars(&DataType::Float64, &[ScalarValue::Float64(-0.0)]).unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8(long_s.clone())])
+                    .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+
+    // Verify in-memory GooseFragment summary bounds match catalog 64B truncation and -0.0 rules.
+    let ice_schema = crate::iceberg::metadata::IcebergSchema {
+        schema_id: 0,
+        schema_type: "struct".into(),
+        fields: vec![
+            IcebergField {
+                id: 1,
+                name: "id".into(),
+                required: true,
+                field_type: "long".into(),
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                id: 2,
+                name: "f".into(),
+                required: true,
+                field_type: "double".into(),
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                id: 3,
+                name: "s".into(),
+                required: true,
+                field_type: "string".into(),
+                initial_default: None,
+                write_default: None,
+            },
+        ],
+    };
+    let mut frag = GooseFragment::new_with_field_ids(
+        Cursor::new(Vec::new()),
+        &schema,
+        &GooseWriteOptions::default(),
+        &[1, 2, 3],
+    )
+    .unwrap();
+    frag.write_batch(&batch1).unwrap();
+    let (_, rows, _, mem_cols) = frag.finish_with_columns().unwrap();
+    let mem_stats =
+        crate::iceberg::writer::goose_file_stats(rows, &schema, &mem_cols, &schema, &ice_schema)
+            .unwrap();
+    assert_eq!(
+        mem_stats.lower_bounds.get(&2).map(Vec::as_slice),
+        Some((-0.0f64).to_le_bytes().as_slice())
+    );
+    assert_eq!(
+        mem_stats.upper_bounds.get(&2).map(Vec::as_slice),
+        Some(0.0f64.to_le_bytes().as_slice())
+    );
+    assert_eq!(mem_stats.lower_bounds.get(&3).map(Vec::len), Some(64));
+    assert!(!mem_stats.upper_bounds.contains_key(&3));
+
+    // Create initial .goose Iceberg table, then APPEND with .goose-only `for` encoding WITHOUT
+    // repeating `write.format.default = 'goose'` in SinkConfig.
+    let mut create_cfg = SinkConfig::new(&dir).with_iceberg_data_format(IcebergDataFormat::Goose);
+    create_cfg.format = SinkFormat::Iceberg;
+    create_cfg.write_mode = SinkWriteMode::ErrorIfExists;
+    let stage1 = staging_dir_for(&dir, &crate::new_run_id());
+    let mut w1 = DriverSinkWriter::new(create_cfg.clone(), schema.clone(), &stage1, 0, 0).unwrap();
+    w1.write_batch(&batch1).unwrap();
+    commit_sink(&create_cfg, &schema, vec![w1.finish().unwrap()]).unwrap();
+
+    let mut append_cfg = SinkConfig::new(&dir);
+    append_cfg.format = SinkFormat::Iceberg;
+    append_cfg.write_mode = SinkWriteMode::Append;
+    append_cfg.encoder = crate::AdaptiveEncoderConfig::from_sink_options(
+        &goose_ir::SinkOptions::default().with_column_encoding("id", "for"),
+    );
+    let stage2 = staging_dir_for(&dir, &crate::new_run_id());
+    let mut w2 = DriverSinkWriter::new(append_cfg.clone(), schema.clone(), &stage2, 0, 0).unwrap();
+    w2.write_batch(&batch1).unwrap();
+    commit_sink(&append_cfg, &schema, vec![w2.finish().unwrap()]).unwrap();
+
+    // Unknown external `write.format.default` (e.g. 'orc') in table properties falls back to
+    // Parquet without breaking table metadata reads.
+    let mut ext_props = std::collections::HashMap::new();
+    ext_props.insert(WRITE_FORMAT_DEFAULT.to_owned(), "orc".to_owned());
+    assert_eq!(
+        IcebergDataFormat::from_table_properties(&ext_props),
+        IcebergDataFormat::Parquet
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

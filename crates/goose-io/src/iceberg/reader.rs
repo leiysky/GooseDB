@@ -954,6 +954,32 @@ impl IcebergTableSource {
         Ok((footer.file_len, Arc::clone(&footer.metadata)))
     }
 
+    /// Returns the split count (Parquet row groups or `.goose` stripes) of a manifest data file.
+    pub fn data_file_row_group_count(&self, df: &DataFileEntry) -> exn::Result<usize, IoError> {
+        match crate::iceberg::metadata::IcebergDataFormat::of_manifest(&df.file_format) {
+            Some(crate::iceberg::metadata::IcebergDataFormat::Parquet) => {
+                let (_, pq_meta) = self.load_cached_parquet_metadata(&df.file_path)?;
+                Ok(pq_meta.num_row_groups())
+            }
+            Some(crate::iceberg::metadata::IcebergDataFormat::Goose) => {
+                let resolved = resolve_iceberg_location(
+                    &self.table_dir,
+                    Some(&self.table_location),
+                    &df.file_path,
+                );
+                let known_len = u64::try_from(df.file_size_in_bytes)
+                    .ok()
+                    .filter(|&len| len > 0);
+                let file = self.load_goose_cached(&resolved, known_len)?;
+                Ok(file.stripes.len())
+            }
+            None => exn::bail!(IoError::data_corruption(format!(
+                "Unsupported Iceberg data file format '{}' for '{}'",
+                df.file_format, df.file_path
+            ))),
+        }
+    }
+
     fn manifest_expected_bytes(&self, manifest_idx: usize) -> Option<usize> {
         self.manifest_list
             .get(manifest_idx)

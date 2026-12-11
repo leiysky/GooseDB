@@ -146,7 +146,7 @@ pub(super) fn read_write_options(
         })
     }
     let mut options = SinkOptions::default();
-    if IcebergDataFormat::from_properties(properties)? == IcebergDataFormat::Goose {
+    if IcebergDataFormat::from_table_properties(properties) == IcebergDataFormat::Goose {
         options.format_options.insert(
             WRITE_FORMAT_DEFAULT.to_owned(),
             IcebergDataFormat::Goose.property_value().to_owned(),
@@ -221,11 +221,22 @@ impl IcebergDataFormat {
         }
     }
 
-    /// The format new data files of a table use. An absent property selects Parquet.
+    /// The format new data files of a table use when validating explicit properties. An absent
+    /// property selects Parquet.
     pub fn from_properties(properties: &HashMap<String, String>) -> exn::Result<Self, IoError> {
         properties
             .get(WRITE_FORMAT_DEFAULT)
             .map_or(Ok(Self::Parquet), |value| Self::parse(value))
+    }
+
+    /// The format an existing table's `write.format.default` selects for GooseDB writes. Unknown
+    /// values recorded by external engines (such as `orc` or `avro`) fall back to `Parquet` so
+    /// external tables remain readable and writable without rewriting table properties.
+    pub fn from_table_properties(properties: &HashMap<String, String>) -> Self {
+        match properties.get(WRITE_FORMAT_DEFAULT) {
+            Some(value) if value.trim().eq_ignore_ascii_case("goose") => Self::Goose,
+            _ => Self::Parquet,
+        }
     }
 
     /// The format of a data file named by a manifest entry, or `None` for a format this
@@ -295,7 +306,7 @@ pub(super) fn validate_iceberg_write_options(
 impl IcebergTableMetadata {
     /// The file format of new data files, from `write.format.default`.
     pub fn write_data_format(&self) -> exn::Result<IcebergDataFormat, IoError> {
-        IcebergDataFormat::from_properties(&self.properties)
+        Ok(IcebergDataFormat::from_table_properties(&self.properties))
     }
 
     /// Records the data file format a writer requested through the `write.format.default`

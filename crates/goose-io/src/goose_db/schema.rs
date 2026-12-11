@@ -725,7 +725,7 @@ const SCALAR_BINARY_TRUNC_LOWER: u8 = 18;
 const SCALAR_UTF8_TRUNC_UPPER: u8 = 19;
 const SCALAR_BINARY_TRUNC_UPPER: u8 = 20;
 
-fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+pub(super) fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }

@@ -2159,6 +2159,28 @@ pub(super) type ColumnSummaries = Vec<(u32, u64, ColumnStats)>;
 /// File-level statistics of each column, keyed by the field ID the writer stored:
 /// `(field_id, storage_bytes, bounds and null count)`. A bound some stripe could not
 /// record is omitted, so the remaining bounds always cover every stored value.
+fn normalize_summary_bound(bound: &ScalarValue, is_upper: bool) -> Option<ScalarValue> {
+    match bound {
+        ScalarValue::Utf8(s) if s.len() > MAX_SCALAR_BYTES_LEN => {
+            if is_upper {
+                None
+            } else {
+                Some(ScalarValue::Utf8(
+                    super::schema::truncate_utf8_prefix(s, MAX_SCALAR_BYTES_LEN).to_owned(),
+                ))
+            }
+        }
+        ScalarValue::Binary(b) if b.len() > MAX_SCALAR_BYTES_LEN => {
+            if is_upper {
+                None
+            } else {
+                Some(ScalarValue::Binary(b[..MAX_SCALAR_BYTES_LEN].to_vec()))
+            }
+        }
+        _ => Some(bound.clone()),
+    }
+}
+
 pub(super) fn summarize_columns(
     schema: &GooseSchema,
     summaries: &[MergedColumnSummary],
@@ -2169,8 +2191,16 @@ pub(super) fn summarize_columns(
         .zip(summaries)
         .map(|(field, summary)| {
             let stats = ColumnStats {
-                min: summary.min.clone().filter(|_| !summary.min_incomplete),
-                max: summary.max.clone().filter(|_| !summary.max_incomplete),
+                min: summary
+                    .min
+                    .as_ref()
+                    .filter(|_| !summary.min_incomplete)
+                    .and_then(|v| normalize_summary_bound(v, false)),
+                max: summary
+                    .max
+                    .as_ref()
+                    .filter(|_| !summary.max_incomplete)
+                    .and_then(|v| normalize_summary_bound(v, true)),
                 null_count: Some(summary.null_count),
             };
             (field.id, summary.storage_bytes, stats)
