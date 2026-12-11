@@ -192,36 +192,49 @@ impl PhysicalPlanner<'_> {
                 .then(|| extract_null_join_keys(on, expr, &l_schema, &r_schema))
                 .flatten()
         });
-        let (on, filter, null_equals_null) = match &extracted {
-            Some((keys, remaining, flags)) => (keys.as_slice(), remaining, flags.as_slice()),
-            None => (on, filter, &[][..]),
+        let (on, mut filter, null_equals_null) = match &extracted {
+            Some((keys, remaining, flags)) => {
+                (keys.as_slice(), remaining.clone(), flags.as_slice())
+            }
+            None => (on, filter.clone(), &[][..]),
         };
         let join_type = if join_type == JoinType::Cross && !null_equals_null.is_empty() {
             JoinType::Inner
         } else {
             join_type
         };
-        let (keys, has_int64_float_key) =
+        let (mut on, has_int64_float_key) =
             coerce_join_keys(on, &l_schema, &r_schema, Some(join_type))?;
-        let on = &keys;
 
         if num_workers > 1 {
             let l_est = sizes.size(left);
             let r_est = sizes.size(right);
             let lbytes = l_est.est_bytes;
             let rbytes = r_est.est_bytes;
-            let exchange_keys = distribution_keys(join_type, on);
-            let can_hash = !exchange_keys.is_empty()
+            let exchange_keys = distribution_keys(join_type, &on);
+            let float_hash = has_int64_float_key
+                .then(|| {
+                    float_hash_keys(
+                        join_type,
+                        exchange_keys,
+                        null_equals_null,
+                        &l_schema,
+                        &r_schema,
+                    )
+                })
+                .flatten();
+            let hash_keys = float_hash.as_ref().map_or(exchange_keys, |(keys, _)| keys);
+            let can_hash = !hash_keys.is_empty()
                 && if join_type == JoinType::LeftMarkIn {
-                    same_key_types(exchange_keys, &l_schema, &r_schema)
+                    same_key_types(hash_keys, &l_schema, &r_schema)
                 } else {
-                    !has_int64_float_key
+                    !has_int64_float_key || float_hash.is_some()
                 };
             let mut alignment = can_hash.then(|| {
                 properties::JoinAlignment::new(
                     &p_left,
                     &p_right,
-                    exchange_keys,
+                    hash_keys,
                     num_workers,
                     lbytes,
                     rbytes,
@@ -231,12 +244,12 @@ impl PhysicalPlanner<'_> {
                 if align.left.is_some()
                     && align.right.is_some()
                     && !preferred.is_empty()
-                    && exchange_keys.len() > 1
+                    && hash_keys.len() > 1
                     && join_type != JoinType::Full
                 {
                     if let Some((lk, rk)) = preferred_join_subset(
                         preferred,
-                        exchange_keys,
+                        hash_keys,
                         join_type,
                         &l_schema,
                         &r_schema,
@@ -271,10 +284,9 @@ impl PhysicalPlanner<'_> {
             let right_cost = (!matches!(join_type, JoinType::Right | JoinType::Full))
                 .then(|| broadcast_cost(r_est.broadcast_bytes, lbytes))
                 .flatten();
-            let left_cost = (!has_int64_float_key
-                && matches!(join_type, JoinType::Inner | JoinType::Right))
-            .then(|| broadcast_cost(l_est.broadcast_bytes, rbytes))
-            .flatten();
+            let left_cost = matches!(join_type, JoinType::Inner | JoinType::Right)
+                .then(|| broadcast_cost(l_est.broadcast_bytes, rbytes))
+                .flatten();
             // Only construct the inverted tree if it can beat the known legal alternatives.
             let flipped = left_cost
                 .filter(|c| {
@@ -285,9 +297,9 @@ impl PhysicalPlanner<'_> {
                         &p_left,
                         &p_right,
                         join_type,
-                        on,
+                        &on,
                         null_equals_null,
-                        filter,
+                        &filter,
                         schema,
                         None,
                         Some(num_workers),
@@ -318,6 +330,28 @@ impl PhysicalPlanner<'_> {
             if let (Some(size::Strategy::BroadcastLeft), Some(flipped)) = (strategy, flipped) {
                 return Ok(flipped);
             }
+            // Without a hash key or an admissible broadcast, replicate the smaller input. A
+            // right join replicates its left input so that each right row has one owner.
+            if !can_hash
+                && strategy.is_none()
+                && (join_type == JoinType::Right
+                    || join_type == JoinType::Inner
+                        && l_est.broadcast_bytes < r_est.broadcast_bytes)
+            {
+                if let Some(flipped) = flip_join(
+                    &p_left,
+                    &p_right,
+                    join_type,
+                    &on,
+                    null_equals_null,
+                    &filter,
+                    schema,
+                    None,
+                    Some(num_workers),
+                ) {
+                    return Ok(flipped);
+                }
+            }
             let can_broadcast = strategy == Some(size::Strategy::BroadcastRight);
             if !can_hash && matches!(join_type, JoinType::Right | JoinType::Full) {
                 p_left =
@@ -329,16 +363,21 @@ impl PhysicalPlanner<'_> {
                     .enforce(p_right);
             } else if let Some(alignment) = alignment {
                 (p_left, p_right) = alignment.apply(p_left, p_right);
+                if let Some((keys, exact)) = float_hash {
+                    // The inputs are hashed on the Float64 keys, which the join must expose.
+                    on = keys;
+                    filter = combine_conjunction([exact].into_iter().chain(filter).collect());
+                }
                 // Hash alignment gives each build row one owner that sees every probe
                 // row with its key, as a right semi join requires.
-                if should_flip_semi_join(join_type, filter, l_est, r_est) {
+                if should_flip_semi_join(join_type, &filter, l_est, r_est) {
                     if let Some(flipped) = flip_join(
                         &p_left,
                         &p_right,
                         join_type,
-                        on,
+                        &on,
                         null_equals_null,
-                        filter,
+                        &filter,
                         schema,
                         None,
                         Some(num_workers),
@@ -348,7 +387,6 @@ impl PhysicalPlanner<'_> {
                 }
             }
         } else if !on.is_empty()
-            && !has_int64_float_key
             && matches!(
                 join_type,
                 JoinType::Left | JoinType::Inner | JoinType::LeftSemi
@@ -368,18 +406,18 @@ impl PhysicalPlanner<'_> {
                     .zip(sizes.scan_build_bytes(&p_right, r_est))
                     .is_some_and(|(left, right)| left * 2.0 < right);
             let compact_groups =
-                join_type == JoinType::Inner && filter.is_none() && filtered_group_keys(left, on);
+                join_type == JoinType::Inner && filter.is_none() && filtered_group_keys(left, &on);
             if smaller_scan_build
                 || should_flip_local_join(join_type, filter.is_none(), compact_groups, l_est, r_est)
-                || should_flip_semi_join(join_type, filter, l_est, r_est)
+                || should_flip_semi_join(join_type, &filter, l_est, r_est)
             {
                 if let Some(flipped) = flip_join(
                     &p_left,
                     &p_right,
                     join_type,
-                    on,
+                    &on,
                     null_equals_null,
-                    filter,
+                    &filter,
                     schema,
                     None,
                     Some(num_workers),
@@ -394,9 +432,9 @@ impl PhysicalPlanner<'_> {
             left: Box::new(p_left),
             right: Box::new(p_right),
             join_type,
-            on: on.clone(),
+            on,
             null_equals_null: null_equals_null.to_vec(),
-            filter: filter.clone(),
+            filter,
             schema: schema.clone(),
             output_projection: None,
         })
@@ -481,6 +519,57 @@ fn distribution_keys(join_type: JoinType, on: &[(Expr, Expr)]) -> &[(Expr, Expr)
     } else {
         on
     }
+}
+
+/// Hash keys for joins that keep an `Int64`/`UInt64` key uncast against a float key.
+///
+/// An integer equals a float only when the integer is exactly representable as an
+/// `f64`, so equal keys have equal `Float64` casts and hash to the same worker. Distinct
+/// integers above 2^53 can share a cast, so the join that consumes these keys also
+/// checks the original pairs. That residual has key semantics only for joins whose
+/// filter belongs to the match condition and whose mixed keys reject NULLs.
+fn float_hash_keys(
+    join_type: JoinType,
+    keys: &[(Expr, Expr)],
+    null_equals_null: &[bool],
+    left_schema: &Schema,
+    right_schema: &Schema,
+) -> Option<(Vec<(Expr, Expr)>, Expr)> {
+    if !matches!(
+        join_type,
+        JoinType::Inner
+            | JoinType::Left
+            | JoinType::Right
+            | JoinType::Full
+            | JoinType::LeftSemi
+            | JoinType::LeftAnti
+    ) {
+        return None;
+    }
+    let wide_integer = |t: &DataType| matches!(t, DataType::Int64 | DataType::UInt64);
+    let mut hashed = Vec::with_capacity(keys.len());
+    let mut exact = Vec::new();
+    for (i, (l, r)) in keys.iter().enumerate() {
+        let a = l.data_type(left_schema).ok()?;
+        let b = r.data_type(right_schema).ok()?;
+        if (wide_integer(&a) && b.is_float()) || (a.is_float() && wide_integer(&b)) {
+            if null_equals_null.get(i).copied().unwrap_or(false) {
+                return None;
+            }
+            exact.push(goose_ir::binary(
+                l.clone(),
+                goose_ir::BinaryOp::Eq,
+                r.clone(),
+            ));
+            hashed.push((
+                goose_ir::cast(l.clone(), DataType::Float64),
+                goose_ir::cast(r.clone(), DataType::Float64),
+            ));
+        } else {
+            hashed.push((l.clone(), r.clone()));
+        }
+    }
+    Some((hashed, combine_conjunction(exact)?))
 }
 
 fn coerce_join_keys(

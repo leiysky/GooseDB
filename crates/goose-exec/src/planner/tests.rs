@@ -3284,3 +3284,467 @@ fn local_inner_join_flips_wide_right_subtree_onto_narrow_left_build() {
         plan.display_tree()
     );
 }
+
+fn memory_table(
+    name: &str,
+    schema: &Schema,
+    columns: Vec<Vec<ScalarValue>>,
+) -> Arc<dyn TableSource> {
+    let columns = schema
+        .fields
+        .iter()
+        .zip(columns)
+        .map(|(f, values)| {
+            Arc::new(goose_vector::Vector::from_scalars(&f.data_type, &values).unwrap())
+        })
+        .collect();
+    let batch = RowVector::new(Arc::new(schema.clone()), columns).unwrap();
+    Arc::new(goose_io::MemoryTableSource::new(
+        name,
+        schema.clone(),
+        vec![batch],
+    ))
+}
+
+fn sorted_rows(
+    plan: &PhysicalPlan,
+    cfg: &ExecutionConfig,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+) -> Vec<Vec<ScalarValue>> {
+    let (batches, _) = Coordinator::execute(plan, cfg, catalog).unwrap();
+    let mut rows: Vec<_> = batches
+        .iter()
+        .flat_map(|b| b.active_indices().map(|i| b.get_row(i)).collect::<Vec<_>>())
+        .collect();
+    rows.sort_by_key(|row| format!("{row:?}"));
+    rows
+}
+
+fn logical_join(
+    left: L,
+    right: L,
+    join_type: JoinType,
+    on: Vec<(Expr, Expr)>,
+    filter: Option<Expr>,
+) -> L {
+    let schema = Schema::new(join_type.output_columns(
+        left.schema().fields,
+        right.schema().fields,
+        |f| *f = f.clone().with_nullable(true),
+    ));
+    L::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        join_type,
+        on,
+        filter,
+        schema,
+    }
+}
+
+fn find_hash_join(plan: &PhysicalPlan) -> &PhysicalPlan {
+    let mut found = None;
+    plan.visit(&mut |p| {
+        if found.is_none() && matches!(p, PhysicalPlan::HashJoin { .. }) {
+            found = Some(p);
+        }
+    });
+    found.expect("hash join")
+}
+
+#[test]
+fn int64_float_join_repartitions_on_double_casts_without_false_matches() {
+    use crate::WorkerNode;
+    const TWO_53: i64 = 1 << 53;
+    let l_schema = Schema::new(vec![
+        Field::new("lk", DataType::Int64, true),
+        Field::new("lv", DataType::Int64, false),
+    ]);
+    let r_schema = Schema::new(vec![
+        Field::new("rk", DataType::Float64, true),
+        Field::new("rv", DataType::Int64, false),
+    ]);
+    let ints = |values: &[i64]| values.iter().map(|&v| ScalarValue::Int64(v)).collect();
+    let mut lk: Vec<_> = ints(&[TWO_53, TWO_53 + 1, 3, 0, -(TWO_53 + 1), i64::MAX]);
+    lk.push(ScalarValue::Null(DataType::Int64));
+    let mut rk: Vec<_> = [
+        TWO_53 as f64,
+        3.0,
+        -0.0,
+        -(TWO_53 as f64),
+        f64::NAN,
+        i64::MAX as f64,
+    ]
+    .into_iter()
+    .map(ScalarValue::Float64)
+    .collect();
+    rk.push(ScalarValue::Null(DataType::Float64));
+    let catalog = HashMap::from([
+        (
+            "l".to_owned(),
+            memory_table("l", &l_schema, vec![lk, ints(&[0, 1, 2, 3, 4, 5, 6])]),
+        ),
+        (
+            "r".to_owned(),
+            memory_table(
+                "r",
+                &r_schema,
+                vec![rk, ints(&[10, 11, 12, 13, 14, 15, 16])],
+            ),
+        ),
+    ]);
+    let local = ExecutionConfig::default();
+    let workers = (0..2)
+        .map(|_| WorkerNode::start("127.0.0.1:0", local.clone()).unwrap())
+        .collect::<Vec<_>>();
+    let mut distributed = local
+        .clone()
+        .with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: workers.iter().map(WorkerNode::addr).collect(),
+        });
+    // Treat both inputs as too large to replicate.
+    distributed.broadcast_threshold_bytes = 0;
+    let scan = |name: &str, schema: &Schema| L::TableScan(TableScanSpec::new(name, schema.clone()));
+    for join_type in [
+        JoinType::Inner,
+        JoinType::Left,
+        JoinType::Right,
+        JoinType::Full,
+        JoinType::LeftSemi,
+        JoinType::LeftAnti,
+    ] {
+        for flipped in [false, true] {
+            let (left, right, on) = if flipped {
+                (
+                    scan("r", &r_schema),
+                    scan("l", &l_schema),
+                    (col("rk"), col("lk")),
+                )
+            } else {
+                (
+                    scan("l", &l_schema),
+                    scan("r", &r_schema),
+                    (col("lk"), col("rk")),
+                )
+            };
+            let logical = logical_join(left, right, join_type, vec![on], None);
+            let local_plan = PhysicalPlanner::new(&local, &catalog)
+                .plan(&logical)
+                .unwrap();
+            let PhysicalPlan::HashJoin { on, .. } = find_hash_join(&local_plan) else {
+                unreachable!()
+            };
+            assert!(
+                on.iter().all(
+                    |(l, r)| !matches!(l, Expr::Cast { .. }) && !matches!(r, Expr::Cast { .. })
+                ),
+                "{}",
+                local_plan.display_tree()
+            );
+            let plan = PhysicalPlanner::new(&distributed, &catalog)
+                .plan(&logical)
+                .unwrap();
+            let tree = plan.display_tree();
+            assert_eq!(
+                tree.matches("ShuffleExchangeExec: Hash").count(),
+                2,
+                "{tree}"
+            );
+            assert!(
+                !tree.contains("Broadcast") && !tree.contains("ShuffleExchangeExec: Single"),
+                "{tree}"
+            );
+            let PhysicalPlan::HashJoin { on, filter, .. } = find_hash_join(&plan) else {
+                unreachable!()
+            };
+            assert!(
+                on.iter().all(|(l, r)| [l, r].into_iter().all(|e| matches!(
+                    e,
+                    Expr::Cast {
+                        data_type: DataType::Float64,
+                        ..
+                    }
+                ))),
+                "{tree}"
+            );
+            // The uncast keys still decide each match exactly.
+            let exact = filter.as_ref().expect("exact key residual").to_string();
+            assert!(exact.contains("lk") && exact.contains("rk"), "{tree}");
+            let rows = sorted_rows(&plan, &distributed, &catalog);
+            assert_eq!(rows, sorted_rows(&local_plan, &local, &catalog), "{tree}");
+            if join_type == JoinType::Inner && !flipped {
+                // 2^53 + 1 and -(2^53 + 1) round onto 2^53 and -2^53 but never equal them.
+                let pair = |k: i64, v: i64, x: f64, w: i64| {
+                    vec![
+                        ScalarValue::Int64(k),
+                        ScalarValue::Int64(v),
+                        ScalarValue::Float64(x),
+                        ScalarValue::Int64(w),
+                    ]
+                };
+                let mut expected = vec![
+                    pair(TWO_53, 0, TWO_53 as f64, 10),
+                    pair(3, 2, 3.0, 11),
+                    pair(0, 3, -0.0, 12),
+                ];
+                expected.sort_by_key(|row| format!("{row:?}"));
+                assert_eq!(rows, expected, "{tree}");
+            }
+        }
+    }
+}
+
+#[test]
+fn non_equi_joins_broadcast_the_smaller_input() {
+    use crate::WorkerNode;
+    let s_schema = fields(&["a"]);
+    let b_schema = fields(&["b"]);
+    let ints = |n: i64| (0..n).map(ScalarValue::Int64).collect();
+    let catalog = HashMap::from([
+        (
+            "small".to_owned(),
+            memory_table("small", &s_schema, vec![ints(8)]),
+        ),
+        (
+            "large".to_owned(),
+            memory_table("large", &b_schema, vec![ints(400)]),
+        ),
+    ]);
+    let local = ExecutionConfig::default();
+    let workers = (0..2)
+        .map(|_| WorkerNode::start("127.0.0.1:0", local.clone()).unwrap())
+        .collect::<Vec<_>>();
+    let mut distributed = local
+        .clone()
+        .with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: workers.iter().map(WorkerNode::addr).collect(),
+        });
+    // Neither input is admissible for a cost-based broadcast.
+    distributed.broadcast_threshold_bytes = 0;
+    let small = L::TableScan(TableScanSpec::new("small", s_schema));
+    let large = L::TableScan(TableScanSpec::new("large", b_schema));
+    let lt = || Some(goose_ir::binary(col("a"), goose_ir::BinaryOp::Lt, col("b")));
+    let gt = || Some(goose_ir::binary(col("b"), goose_ir::BinaryOp::Gt, col("a")));
+    for (join_type, left, right, filter, replicated) in [
+        (JoinType::Inner, &small, &large, lt(), Some("small")),
+        (JoinType::Inner, &large, &small, gt(), Some("small")),
+        (JoinType::Right, &small, &large, lt(), Some("small")),
+        (JoinType::Right, &large, &small, gt(), Some("large")),
+        (JoinType::Full, &small, &large, lt(), None),
+    ] {
+        let logical = logical_join(left.clone(), right.clone(), join_type, vec![], filter);
+        let plan = PhysicalPlanner::new(&distributed, &catalog)
+            .plan(&logical)
+            .unwrap();
+        let tree = plan.display_tree();
+        assert_eq!(plan.schema(), logical.schema());
+        let PhysicalPlan::HashJoin { right: build, .. } = find_hash_join(&plan) else {
+            unreachable!()
+        };
+        match replicated {
+            Some(table) => {
+                assert!(
+                    matches!(build.as_ref(), PhysicalPlan::Exchange { partitioning: Partitioning::Broadcast, input, .. }
+                        if matches!(input.as_ref(), PhysicalPlan::Scan { spec } if spec.table_name == table)),
+                    "{join_type:?} should replicate {table}:\n{tree}"
+                );
+                assert!(!tree.contains("ShuffleExchangeExec: Single"), "{tree}");
+            }
+            None => assert_eq!(
+                tree.matches("ShuffleExchangeExec: Single").count(),
+                2,
+                "{tree}"
+            ),
+        }
+        let local_plan = PhysicalPlanner::new(&local, &catalog)
+            .plan(&logical)
+            .unwrap();
+        assert_eq!(
+            sorted_rows(&plan, &distributed, &catalog),
+            sorted_rows(&local_plan, &local, &catalog),
+            "{tree}"
+        );
+    }
+}
+
+#[test]
+fn partitioned_sink_hashes_rows_by_partition_columns() {
+    use goose_ir::SinkWriteMode;
+    let schema = fields(&["p", "v"]);
+    let catalog = HashMap::from([(
+        "t".to_owned(),
+        Arc::new(Stats(schema.clone())) as Arc<dyn TableSource>,
+    )]);
+    let cfg = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    let scan = L::TableScan(TableScanSpec::new("t", schema.clone()));
+    let sink = |input: &L, target: &str, format: SinkFormat, partition_by: &[&str]| {
+        let mut spec = SinkSpec::new(target, format, SinkWriteMode::Overwrite);
+        spec.partition_by = partition_by.iter().map(|c| c.to_string()).collect();
+        let plan = PhysicalPlanner::new(&cfg, &catalog)
+            .plan(&L::Sink {
+                input: Box::new(input.clone()),
+                spec,
+            })
+            .unwrap();
+        let PhysicalPlan::Sink { input, .. } = plan else {
+            panic!("expected sink root")
+        };
+        *input
+    };
+    let hash_slots = |plan: &PhysicalPlan| match plan {
+        PhysicalPlan::Exchange {
+            partitioning: Partitioning::Hash(keys, 4),
+            input,
+            ..
+        } => Some(
+            keys.iter()
+                .map(|k| goose_ir::properties::column_slot(k, &input.schema()))
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    };
+    for format in [SinkFormat::Parquet, SinkFormat::Iceberg, SinkFormat::Goose] {
+        let input = sink(&scan, "out/", format.clone(), &["p"]);
+        assert_eq!(
+            hash_slots(&input),
+            Some(vec![Some(0)]),
+            "{}",
+            input.display_tree()
+        );
+        let input = sink(&scan, "out/", format, &["v", "p"]);
+        assert_eq!(
+            hash_slots(&input),
+            Some(vec![Some(1), Some(0)]),
+            "{}",
+            input.display_tree()
+        );
+    }
+    // Unpartitioned, unresolved and memory sinks keep the input layout.
+    for (target, format, partition_by) in [
+        ("out/", SinkFormat::Parquet, &[][..]),
+        ("out/", SinkFormat::Parquet, &["missing"][..]),
+        ("out/", SinkFormat::Memory, &["p"][..]),
+    ] {
+        let input = sink(&scan, target, format, partition_by);
+        assert!(
+            matches!(input, PhysicalPlan::Scan { .. }),
+            "{}",
+            input.display_tree()
+        );
+    }
+    // A grouping on the partition column already gives each value a single writer.
+    let grouped = L::Aggregate {
+        input: Box::new(scan),
+        group_exprs: vec![col("p")],
+        aggr_exprs: vec![],
+        default_groups: vec![],
+        schema: fields(&["p"]),
+    };
+    let input = sink(&grouped, "out/", SinkFormat::Parquet, &["p"]);
+    let tree = input.display_tree();
+    assert!(hash_slots(&input).is_none(), "{tree}");
+    assert_eq!(
+        tree.matches("ShuffleExchangeExec: Hash").count(),
+        1,
+        "{tree}"
+    );
+}
+
+#[test]
+fn filtered_distinct_aggregates_plan_in_distributed_phases() {
+    let schema = Schema::new(vec![
+        Field::new("g", DataType::Int64, true),
+        Field::new("x", DataType::Int64, true),
+        Field::new("y", DataType::Int64, true),
+    ]);
+    let column = |values: Vec<Option<i64>>| {
+        values
+            .into_iter()
+            .map(|v| v.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64))
+            .collect()
+    };
+    let n = 600;
+    let catalog = HashMap::from([(
+        "t".to_owned(),
+        memory_table(
+            "t",
+            &schema,
+            vec![
+                column((0..n).map(|i| (i % 7 != 0).then_some(i % 5)).collect()),
+                column((0..n).map(|i| (i % 11 != 0).then_some(i % 37)).collect()),
+                column((0..n).map(|i| (i % 13 != 0).then_some(i % 9 - 4)).collect()),
+            ],
+        ),
+    )]);
+    let positive = || {
+        Some(Box::new(goose_ir::binary(
+            col("y"),
+            goose_ir::BinaryOp::Gt,
+            lit(0i64),
+        )))
+    };
+    let aggregate = |func, filter: Option<Box<Expr>>| Expr::Aggregate {
+        func,
+        args: vec![col("x")],
+        distinct: true,
+        filter,
+        order_by: vec![],
+        data_type: DataType::Int64,
+    };
+    let aggr_exprs = vec![
+        aggregate(goose_ir::AggFunc::Count, positive()),
+        aggregate(goose_ir::AggFunc::Max, positive()),
+        aggregate(goose_ir::AggFunc::Count, None),
+        aggregate(
+            goose_ir::AggFunc::Count,
+            Some(Box::new(goose_ir::binary(
+                col("y"),
+                goose_ir::BinaryOp::Lt,
+                lit(0i64),
+            ))),
+        ),
+    ];
+    let local = ExecutionConfig::default();
+    let distributed = local
+        .clone()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    for group_exprs in [vec![], vec![col("g")]] {
+        let out = Schema::new(
+            group_exprs
+                .iter()
+                .map(|_| Field::new("g", DataType::Int64, true))
+                .chain(
+                    (0..aggr_exprs.len())
+                        .map(|i| Field::new(format!("a{i}"), DataType::Int64, i % 2 == 1)),
+                )
+                .collect(),
+        );
+        let logical = L::Aggregate {
+            input: Box::new(L::TableScan(TableScanSpec::new("t", schema.clone()))),
+            group_exprs,
+            aggr_exprs: aggr_exprs.clone(),
+            default_groups: vec![],
+            schema: out,
+        };
+        let plan = PhysicalPlanner::new(&distributed, &catalog)
+            .plan(&logical)
+            .unwrap();
+        let tree = plan.display_tree();
+        assert!(
+            !tree.contains("HashAggExec (Single)")
+                && tree.contains("ExpandExec")
+                && tree.contains("HashAggExec (Partial)")
+                && tree.contains("HashAggExec (Final)"),
+            "{tree}"
+        );
+        let local_plan = PhysicalPlanner::new(&local, &catalog)
+            .plan(&logical)
+            .unwrap();
+        assert_eq!(
+            sorted_rows(&plan, &distributed, &catalog),
+            sorted_rows(&local_plan, &local, &catalog),
+            "{tree}"
+        );
+    }
+}
