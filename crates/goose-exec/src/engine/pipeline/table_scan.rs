@@ -159,10 +159,6 @@ pub(super) fn run_table_source<'a>(
     sink_kind: &PipelineSinkKind<'a>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
-    let tail_pool = ctx
-        .scan_tail_claimer
-        .as_ref()
-        .and_then(|rt| rt.take_pool(Arc::as_ptr(source_metrics) as usize));
     let budget = &ctx.config.scan_byte_budget;
     let batch_size = ctx.config.batch_size;
     let grain = batch_size.max(1);
@@ -172,8 +168,6 @@ pub(super) fn run_table_source<'a>(
             budget.plan_splits(fixed.len());
             if ordered && has_limit {
                 1
-            } else if tail_pool.is_some() {
-                num_drivers.min(fixed.len().saturating_add(2)).max(1)
             } else if allow_tail && fixed.len() < num_drivers {
                 fixed
                     .iter()
@@ -225,8 +219,7 @@ pub(super) fn run_table_source<'a>(
     // are still unclaimed. Settle those ranges only after the scan succeeds.
     let early_stop_bytes = match &morsels {
         ScanMorsels::Fixed(fixed)
-            if tail_pool.is_none()
-                && budget.tracks_progress()
+            if budget.tracks_progress()
                 && (has_limit || matches!(sink_kind, PipelineSinkKind::Branch { .. })) =>
         {
             fixed.iter().try_fold(0_u64, |total, split| {
@@ -543,26 +536,14 @@ pub(super) fn run_table_source<'a>(
             source_metrics,
             |driver| {
                 (
-                    driver,
                     std::mem::take(&mut *driver_queues[driver].lock()),
                     prefetchers.lock().pop(),
                     None::<ActiveMorsel>,
                 )
             },
             |state| loop {
-                let (driver, queue, prefetcher, active) = &mut state.cursor;
+                let (queue, prefetcher, active) = &mut state.cursor;
                 if active.is_none() {
-                    if queue.is_empty() && *driver + 1 == effective_drivers {
-                        if let Some(pool) = &tail_pool {
-                            let _deadline = ctx.config.query_deadline.enter();
-                            let _budget = budget.enter();
-                            let claimed = pool.claim_next_batch(2)?;
-                            if !claimed.is_empty() {
-                                budget.plan_splits(claimed.len());
-                                queue.extend(claimed);
-                            }
-                        }
-                    }
                     let Some(front) = queue.front() else {
                         return Ok(false);
                     };
@@ -619,30 +600,13 @@ pub(super) fn run_table_source<'a>(
          driver: usize|
          -> exn::Result<ClaimedSplit, ExecError> {
             use std::sync::atomic::Ordering;
-            let (mut morsel, mut prepaid) = loop {
-                let started = Instant::now();
-                let next = dispatcher.pop_ready(worker, driver, |(m, _)| m.io_state());
-                source_metrics.record_claim_ns(started.elapsed().as_nanos() as u64);
-                match next {
-                    ReadyPop::Ready(pair) => break pair,
-                    ReadyPop::Blocked(ticket) => return Ok(ClaimedSplit::Blocked(ticket)),
-                    ReadyPop::Empty => {
-                        let Some(pool) = &tail_pool else {
-                            return Ok(ClaimedSplit::Empty);
-                        };
-                        let _deadline = ctx.config.query_deadline.enter();
-                        let _budget = budget.enter();
-                        let claimed = pool.claim_next_batch(2)?;
-                        if claimed.is_empty() {
-                            return Ok(ClaimedSplit::Empty);
-                        }
-                        unclaimed.fetch_add(claimed.len(), Ordering::Relaxed);
-                        budget.plan_splits(claimed.len());
-                        for m in claimed {
-                            worker.push((m, None));
-                        }
-                    }
-                }
+            let started = Instant::now();
+            let next = dispatcher.pop_ready(worker, driver, |(m, _)| m.io_state());
+            source_metrics.record_claim_ns(started.elapsed().as_nanos() as u64);
+            let (mut morsel, mut prepaid) = match next {
+                ReadyPop::Ready(pair) => pair,
+                ReadyPop::Blocked(ticket) => return Ok(ClaimedSplit::Blocked(ticket)),
+                ReadyPop::Empty => return Ok(ClaimedSplit::Empty),
             };
             let split = (|| -> exn::Result<(), ExecError> {
                 let _deadline = ctx.config.query_deadline.enter();

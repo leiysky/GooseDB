@@ -251,8 +251,6 @@ pub struct ExecutionContext<'a> {
     pub(crate) stage_can_subdivide_scan_ranges: bool,
     /// Shared split enumeration policy for distributed scans.
     pub stage_split_policy: Option<crate::config::StageSplitPolicy>,
-    /// Optional coordinator-backed runtime for claiming `5%` Winsorized dynamic tail splits.
-    pub(crate) scan_tail_claimer: Option<Arc<crate::engine::affinity::StageTailRuntime>>,
     /// Pre-materialized exchange inputs keyed by an explicit identifier if provided by a
     /// distributed worker.
     pub exchange_override: Option<ExchangeOverride>,
@@ -317,7 +315,6 @@ impl<'a> ExecutionContext<'a> {
 
             stage_can_subdivide_scan_ranges: false,
             stage_split_policy: None,
-            scan_tail_claimer: None,
             exchange_override: None,
             exchange_stream_override: None,
             staged_sink_run_id: None,
