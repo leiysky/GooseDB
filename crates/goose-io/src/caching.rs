@@ -878,7 +878,7 @@ impl CachingObjectStore {
         reuse_lease: bool,
         origin: impl Future<Output = exn::Result<Option<ObjectReadMetadata>, IoError>>,
     ) -> exn::Result<(Option<ObjectReadMetadata>, bool), IoError> {
-        let (hit, probe) = self.lease_probe(key, namespace);
+        let (hit, probe) = self.observation_probe(key, namespace);
         if let Some(metadata) = hit.filter(|_| reuse_lease) {
             return Ok((Some(metadata), true));
         }
@@ -894,12 +894,23 @@ impl CachingObjectStore {
         key: &str,
         namespace: Option<&str>,
     ) -> (Option<ObjectReadMetadata>, Option<LeaseProbe>) {
-        let Some(ttl) = self
-            .version_lease_ttl(key)
-            .filter(|ttl| !ttl.is_zero() && key.len() <= MAX_LEASE_PATH_BYTES)
-        else {
+        let (hit, probe) = self.observation_probe(key, namespace);
+        (hit, probe.filter(|probe| !probe.ttl.is_zero()))
+    }
+
+    /// Like [`Self::lease_probe`], but also returns a probe with a zero TTL for an object
+    /// whose store grants no lease. Publishing it records the observed version, which never
+    /// satisfies a metadata lookup but lets a later cached read look up its blocks under that
+    /// version and confirm it with one request after its reads.
+    fn observation_probe(
+        &self,
+        key: &str,
+        namespace: Option<&str>,
+    ) -> (Option<ObjectReadMetadata>, Option<LeaseProbe>) {
+        if key.len() > MAX_LEASE_PATH_BYTES {
             return (None, None);
-        };
+        }
+        let ttl = self.version_lease_ttl(key).unwrap_or(Duration::ZERO);
         let key = Self::lease_key(key, namespace);
         let leases = self.leases.lock();
         let hit = leases
@@ -932,7 +943,7 @@ impl CachingObjectStore {
         let mut leases = self.leases.lock();
         // A mutation or newer probe must not be overwritten by an older answer.
         if leases.generation == generation
-            && sampled.elapsed() < ttl
+            && (ttl.is_zero() || sampled.elapsed() < ttl)
             && leases
                 .entries
                 .get(&lease_key)
@@ -973,6 +984,44 @@ impl CachingObjectStore {
         };
         self.metadata_after_authorization(key, namespace, reuse_lease, origin)
             .await
+    }
+
+    /// The last versioned observation of `key` when it is not a live lease. A cached read
+    /// may look up its blocks under it, but must confirm the version before it returns.
+    fn version_guess(&self, key: &str, namespace: Option<&str>) -> Option<ObjectReadMetadata> {
+        if key.len() > MAX_LEASE_PATH_BYTES {
+            return None;
+        }
+        let ttl = self.version_lease_ttl(key).unwrap_or(Duration::ZERO);
+        let key = Self::lease_key(key, namespace);
+        let leases = self.leases.lock();
+        leases
+            .entries
+            .get(&key)
+            .filter(|lease| {
+                lease.metadata.version.is_some() && lease.published.elapsed() >= lease.ttl.min(ttl)
+            })
+            .map(|lease| lease.metadata)
+    }
+
+    /// Probes the origin after a cached read's block reads and reports whether the object
+    /// still has the version the blocks were keyed by. Because a version names one content,
+    /// observing it before and after a range read proves the bytes belong to it.
+    async fn confirm_version(
+        &self,
+        key: &str,
+        namespace: Option<&str>,
+        length: u64,
+        version: u64,
+    ) -> exn::Result<bool, IoError> {
+        let (current, _) = self
+            .version_after_authorization(key, namespace, false)
+            .await?;
+        Ok(current
+            == Some(ObjectReadMetadata {
+                length,
+                version: Some(version),
+            }))
     }
 
     pub fn invalidate_version(&self, key: &str) {
@@ -1118,7 +1167,22 @@ impl CachingObjectStore {
             }
             Ok(version)
         };
-        let (length, version) = match probe.await {
+        // An unpinned read of an object observed before looks its blocks up under that
+        // version and confirms it with one origin request after its reads, so a miss costs
+        // one range read and one version probe instead of a probe on each side of the read.
+        let guess = pinned
+            .is_none()
+            .then(|| self.version_guess(obj_key, namespace))
+            .flatten()
+            .filter(|metadata| {
+                required_end <= metadata.length && ranges.iter().any(|range| range.len > 0)
+            });
+        let guessed = guess.is_some();
+        let observed = match guess {
+            Some(metadata) => Ok(Some(metadata)),
+            None => probe.await,
+        };
+        let (length, version) = match observed {
             Ok(actual) if pinned.is_some_and(|expected| actual != Some(expected)) => {
                 exn::bail!(IoError::cas_conflict("Object changed during a pinned read"));
             }
@@ -1274,17 +1338,36 @@ impl CachingObjectStore {
                 let data = self
                     .read_after_lookup(tier, admission_rejected, bytes, read)
                     .await?;
+                // A pinned origin read checks its own version. Otherwise a probe after the
+                // read must match the version the blocks are keyed by.
                 if pinned.is_none()
-                    && self.read_origin(0, self.inner.version(obj_key)).await?
-                        != Some((length, version))
+                    && !self
+                        .confirm_version(obj_key, namespace, length, version)
+                        .await?
                 {
+                    if guessed {
+                        return Ok(None);
+                    }
                     exn::bail!(IoError::cas_conflict("Object changed during cache fill"));
                 }
                 crate::object_store::validate_range_batch(&holes, &data)?;
-                Ok::<_, exn::Exn<IoError>>(data)
+                Ok::<_, exn::Exn<IoError>>(Some(data))
             };
             let data = match fill.await {
-                Ok(data) => data,
+                Ok(Some(data)) => data,
+                Ok(None) => {
+                    // The object changed since it was last observed. Readers waiting on these
+                    // blocks read the origin directly, as this one does; the confirming probe
+                    // recorded the current version for the next read.
+                    for (leader, _) in missing {
+                        leader.finish(Err(IoError::new(
+                            ErrorCode::Cancelled,
+                            "Object changed since its cached version was observed",
+                        )));
+                    }
+                    self.bypasses.fetch_add(1, Ordering::Relaxed);
+                    return read_origin(opts).await;
+                }
                 Err(error) => {
                     self.invalidate_version(obj_key);
                     for (leader, _) in missing {
@@ -1319,6 +1402,24 @@ impl CachingObjectStore {
                     }
                     leader.finish(Ok(bytes));
                 }
+            }
+        } else if guessed {
+            // Every block this read leads was cached under the observed version. Blocks under
+            // a version always hold its bytes, so one probe proves they are still current.
+            match self
+                .confirm_version(obj_key, namespace, length, version)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.bypasses.fetch_add(1, Ordering::Relaxed);
+                    return read_origin(opts).await;
+                }
+                Err(error) if error.code == ErrorCode::Transport => {
+                    self.bypasses.fetch_add(1, Ordering::Relaxed);
+                    return read_origin(opts).await;
+                }
+                Err(error) => return Err(error),
             }
         }
         let mut data = BTreeMap::new();
@@ -2687,8 +2788,55 @@ mod tests {
                 version as u8
             );
         }
-        assert_eq!(inner.heads.load(Ordering::Relaxed), 4);
+        // A fresh probe and a post-fill probe for the first generation. The second read
+        // finds the first generation's block, and its confirming probe sends it to the origin.
+        assert_eq!(inner.heads.load(Ordering::Relaxed), 3);
         assert_eq!(inner.gets.load(Ordering::Relaxed), 2);
+        cache.close_warm().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cached_goose_reads_probe_the_origin_once_after_the_first_read() {
+        let dir = std::env::temp_dir().join(crate::new_run_id());
+        let inner = Arc::new(ProbeStore::new(true));
+        inner.length.store(1 << 20, Ordering::Relaxed);
+        let cache = CachingObjectStore::open(&dir, &test_cache_settings(), inner.clone())
+            .await
+            .unwrap();
+        let key = "s3://fixture/table/data/00000-0-fixture.goose";
+        let read = |offset: u64| {
+            let cache = &cache;
+            async move {
+                cache
+                    .get_with_hint(key, offset, 4, CacheHint::HotMetadata)
+                    .await
+                    .unwrap()
+            }
+        };
+        let counts = || {
+            (
+                inner.heads.load(Ordering::Relaxed),
+                inner.gets.load(Ordering::Relaxed),
+            )
+        };
+        // The first read has no prior observation: a probe on each side of the fill.
+        assert_eq!(read(0).await.as_ref(), &[1; 4]);
+        assert_eq!(counts(), (2, 1));
+        // A cached block needs one confirming probe and no range read.
+        assert_eq!(read(0).await.as_ref(), &[1; 4]);
+        assert_eq!(counts(), (3, 1));
+        // A missing block needs one range read and one probe after it.
+        assert_eq!(read(512 << 10).await.as_ref(), &[1; 4]);
+        assert_eq!(counts(), (4, 2));
+        // A changed object is read from the origin, and its new version is cached next time.
+        inner.version.store(2, Ordering::Relaxed);
+        assert_eq!(read(0).await.as_ref(), &[2; 4]);
+        assert_eq!(counts(), (5, 3));
+        assert_eq!(read(0).await.as_ref(), &[2; 4]);
+        assert_eq!(counts(), (6, 4));
+        assert_eq!(read(0).await.as_ref(), &[2; 4]);
+        assert_eq!(counts(), (7, 4));
         cache.close_warm().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
