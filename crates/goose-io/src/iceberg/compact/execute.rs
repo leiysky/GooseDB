@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashSet;
+use std::io::Cursor;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,17 +34,22 @@ use crate::adaptive_encoder::AdaptiveParquetWriter;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
+use crate::goose_db::GooseFragment;
+use crate::goose_db::GooseWriteOptions;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::resolve_iceberg_location;
+use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::reader::data_file_key;
 use crate::iceberg::reader::IcebergTableSource;
 use crate::iceberg::writer::compute_parquet_footer_stats_from_bytes;
+use crate::iceberg::writer::goose_file_stats;
 use crate::iceberg::writer::load_existing_metadata_version;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::redact_uri;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
+use crate::sink::plain_encode_report;
 use crate::sink::staging_dir_for;
 use crate::sink::validate_sink_run_id;
 use crate::table_source::TableSource;
@@ -65,8 +71,9 @@ pub fn execute_managed_compaction_group(
 
 /// Executes one bin-packed compaction group: scans the input files (applying schema evolution
 /// and stripping all position deletes, equality deletes, and v3 Puffin deletion vectors),
-/// optionally sorts within the partition, and writes adaptive `ZSTD(3)` Parquet file(s) with
-/// exact Iceberg `PARQUET:field_id`s into `task.staging_dir`.
+/// optionally sorts within the partition, and writes data file(s) in the table's
+/// `write.format.default` into `task.staging_dir`: adaptive `ZSTD(3)` Parquet with exact
+/// `PARQUET:field_id`s, or `.goose` files whose field IDs are the Iceberg field IDs.
 pub fn execute_compaction_group(
     task: &CompactionGroupTask,
 ) -> exn::Result<CompactionGroupOutcome, IoError> {
@@ -230,19 +237,65 @@ enum PartOutputSink<'a> {
     },
 }
 
+/// A compacted data file being written in the table's `write.format.default`.
+enum CompactionPartWriter {
+    Parquet(Box<AdaptiveParquetWriter>),
+    GooseFile(GooseFragment<std::fs::File>, PathBuf),
+    GooseBytes(GooseFragment<Cursor<Vec<u8>>>),
+}
+
+impl CompactionPartWriter {
+    fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
+        match self {
+            Self::Parquet(w) => w.write_batch(batch),
+            Self::GooseFile(w, _) => w.write_batch(batch),
+            Self::GooseBytes(w) => w.write_batch(batch),
+        }
+    }
+
+    fn estimated_bytes_written(&mut self) -> u64 {
+        match self {
+            Self::Parquet(w) => w.estimated_bytes_written(),
+            Self::GooseFile(w, _) => w.estimated_bytes_written(),
+            Self::GooseBytes(w) => w.estimated_bytes_written(),
+        }
+    }
+}
+
+/// `.goose` write settings derived from the compaction encoder, keeping the native stripe and
+/// column chunk sizes.
+fn goose_options(task: &CompactionGroupTask) -> GooseWriteOptions {
+    GooseWriteOptions::from_sink_options(&goose_ir::SinkOptions {
+        target_row_group_bytes: None,
+        target_column_chunk_bytes: None,
+        ..task.encoder.to_sink_options()
+    })
+}
+
 impl PartOutputSink<'_> {
+    fn task(&self) -> &CompactionGroupTask {
+        match self {
+            Self::Local { task } | Self::Remote { task, .. } => task,
+        }
+    }
+
     fn open_writer(
         &self,
         schema: &goose_ir::Schema,
         field_ids: &[i32],
+        format: IcebergDataFormat,
         seq: usize,
-    ) -> exn::Result<(AdaptiveParquetWriter, String), IoError> {
-        match self {
-            Self::Local { task } => {
-                let rel = format!(
-                    "part-{}-w{}-g{}-{seq:05}.parquet",
-                    task.run_id, task.worker_id, task.group_id
-                );
+    ) -> exn::Result<(CompactionPartWriter, String), IoError> {
+        let task = self.task();
+        let rel = format!(
+            "part-{}-w{}-g{}-{seq:05}.{}",
+            task.run_id,
+            task.worker_id,
+            task.group_id,
+            format.extension()
+        );
+        let writer = match (self, format) {
+            (Self::Local { task }, IcebergDataFormat::Parquet) => {
                 let staged_path = task.staging_dir.join(&rel);
                 let w = AdaptiveParquetWriter::new_with_field_ids(
                     &staged_path,
@@ -250,37 +303,80 @@ impl PartOutputSink<'_> {
                     task.encoder.clone(),
                     Some(field_ids),
                 )?;
-                Ok((w.require_new_file(), rel))
+                CompactionPartWriter::Parquet(Box::new(w.require_new_file()))
             }
-            Self::Remote { task, .. } => {
-                let rel = format!(
-                    "part-{}-w{}-g{}-{seq:05}.parquet",
-                    task.run_id, task.worker_id, task.group_id
-                );
-                let w = AdaptiveParquetWriter::new_in_memory(
+            (Self::Remote { task, .. }, IcebergDataFormat::Parquet) => {
+                CompactionPartWriter::Parquet(Box::new(AdaptiveParquetWriter::new_in_memory(
                     schema,
                     task.encoder.clone(),
                     Some(field_ids),
-                )?;
-                Ok((w, rel))
+                )?))
             }
-        }
+            (Self::Local { task }, IcebergDataFormat::Goose) => {
+                let staged_path = task.staging_dir.join(&rel);
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&staged_path)
+                    .map_err(|e| {
+                        IoError::internal(format!(
+                            "Failed to create compaction file {}: {e}",
+                            staged_path.display()
+                        ))
+                    })?;
+                CompactionPartWriter::GooseFile(
+                    GooseFragment::new_with_field_ids(
+                        file,
+                        schema,
+                        &goose_options(task),
+                        field_ids,
+                    )?,
+                    staged_path,
+                )
+            }
+            (Self::Remote { task, .. }, IcebergDataFormat::Goose) => {
+                CompactionPartWriter::GooseBytes(GooseFragment::new_with_field_ids(
+                    Cursor::new(Vec::new()),
+                    schema,
+                    &goose_options(task),
+                    field_ids,
+                )?)
+            }
+        };
+        Ok((writer, rel))
     }
 
     fn finish_writer(
         &mut self,
-        writer: AdaptiveParquetWriter,
+        writer: CompactionPartWriter,
         rel: String,
     ) -> exn::Result<CompactionStagedOutput, IoError> {
         match self {
             Self::Local { .. } => {
-                let summary = writer.finish()?;
+                let (staged_path, rows_written, bytes_written, encode_report) = match writer {
+                    CompactionPartWriter::Parquet(writer) => {
+                        let summary = writer.finish()?;
+                        (
+                            summary.path,
+                            summary.rows_written,
+                            summary.bytes_written,
+                            summary.encode_report,
+                        )
+                    }
+                    CompactionPartWriter::GooseFile(writer, path) => {
+                        let (_, rows, bytes) = writer.finish()?;
+                        (path, rows, bytes, plain_encode_report(rows, bytes))
+                    }
+                    CompactionPartWriter::GooseBytes(_) => {
+                        exn::bail!(IoError::internal("Expected a local compaction file"))
+                    }
+                };
                 Ok(CompactionStagedOutput {
-                    staged_path: summary.path,
+                    staged_path,
                     relative_name: rel,
-                    rows_written: summary.rows_written,
-                    bytes_written: summary.bytes_written,
-                    encode_report: summary.encode_report,
+                    rows_written,
+                    bytes_written,
+                    encode_report,
                     remote_uri: None,
                     footer_stats: None,
                 })
@@ -293,9 +389,28 @@ impl PartOutputSink<'_> {
                 active_schema,
                 uploaded_guard,
             } => {
-                let (bytes, summary) = writer.finish_to_vec()?;
-                let footer_stats =
-                    compute_parquet_footer_stats_from_bytes(&bytes, schema, active_schema)?;
+                let (bytes, rows_written, encode_report, footer_stats) = match writer {
+                    CompactionPartWriter::Parquet(writer) => {
+                        let (bytes, summary) = writer.finish_to_vec()?;
+                        let stats =
+                            compute_parquet_footer_stats_from_bytes(&bytes, schema, active_schema)?;
+                        (bytes, summary.rows_written, summary.encode_report, stats)
+                    }
+                    CompactionPartWriter::GooseBytes(writer) => {
+                        let (cursor, rows, len, columns) = writer.finish_with_columns()?;
+                        let stats =
+                            goose_file_stats(rows, schema, &columns, schema, active_schema)?;
+                        (
+                            cursor.into_inner(),
+                            rows,
+                            plain_encode_report(rows, len),
+                            stats,
+                        )
+                    }
+                    CompactionPartWriter::GooseFile(..) => {
+                        exn::bail!(IoError::internal("Expected an in-memory compaction file"))
+                    }
+                };
                 let file_len = bytes.len() as u64;
                 let data_rel = format!(
                     "data/compact-{}-{}/{rel}",
@@ -310,9 +425,9 @@ impl PartOutputSink<'_> {
                 Ok(CompactionStagedOutput {
                     staged_path: task.staging_dir.join(&rel),
                     relative_name: rel,
-                    rows_written: summary.rows_written,
+                    rows_written,
                     bytes_written: file_len,
-                    encode_report: summary.encode_report,
+                    encode_report,
                     remote_uri: Some(data_uri),
                     footer_stats: Some(footer_stats),
                 })
@@ -324,9 +439,10 @@ impl PartOutputSink<'_> {
 struct RollingPartWriter<'a, 's> {
     schema: &'a goose_ir::Schema,
     field_ids: &'a [i32],
+    format: IcebergDataFormat,
     target_file_size_bytes: u64,
     sink: &'a mut PartOutputSink<'s>,
-    active: Option<(AdaptiveParquetWriter, String)>,
+    active: Option<(CompactionPartWriter, String)>,
     file_seq: usize,
     outputs: Vec<CompactionStagedOutput>,
     total_rows: u64,
@@ -337,12 +453,14 @@ impl<'a, 's> RollingPartWriter<'a, 's> {
     fn new(
         schema: &'a goose_ir::Schema,
         field_ids: &'a [i32],
+        format: IcebergDataFormat,
         target_file_size_bytes: u64,
         sink: &'a mut PartOutputSink<'s>,
     ) -> Self {
         Self {
             schema,
             field_ids,
+            format,
             target_file_size_bytes,
             sink,
             active: None,
@@ -358,9 +476,9 @@ impl<'a, 's> RollingPartWriter<'a, 's> {
             return Ok(());
         }
         if self.active.is_none() {
-            let opened = self
-                .sink
-                .open_writer(self.schema, self.field_ids, self.file_seq)?;
+            let opened =
+                self.sink
+                    .open_writer(self.schema, self.field_ids, self.format, self.file_seq)?;
             self.file_seq += 1;
             self.active = Some(opened);
         }
@@ -379,7 +497,7 @@ impl<'a, 's> RollingPartWriter<'a, 's> {
 
     fn finalize_part(
         &mut self,
-        writer: AdaptiveParquetWriter,
+        writer: CompactionPartWriter,
         rel: String,
     ) -> exn::Result<(), IoError> {
         let out = self.sink.finish_writer(writer, rel)?;
@@ -405,9 +523,17 @@ fn execute_compaction_pipeline(
 ) -> exn::Result<CompactionGroupOutcome, IoError> {
     let schema = src.schema().clone();
     let field_ids = src.field_ids();
+    // Compacted files take the table's current `write.format.default`, whatever mix of
+    // formats the inputs use.
+    let format = src.write_data_format()?;
     let (morsels, _) = src.plan_morsels(None, &[], 65_536)?;
-    let mut rolling =
-        RollingPartWriter::new(&schema, &field_ids, task.target_file_size_bytes, sink);
+    let mut rolling = RollingPartWriter::new(
+        &schema,
+        &field_ids,
+        format,
+        task.target_file_size_bytes,
+        sink,
+    );
 
     if task.sort_by.is_empty() {
         for morsel in &morsels {

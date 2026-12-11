@@ -37,11 +37,14 @@ use serde::Serialize;
 use super::catalog;
 use super::catalog::encode_delta_fb;
 use super::catalog::encode_snapshot_fb;
+use super::catalog::summarize_columns;
 use super::catalog::CatalogRead;
+use super::catalog::ColumnSummaries;
 use super::catalog::DeltaMutation;
 use super::catalog::MergedColumnSummary;
 use super::catalog::OwnedCatalog;
 use super::catalog::OwnedTableEntry;
+use super::catalog::ASSIGNED_FIELD_IDS_KEY;
 use super::codec::CodecChoice;
 use super::encoding::EncodingChoice;
 use super::io_error;
@@ -54,6 +57,7 @@ use super::root::write_footer;
 use super::root::write_slot;
 use super::root::LocationReader;
 use super::root::Root;
+use super::schema::GooseSchema;
 use super::schema::TableHll;
 use super::stripe;
 use super::stripe::BlockSpan;
@@ -854,16 +858,47 @@ impl<W: Seek + Write> GooseFragment<W> {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> Result<(W, u64, u64), IoError> {
+    /// Starts a fragment whose columns carry caller-assigned field IDs, such as the Apache
+    /// Iceberg field IDs of a table's data files.
+    pub(crate) fn new_with_field_ids(
+        out: W,
+        schema: &Schema,
+        options: &GooseWriteOptions,
+        field_ids: &[i32],
+    ) -> Result<Self, IoError> {
+        let mut fragment = Self::new(out, schema, options)?;
+        fragment.table.schema = GooseSchema::from_ir_with_field_ids(schema, field_ids)?;
+        fragment
+            .table
+            .metadata
+            .insert(ASSIGNED_FIELD_IDS_KEY.to_owned(), "true".to_owned());
+        Ok(fragment)
+    }
+
+    /// Bytes of the stripes flushed so far; rows still buffered for the next stripe are not
+    /// counted. Writers that roll files by size compare this with their target.
+    pub(crate) fn estimated_bytes_written(&mut self) -> u64 {
+        self.out.stream_position().unwrap_or(0)
+    }
+
+    pub(crate) fn finish(self) -> Result<(W, u64, u64), IoError> {
+        let (out, rows, len, _) = self.finish_with_columns()?;
+        Ok((out, rows, len))
+    }
+
+    /// Publishes the fragment and returns its file-level column statistics, taken from the
+    /// catalog summary it wrote, so a caller needs no read of the finished file.
+    pub(crate) fn finish_with_columns(mut self) -> Result<(W, u64, u64, ColumnSummaries), IoError> {
         self.stripes
             .flush_to_table(&mut self.out, &mut self.table)?;
+        let columns = summarize_columns(&self.table.schema, &self.table.column_summaries);
         let mut catalog = OwnedCatalog::default();
         catalog.tables.insert(FRAGMENT_TABLE.into(), self.table);
         let payload = encode_snapshot_fb(&catalog)?;
         let root = write_footer(&mut self.out, 1, &payload)?;
         write_slot(&mut self.out, root)?;
         self.out.flush().map_err(io_error)?;
-        Ok((self.out, self.rows, root.committed_len))
+        Ok((self.out, self.rows, root.committed_len, columns))
     }
 }
 

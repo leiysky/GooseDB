@@ -29,10 +29,12 @@ use crate::error::IoError;
 use crate::iceberg::manifest::encode_iceberg_bound;
 use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
+use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::parquet_reader::extract_rg_col_stats_with_order;
 use crate::parquet_reader::map_parquet_type;
 use crate::pread::PreadFile;
+use crate::stats::ColumnStats;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ParquetFooterStats {
@@ -199,6 +201,127 @@ fn compute_parquet_footer_stats_from_metadata(
         split_offsets,
         record_count: total_rows,
     })
+}
+
+/// Iceberg statistics of a staged data file, read from its Parquet footer or `.goose` catalog
+/// as its extension indicates.
+pub(crate) fn compute_data_file_stats(
+    path: &Path,
+    schema: &Schema,
+    ice_schema: &IcebergSchema,
+) -> exn::Result<ParquetFooterStats, IoError> {
+    match IcebergDataFormat::of_path(&path.to_string_lossy()) {
+        IcebergDataFormat::Parquet => compute_parquet_footer_stats(path, schema, ice_schema),
+        IcebergDataFormat::Goose => compute_goose_file_stats(path, schema, ice_schema),
+    }
+}
+
+/// Iceberg statistics of a staged `.goose` data file, from the column summaries in its
+/// catalog. Only the catalog is read.
+pub(crate) fn compute_goose_file_stats(
+    path: &Path,
+    schema: &Schema,
+    ice_schema: &IcebergSchema,
+) -> exn::Result<ParquetFooterStats, IoError> {
+    let db = crate::goose_db::GooseDb::inspect_location(
+        &path.to_string_lossy(),
+        crate::credentials::StorageCredentials::default(),
+    )?;
+    let table = db.open_table("staged", None)?;
+    let file_schema = goose_vector::TableSource::schema(&table).clone();
+    goose_file_stats(
+        table.total_rows()?,
+        &file_schema,
+        &table.column_summaries()?,
+        schema,
+        ice_schema,
+    )
+}
+
+/// Builds Iceberg statistics from the file-level column summaries of a `.goose` data file.
+///
+/// Each stored column must carry the field ID of a column of `ice_schema` with the type the
+/// commit expects; row lineage columns are skipped. Iceberg value counts include nulls, so
+/// every column reports `record_count` values.
+pub(crate) fn goose_file_stats(
+    record_count: u64,
+    file_schema: &Schema,
+    columns: &[(u32, u64, ColumnStats)],
+    schema: &Schema,
+    ice_schema: &IcebergSchema,
+) -> exn::Result<ParquetFooterStats, IoError> {
+    let record_count = i64::try_from(record_count)
+        .map_err(|_| IoError::overflow("Goose data file row count exceeds i64"))?;
+    if columns.len() != file_schema.len() {
+        exn::bail!(IoError::data_corruption(
+            "Goose data file column summaries do not match its schema"
+        ));
+    }
+    let mut covered = vec![false; ice_schema.fields.len()];
+    let mut stats = ParquetFooterStats {
+        column_sizes: HashMap::new(),
+        value_counts: HashMap::new(),
+        null_value_counts: HashMap::new(),
+        lower_bounds: HashMap::new(),
+        upper_bounds: HashMap::new(),
+        split_offsets: Vec::new(),
+        record_count,
+    };
+    for (field, (id, storage_bytes, column)) in file_schema.fields.iter().zip(columns) {
+        let id = i32::try_from(*id)
+            .map_err(|_| IoError::data_corruption("Goose field ID exceeds the Iceberg range"))?;
+        if matches!(id, ROW_ID | LAST_UPDATED_SEQUENCE) {
+            if field.data_type != DataType::Int64 {
+                exn::bail!(IoError::internal(
+                    "Iceberg row lineage columns must have type long"
+                ));
+            }
+            continue;
+        }
+        let index = ice_schema
+            .fields
+            .iter()
+            .position(|f| f.id == id)
+            .filter(|&index| index < schema.len())
+            .ok_or_else(|| {
+                IoError::internal(format!("Unexpected staged Iceberg column '{}'", field.name))
+            })?;
+        if std::mem::replace(&mut covered[index], true) {
+            exn::bail!(IoError::data_corruption(
+                "Duplicate field ID in staged Goose data file"
+            ));
+        }
+        if schema.fields[index].data_type != field.data_type {
+            exn::bail!(IoError::internal(format!(
+                "Incorrect staged Iceberg type for '{}'",
+                field.name
+            )));
+        }
+        stats
+            .column_sizes
+            .insert(id, i64::try_from(*storage_bytes).unwrap_or(i64::MAX));
+        stats.value_counts.insert(id, record_count);
+        if let Some(nulls) = column.null_count.and_then(|n| i64::try_from(n).ok()) {
+            stats.null_value_counts.insert(id, nulls);
+        }
+        let encode = |v: &Option<ScalarValue>| {
+            v.as_ref()
+                .filter(|v| !is_nan_scalar(v))
+                .and_then(encode_iceberg_bound)
+        };
+        if let Some(bound) = encode(&column.min) {
+            stats.lower_bounds.insert(id, bound);
+        }
+        if let Some(bound) = encode(&column.max) {
+            stats.upper_bounds.insert(id, bound);
+        }
+    }
+    if covered.contains(&false) {
+        exn::bail!(IoError::data_corruption(
+            "Staged Goose file is missing Iceberg columns"
+        ));
+    }
+    Ok(stats)
 }
 
 /// Maps each field of `ice_schema` to its leaf column position in a staged Parquet file.

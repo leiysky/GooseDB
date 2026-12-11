@@ -316,7 +316,30 @@ impl SinkOptions {
         if self.format_options.is_empty() {
             return Ok(());
         }
+        if *format == SinkFormat::Iceberg {
+            for (key, value) in &self.format_options {
+                if key != "write.format.default" {
+                    return Err(IrError::invalid_sql(format!(
+                        "Unsupported Iceberg format option '{key}'"
+                    )));
+                }
+                if !value.trim().eq_ignore_ascii_case("parquet")
+                    && !value.trim().eq_ignore_ascii_case("goose")
+                {
+                    return Err(IrError::invalid_sql(format!(
+                        "Unsupported Iceberg write.format.default '{}'; expected 'parquet' or 'goose'",
+                        value.trim()
+                    )));
+                }
+            }
+            return Ok(());
+        }
         if format.custom_driver().is_none() {
+            if self.format_options.contains_key("write.format.default") {
+                return Err(IrError::invalid_sql(
+                    "Option 'write.format.default' requires FORMAT ICEBERG",
+                ));
+            }
             return Err(IrError::invalid_sql(
                 "Format options require a custom sink format",
             ));

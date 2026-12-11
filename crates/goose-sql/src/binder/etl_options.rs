@@ -230,6 +230,7 @@ fn option_slot(key: &str) -> Option<&'static str> {
         "row_group_rows" | "stripe_rows" => "row_group_rows",
         "compression" => "compression",
         "format_version" | "iceberg_format_version" | "iceberg_version" => "format_version",
+        "write.format.default" | "data_format" | "iceberg_data_format" => "write.format.default",
         "partition_by" | "partition" => "partition_by",
         _ => return None,
     })
@@ -375,6 +376,18 @@ impl EtlOptionBuilder {
                 }
                 self.options.format_version = Some(v as u8);
             }
+            "write.format.default" | "data_format" | "iceberg_data_format" => {
+                let v = raw.trim().to_ascii_lowercase();
+                if v != "parquet" && v != "goose" {
+                    return Err(exn::Exn::new(SqlError::invalid_sql(format!(
+                        "Unsupported Iceberg write.format.default '{}'; expected 'parquet' or 'goose'",
+                        raw.trim()
+                    ))));
+                }
+                self.options
+                    .format_options
+                    .insert("write.format.default".to_owned(), v);
+            }
             other => {
                 if self
                     .unknown_options
@@ -392,10 +405,11 @@ impl EtlOptionBuilder {
 
     pub(crate) fn finish_format_options(&mut self, context: &str) -> exn::Result<(), SqlError> {
         if self.format.custom_driver().is_some() {
-            self.options.format_options = std::mem::take(&mut self.unknown_options)
-                .into_iter()
-                .map(|(k, (value, _))| (k, value))
-                .collect();
+            self.options.format_options.extend(
+                std::mem::take(&mut self.unknown_options)
+                    .into_iter()
+                    .map(|(k, (value, _))| (k, value)),
+            );
         } else if let Some((name, (_, span))) = self.unknown_options.first_key_value() {
             let mut error = SqlError::invalid_sql(format!("Unsupported {context} option '{name}'"));
             error.span = Some(*span);
@@ -649,6 +663,26 @@ mod tests {
         assert_eq!(
             invalid(apply(&mut b, "format_version", "4")),
             "Unsupported Iceberg format_version '4'; expected 2 or 3"
+        );
+        assert_eq!(
+            invalid(apply(&mut b, "write.format.default", "orc")),
+            "Unsupported Iceberg write.format.default 'orc'; expected 'parquet' or 'goose'"
+        );
+        let mut ice = builder(SinkFormat::Iceberg);
+        apply(&mut ice, "write.format.default", " GOOSE ").unwrap();
+        ice.finish_format_options("CREATE TABLE").unwrap();
+        assert_eq!(
+            ice.options
+                .format_options
+                .get("write.format.default")
+                .map(String::as_str),
+            Some("goose")
+        );
+        let mut pq = builder(SinkFormat::Parquet);
+        apply(&mut pq, "data_format", "goose").unwrap();
+        assert_eq!(
+            invalid(pq.finish_format_options("COPY")),
+            "Option 'write.format.default' requires FORMAT ICEBERG"
         );
         assert_eq!(
             invalid(apply(&mut b, "overwrite", "maybe")),

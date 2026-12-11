@@ -163,17 +163,7 @@ pub(super) fn build_file_column_mapping(
                     ))));
                 }
             }
-            let add_position = ice_field.id == ROW_ID;
-            let fallback = if add_position {
-                lineage.0
-            } else {
-                Some(lineage.1)
-            };
-            mapping.push(FileColumnSource::Lineage {
-                file_col_idx,
-                fallback,
-                add_position,
-            });
+            mapping.push(lineage_source(ice_field, lineage, file_col_idx));
             is_identity = false;
             continue;
         }
@@ -217,45 +207,149 @@ pub(super) fn build_file_column_mapping(
             }
         } else {
             is_identity = false;
-            let part_const = part_spec
-                .and_then(|ps| {
-                    ps.fields
-                        .iter()
-                        .find(|pf| {
-                            pf.source_id == ice_field.id
-                                && pf.transform.eq_ignore_ascii_case("identity")
-                        })
-                        .and_then(|pf| df.partition.get(&pf.name))
-                })
-                .map(|val_opt| match val_opt {
-                    Some(sv) => sv.cast_to(&field.data_type).map_err(|e| {
-                        IoError::cas_conflict(format!(
-                            "Failed to cast Iceberg partition value for column '{}' in '{}': {e}",
-                            ice_field.name, df.file_path
-                        ))
-                    }),
-                    None => Ok(ScalarValue::Null(field.data_type.clone())),
-                })
-                .transpose()?;
-            if let Some(sv) = part_const {
-                mapping.push(FileColumnSource::Constant(sv));
-            } else if let Some(default_json) = &ice_field.initial_default {
-                let sv = parse_iceberg_default_value(default_json, &field.data_type)?;
-                mapping.push(FileColumnSource::Constant(sv));
-            } else if !ice_field.required {
-                mapping.push(FileColumnSource::Constant(ScalarValue::Null(
-                    field.data_type.clone(),
-                )));
-            } else {
-                return Err(exn::Exn::new(IoError::internal(format!(
-                    "Iceberg data file '{}' is missing required column '{}' (field_id={}) with no initial-default",
-                    df.file_path, ice_field.name, ice_field.id
-                ))));
-            }
+            mapping.push(absent_column_source(field, ice_field, df, part_spec)?);
         }
     }
 
     Ok((mapping, is_identity))
+}
+
+/// Maps the columns of a `.goose` data file onto the table schema, like
+/// [`build_file_column_mapping`] for Parquet. Columns resolve by Iceberg field ID when the
+/// writer assigned the table's IDs (`file_ids`), and otherwise through the table's name
+/// mapping or by name. The mapping is the identity when every table column is stored at its
+/// own position under its own name and type.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the Parquet column mapping inputs"
+)]
+pub(super) fn build_goose_column_mapping(
+    file_schema: &Schema,
+    file_ids: Option<&[u32]>,
+    table_schema: &Schema,
+    ice_fields: &[IcebergField],
+    name_mapping: &HashMap<String, i32>,
+    df: &DataFileEntry,
+    part_spec: Option<&PartitionSpec>,
+    lineage: (Option<i64>, i64),
+) -> exn::Result<(Vec<FileColumnSource>, bool), IoError> {
+    let by_id = |id: i32| {
+        let id = u32::try_from(id).ok()?;
+        file_ids?.iter().position(|&file_id| file_id == id)
+    };
+    let mut mapping = Vec::with_capacity(table_schema.len());
+    let mut is_identity = file_schema.len() == table_schema.len();
+    for (table_idx, (field, ice_field)) in table_schema
+        .fields
+        .iter()
+        .zip(ice_fields.iter())
+        .enumerate()
+    {
+        if matches!(ice_field.id, ROW_ID | LAST_UPDATED_SEQUENCE) {
+            let file_col_idx = by_id(ice_field.id);
+            if file_col_idx.is_some_and(|ci| file_schema.field(ci).data_type != DataType::Int64) {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Invalid Iceberg lineage type for {}",
+                    field.name
+                )));
+            }
+            mapping.push(lineage_source(ice_field, lineage, file_col_idx));
+            is_identity = false;
+            continue;
+        }
+        let file_col_idx = if file_ids.is_some() {
+            by_id(ice_field.id)
+        } else if !name_mapping.is_empty() {
+            file_schema
+                .fields
+                .iter()
+                .position(|f| name_mapping.get(&f.name) == Some(&ice_field.id))
+        } else {
+            file_schema.index_of(&ice_field.name)
+        };
+        let Some(file_col_idx) = file_col_idx else {
+            is_identity = false;
+            mapping.push(absent_column_source(field, ice_field, df, part_spec)?);
+            continue;
+        };
+        let file_field = file_schema.field(file_col_idx);
+        validate_iceberg_type_compat(&file_field.data_type, &field.data_type, &field.name)?;
+        if file_field.data_type == field.data_type {
+            is_identity &= file_col_idx == table_idx && file_field.name == field.name;
+            mapping.push(FileColumnSource::Direct { file_col_idx });
+        } else {
+            is_identity = false;
+            mapping.push(FileColumnSource::Promoted {
+                file_col_idx,
+                file_type: file_field.data_type.clone(),
+            });
+        }
+    }
+    Ok((mapping, is_identity))
+}
+
+/// Row lineage column `ice_field` (`_row_id` or `_last_updated_sequence_number`) read from
+/// `file_col_idx` when the file stores it, and otherwise inherited from the manifest entry.
+pub(super) fn lineage_source(
+    ice_field: &IcebergField,
+    lineage: (Option<i64>, i64),
+    file_col_idx: Option<usize>,
+) -> FileColumnSource {
+    let add_position = ice_field.id == ROW_ID;
+    let fallback = if add_position {
+        lineage.0
+    } else {
+        Some(lineage.1)
+    };
+    FileColumnSource::Lineage {
+        file_col_idx,
+        fallback,
+        add_position,
+    }
+}
+
+/// A column the data file does not store: its identity partition value, its v3
+/// `initial-default`, or NULL when the column is optional.
+pub(super) fn absent_column_source(
+    field: &goose_ir::Field,
+    ice_field: &IcebergField,
+    df: &DataFileEntry,
+    part_spec: Option<&PartitionSpec>,
+) -> exn::Result<FileColumnSource, IoError> {
+    let part_const = part_spec
+        .and_then(|ps| {
+            ps.fields
+                .iter()
+                .find(|pf| {
+                    pf.source_id == ice_field.id && pf.transform.eq_ignore_ascii_case("identity")
+                })
+                .and_then(|pf| df.partition.get(&pf.name))
+        })
+        .map(|val_opt| match val_opt {
+            Some(sv) => sv.cast_to(&field.data_type).map_err(|e| {
+                IoError::cas_conflict(format!(
+                    "Failed to cast Iceberg partition value for column '{}' in '{}': {e}",
+                    ice_field.name, df.file_path
+                ))
+            }),
+            None => Ok(ScalarValue::Null(field.data_type.clone())),
+        })
+        .transpose()?;
+    if let Some(sv) = part_const {
+        Ok(FileColumnSource::Constant(sv))
+    } else if let Some(default_json) = &ice_field.initial_default {
+        let sv = parse_iceberg_default_value(default_json, &field.data_type)?;
+        Ok(FileColumnSource::Constant(sv))
+    } else if !ice_field.required {
+        Ok(FileColumnSource::Constant(ScalarValue::Null(
+            field.data_type.clone(),
+        )))
+    } else {
+        Err(exn::Exn::new(IoError::internal(format!(
+            "Iceberg data file '{}' is missing required column '{}' (field_id={}) with no initial-default",
+            df.file_path, ice_field.name, ice_field.id
+        ))))
+    }
 }
 
 pub(super) fn promote_vector(vec: &Vector, target_dt: &DataType) -> exn::Result<Vector, IoError> {

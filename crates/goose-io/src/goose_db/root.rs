@@ -276,6 +276,34 @@ fn read_remote_root(store: &Arc<dyn ObjectStore>, key: &str) -> Result<CatalogRe
             (len, tail)
         }
     };
+    remote_root_from_tail(store, key, len, tail)
+}
+
+/// Opens a remote root of known length with one tail range GET and no length request.
+fn read_remote_root_with_len(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    len: u64,
+) -> Result<CatalogRead, IoError> {
+    let start = len.saturating_sub(REMOTE_TAIL_BYTES);
+    let tail = admitted_metadata_range(store, key, start, (len - start) as usize)?;
+    remote_root_from_tail(store, key, len, tail)
+}
+
+/// The byte range `[start, start + size)` holding the tail that a remote open of an object of
+/// `len` bytes reads first. A catalog outside it costs one more range read.
+pub(super) fn remote_tail_range(len: u64) -> (u64, usize) {
+    let start = len.saturating_sub(REMOTE_TAIL_BYTES);
+    (start, (len - start) as usize)
+}
+
+/// Reads the committed catalog from a prefetched tail; see [`remote_tail_range`].
+pub(super) fn remote_root_from_tail(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    len: u64,
+    tail: Bytes,
+) -> Result<CatalogRead, IoError> {
     let start = len.saturating_sub(REMOTE_TAIL_BYTES);
     if tail.len() as u64 != len - start {
         exn::bail!(IoError::data_corruption("Short Goose object tail"));
@@ -488,7 +516,10 @@ impl LocationReader {
                 file,
                 len.ok_or_else(|| IoError::internal("Missing Goose file size"))?,
             ),
-            Self::Remote(store) => read_remote_root(store, key),
+            Self::Remote(store) => match len {
+                Some(len) => read_remote_root_with_len(store, key, len),
+                None => read_remote_root(store, key),
+            },
         }
     }
 
@@ -662,5 +693,43 @@ impl CatalogCache {
             });
         }
         Ok(parsed)
+    }
+}
+
+impl super::GooseDb {
+    /// Opens a remote database whose length is known, such as an Apache Iceberg data file
+    /// whose manifest records its size. A prefetched tail from [`Self::remote_tail_range`]
+    /// replaces the first read; without one, a single range GET reads it. No length request
+    /// is issued either way.
+    pub(crate) fn inspect_remote_with_len(
+        location: &str,
+        store: Arc<dyn ObjectStore>,
+        len: u64,
+        tail: Option<Bytes>,
+    ) -> Result<Self, IoError> {
+        let read = match tail {
+            Some(tail) => remote_root_from_tail(&store, location, len, tail)?,
+            None => read_remote_root_with_len(&store, location, len)?,
+        };
+        let ParsedCatalog {
+            root,
+            catalog,
+            chain,
+            file_len,
+        } = read.into();
+        Ok(Self {
+            location: location.to_owned(),
+            reader: LocationReader::Remote(store),
+            credentials: StorageCredentials::default(),
+            root,
+            catalog,
+            chain,
+            file_len,
+        })
+    }
+
+    /// The tail range a remote open of a `len`-byte database reads first.
+    pub(crate) fn remote_tail_range(len: u64) -> (u64, usize) {
+        remote_tail_range(len)
     }
 }

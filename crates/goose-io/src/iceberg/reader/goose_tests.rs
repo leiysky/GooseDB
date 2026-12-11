@@ -1,0 +1,620 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Apache Iceberg tables whose data files are `.goose` files.
+
+use std::collections::BTreeSet;
+use std::io::Cursor;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use goose_ir::col;
+use goose_ir::lit;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::Field;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_vector::RowVector;
+use goose_vector::Vector;
+
+use super::goose_file::IcebergGooseMorsel;
+use super::IcebergTableSource;
+use crate::goose_db::GooseFragment;
+use crate::goose_db::GooseWriteOptions;
+use crate::iceberg::manifest::decode_iceberg_bound;
+use crate::iceberg::manifest::encode_iceberg_bound;
+use crate::iceberg::metadata::IcebergDataFormat;
+use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::metadata::WRITE_FORMAT_DEFAULT;
+use crate::iceberg::writer::IcebergTableWriter;
+use crate::iceberg::writer::PartitionConfig;
+use crate::iceberg::writer::PartitionTransform;
+use crate::sink::commit_sink;
+use crate::sink::staging_dir_for;
+use crate::sink::DriverSinkWriter;
+use crate::sink::SinkConfig;
+use crate::sink::SinkFormat;
+use crate::sink::SinkWriteMode;
+use crate::table_source::IoMorsel;
+use crate::table_source::TableSource;
+
+fn temp_table(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("goose_ice_gf_{tag}_{}", crate::new_run_id()))
+}
+
+fn schema() -> Schema {
+    Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("region", DataType::Utf8, false),
+    ])
+}
+
+/// Rows `ids` with `name = NULL` for every tenth id and region `us` below 5000.
+fn batch(schema: &Schema, ids: std::ops::Range<i64>) -> RowVector {
+    let ids: Vec<i64> = ids.collect();
+    let column = |dt: &DataType, values: Vec<ScalarValue>| {
+        Arc::new(Vector::from_scalars(dt, &values).unwrap())
+    };
+    let mut columns = vec![
+        column(
+            &DataType::Int64,
+            ids.iter().map(|&i| ScalarValue::Int64(i)).collect(),
+        ),
+        column(
+            &DataType::Utf8,
+            ids.iter()
+                .map(|&i| {
+                    if i % 10 == 0 {
+                        ScalarValue::Null(DataType::Utf8)
+                    } else {
+                        ScalarValue::Utf8(format!("n{i}"))
+                    }
+                })
+                .collect(),
+        ),
+    ];
+    if schema.len() > 2 {
+        columns.push(column(
+            &DataType::Utf8,
+            ids.iter()
+                .map(|&i| ScalarValue::Utf8(if i < 5000 { "us" } else { "eu" }.into()))
+                .collect(),
+        ));
+    }
+    RowVector::new(Arc::new(schema.clone()), columns).unwrap()
+}
+
+fn scan(
+    src: &IcebergTableSource,
+    projection: Option<&[usize]>,
+    filters: &[Expr],
+) -> (
+    Vec<Vec<ScalarValue>>,
+    goose_vector::ScanPlanStats,
+    Vec<IoMorsel>,
+) {
+    let (morsels, stats) = src.plan_morsels(projection, filters, 1024).unwrap();
+    let mut rows = Vec::new();
+    for morsel in &morsels {
+        for batch in src.read_morsel(morsel, 1000).unwrap() {
+            let batch = batch.compact();
+            rows.extend((0..batch.num_rows).map(|r| batch.get_row(r)));
+        }
+    }
+    // NULL sorts before every value; values of one type compare directly.
+    rows.sort_by(|a, b| {
+        a.partial_cmp(b)
+            .unwrap_or_else(|| format!("{a:?}").cmp(&format!("{b:?}")))
+    });
+    (rows, stats, morsels)
+}
+
+fn ids_of(rows: &[Vec<ScalarValue>]) -> Vec<i64> {
+    rows.iter()
+        .map(|row| match row[0] {
+            ScalarValue::Int64(v) => v,
+            ref other => panic!("unexpected {other:?}"),
+        })
+        .collect()
+}
+
+fn sink_write(dir: &Path, config: SinkConfig, schema: &Schema, batches: &[RowVector]) {
+    let stage = staging_dir_for(dir, &crate::new_run_id());
+    let mut writer = DriverSinkWriter::new(config.clone(), schema.clone(), stage, 0, 0).unwrap();
+    for batch in batches {
+        writer.write_batch(batch).unwrap();
+    }
+    commit_sink(&config, schema, vec![writer.finish().unwrap()]).unwrap();
+}
+
+fn iceberg_config(dir: &Path, mode: SinkWriteMode) -> SinkConfig {
+    let mut config = SinkConfig::new(dir);
+    config.format = SinkFormat::Iceberg;
+    config.write_mode = mode;
+    config
+}
+
+fn data_formats(src: &IcebergTableSource) -> BTreeSet<String> {
+    src.try_data_files()
+        .unwrap()
+        .into_iter()
+        .map(|f| f.file_format)
+        .collect()
+}
+
+#[test]
+fn write_format_property_parses_case_insensitively_and_rejects_other_formats() {
+    assert_eq!(
+        IcebergDataFormat::parse("GoOsE").unwrap(),
+        IcebergDataFormat::Goose
+    );
+    assert_eq!(
+        IcebergDataFormat::parse("parquet").unwrap(),
+        IcebergDataFormat::Parquet
+    );
+    let err = IcebergDataFormat::parse("orc").unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::InvalidSql);
+
+    let dir = temp_table("orc");
+    let mut config = iceberg_config(&dir, SinkWriteMode::Overwrite);
+    config
+        .custom_options
+        .insert(WRITE_FORMAT_DEFAULT.into(), "orc".into());
+    let stage = staging_dir_for(&dir, &crate::new_run_id());
+    assert!(DriverSinkWriter::new(config, schema(), stage, 0, 0).is_err());
+}
+
+#[test]
+fn narrow_integer_bounds_widen_to_iceberg_int_and_long() {
+    let int = |v: i32| Some(v.to_le_bytes().to_vec());
+    assert_eq!(encode_iceberg_bound(&ScalarValue::Int8(-3)), int(-3));
+    assert_eq!(encode_iceberg_bound(&ScalarValue::Int16(-300)), int(-300));
+    assert_eq!(encode_iceberg_bound(&ScalarValue::UInt8(200)), int(200));
+    assert_eq!(
+        encode_iceberg_bound(&ScalarValue::UInt16(60_000)),
+        int(60_000)
+    );
+    assert_eq!(
+        encode_iceberg_bound(&ScalarValue::UInt32(u32::MAX)),
+        Some(i64::from(u32::MAX).to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        encode_iceberg_bound(&ScalarValue::UInt64(7)),
+        Some(7_i64.to_le_bytes().to_vec())
+    );
+    assert_eq!(encode_iceberg_bound(&ScalarValue::UInt64(u64::MAX)), None);
+}
+
+/// A v3 table written with `write.format.default = 'goose'` records `GOOSE` data files with
+/// column bounds and null counts, and those bounds prune files before any is opened.
+#[test]
+fn goose_v3_table_records_manifest_stats_and_prunes_files() {
+    let dir = temp_table("v3");
+    let schema = schema();
+    IcebergTableWriter::write_table_with_data_format(
+        &dir,
+        &schema,
+        &[batch(&schema, 0..1000), batch(&schema, 5000..6000)],
+        Some(PartitionConfig {
+            source_col: "region".into(),
+            partition_field_name: "region".into(),
+            transform: PartitionTransform::Identity,
+        }),
+        256,
+        &[],
+        3,
+        IcebergDataFormat::Goose,
+    )
+    .unwrap();
+
+    let meta = IcebergTableMetadata::load_from_table_dir(&dir).unwrap();
+    assert_eq!(meta.properties[WRITE_FORMAT_DEFAULT], "goose");
+    assert_eq!(meta.write_data_format().unwrap(), IcebergDataFormat::Goose);
+
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    let files = src.try_data_files().unwrap();
+    assert_eq!(files.len(), 2);
+    let mut bounds = Vec::new();
+    for file in &files {
+        assert_eq!(file.file_format, "GOOSE");
+        assert!(file.file_path.ends_with(".goose"), "{}", file.file_path);
+        assert_eq!(file.record_count, 1000);
+        assert_eq!(file.null_value_counts[&2], 100);
+        assert_eq!(file.null_value_counts[&1], 0);
+        assert_eq!(file.value_counts[&1], 1000);
+        let bound = |b: &Vec<u8>| decode_iceberg_bound(b, &DataType::Int64).unwrap();
+        bounds.push((bound(&file.lower_bounds[&1]), bound(&file.upper_bounds[&1])));
+        assert!(file.column_sizes[&1] > 0);
+    }
+    bounds.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(
+        bounds,
+        vec![
+            (ScalarValue::Int64(0), ScalarValue::Int64(999)),
+            (ScalarValue::Int64(5000), ScalarValue::Int64(5999)),
+        ]
+    );
+
+    // Column bounds alone prune the `eu` file; the surviving file takes the direct path.
+    let (rows, stats, morsels) = scan(&src, None, &[col("id").lt(lit(100_i64))]);
+    assert_eq!(stats.pruned_files, 1);
+    assert_eq!(ids_of(&rows), (0..100).collect::<Vec<_>>());
+    assert!(morsels.iter().all(|m| m
+        .downcast_custom::<IcebergGooseMorsel>()
+        .is_some_and(|g| g.adapt.is_none())));
+    assert_eq!(src.parquet_footer_reads(), 1);
+
+    let (rows, _, _) = scan(&src, None, &[]);
+    assert_eq!(rows.len(), 2000);
+    assert_eq!(rows[1][1], ScalarValue::Utf8("n1".into()));
+    assert!(rows[0][1].is_null());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A distributed sink worker writes `.goose` parts with the table's field IDs; an append
+/// without an explicit format follows the table's `write.format.default`.
+#[test]
+fn sink_writes_goose_parts_and_append_follows_table_property() {
+    let dir = temp_table("sink");
+    let schema = schema();
+    let create = iceberg_config(&dir, SinkWriteMode::Overwrite)
+        .with_iceberg_data_format(IcebergDataFormat::Goose);
+    sink_write(&dir, create, &schema, &[batch(&schema, 0..3000)]);
+    let append = iceberg_config(&dir, SinkWriteMode::Append);
+    sink_write(&dir, append, &schema, &[batch(&schema, 3000..4000)]);
+
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    assert_eq!(data_formats(&src), BTreeSet::from(["GOOSE".to_owned()]));
+    assert!(src
+        .try_data_files()
+        .unwrap()
+        .iter()
+        .all(|f| f.file_path.ends_with(".goose") && f.lower_bounds.contains_key(&1)));
+    assert_eq!(src.write_data_format().unwrap(), IcebergDataFormat::Goose);
+
+    // Project `name` while filtering on the unprojected `id`.
+    let (rows, stats, _) = scan(&src, Some(&[1]), &[col("id").gte(lit(3990_i64))]);
+    assert_eq!(stats.pruned_files, 1);
+    assert_eq!(rows.len(), 10);
+    assert!(rows[0][0].is_null());
+    assert_eq!(rows[1][0], ScalarValue::Utf8("n3991".into()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Statistics a remote worker derives from its in-memory fragment equal those the
+/// coordinator would read back from the uploaded file.
+#[test]
+fn in_memory_goose_fragment_stats_match_the_written_file() {
+    let dir = temp_table("frag");
+    std::fs::create_dir_all(&dir).unwrap();
+    let schema = schema();
+    let ice_schema = crate::iceberg::writer::iceberg_schema_for_write(&schema, &[7, 3, 5]).unwrap();
+    let mut fragment = GooseFragment::new_with_field_ids(
+        Cursor::new(Vec::new()),
+        &schema,
+        &GooseWriteOptions::default(),
+        &[7, 3, 5],
+    )
+    .unwrap();
+    fragment.write_batch(&batch(&schema, 10..500)).unwrap();
+    let (cursor, rows, _, columns) = fragment.finish_with_columns().unwrap();
+    let worker =
+        crate::iceberg::writer::goose_file_stats(rows, &schema, &columns, &schema, &ice_schema)
+            .unwrap();
+    let path = dir.join("part.goose");
+    std::fs::write(&path, cursor.into_inner()).unwrap();
+    let coordinator =
+        crate::iceberg::writer::compute_data_file_stats(&path, &schema, &ice_schema).unwrap();
+    assert_eq!(worker.record_count, 490);
+    assert_eq!(worker.lower_bounds, coordinator.lower_bounds);
+    assert_eq!(worker.upper_bounds, coordinator.upper_bounds);
+    assert_eq!(worker.null_value_counts, coordinator.null_value_counts);
+    assert_eq!(worker.null_value_counts[&3], 49);
+    assert_eq!(
+        decode_iceberg_bound(&worker.upper_bounds[&7], &DataType::Int64),
+        Some(ScalarValue::Int64(499))
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A snapshot holding Parquet and `.goose` data files returns the rows of both.
+#[test]
+fn mixed_parquet_and_goose_snapshot_reads_all_rows() {
+    let dir = temp_table("mixed");
+    let schema = Schema::new(schema().fields[..2].to_vec());
+    IcebergTableWriter::write_table_v3(&dir, &schema, &[batch(&schema, 0..100)], None, 64, &[])
+        .unwrap();
+    let append = iceberg_config(&dir, SinkWriteMode::Append)
+        .with_iceberg_data_format(IcebergDataFormat::Goose);
+    sink_write(&dir, append, &schema, &[batch(&schema, 100..200)]);
+
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    assert_eq!(
+        data_formats(&src),
+        BTreeSet::from(["GOOSE".to_owned(), "PARQUET".to_owned()])
+    );
+    let (rows, _, _) = scan(&src, None, &[]);
+    assert_eq!(ids_of(&rows), (0..200).collect::<Vec<_>>());
+    let (rows, stats, _) = scan(&src, Some(&[0]), &[col("id").gte(lit(150_i64))]);
+    assert_eq!(stats.pruned_files, 1);
+    assert_eq!(ids_of(&rows), (150..200).collect::<Vec<_>>());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v3 deletion vectors on a `.goose` data file skip a fully deleted 4096-row stripe without
+/// reading it and remove partially deleted rows; zone maps prune stripes on the adapted path.
+#[test]
+fn deletion_vectors_skip_whole_goose_stripes_and_filter_partial_ones() {
+    let dir = temp_table("dv");
+    let schema = Schema::new(schema().fields[..2].to_vec());
+    let mut deleted: Vec<u64> = (4096..8192).collect();
+    deleted.extend([0, 5, 9000]);
+    IcebergTableWriter::write_table_with_data_format(
+        &dir,
+        &schema,
+        &[batch(&schema, 0..12_288)],
+        None,
+        4096,
+        &[(0, deleted)],
+        3,
+        IcebergDataFormat::Goose,
+    )
+    .unwrap();
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    assert_eq!(src.try_delete_file_count().unwrap(), 1);
+
+    let (rows, stats, morsels) = scan(&src, None, &[]);
+    let mut expected: Vec<i64> = (1..4096).filter(|&i| i != 5).collect();
+    expected.extend((8192..12_288).filter(|&i| i != 9000));
+    assert_eq!(ids_of(&rows), expected);
+    assert_eq!(stats.total_row_groups, 3);
+    assert_eq!(stats.pruned_row_groups, 1);
+    assert_eq!(morsels.len(), 2);
+    assert!(morsels.iter().all(|m| m
+        .downcast_custom::<IcebergGooseMorsel>()
+        .is_some_and(|g| g.adapt.is_some())));
+
+    let (rows, stats, _) = scan(&src, None, &[col("id").gte(lit(8990_i64))]);
+    assert_eq!(stats.pruned_row_groups, 2);
+    assert_eq!(
+        ids_of(&rows),
+        (8990..12_288).filter(|&i| i != 9000).collect::<Vec<_>>()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A deleted 4096-row page inside a larger stripe and v2 position delete files both apply to
+/// `.goose` data files.
+#[test]
+fn position_deletes_apply_inside_goose_stripes() {
+    for version in [2, 3] {
+        let dir = temp_table("pos");
+        let schema = Schema::new(schema().fields[..2].to_vec());
+        let mut deleted: Vec<u64> = (4096..8192).collect();
+        deleted.extend([1, 2, 3]);
+        IcebergTableWriter::write_table_with_data_format(
+            &dir,
+            &schema,
+            &[batch(&schema, 0..10_000)],
+            None,
+            8192,
+            &[(0, deleted)],
+            version,
+            IcebergDataFormat::Goose,
+        )
+        .unwrap();
+        let src = IcebergTableSource::open("t", &dir, None).unwrap();
+        let (rows, stats, _) = scan(&src, Some(&[0]), &[]);
+        let expected: Vec<i64> = (0..10_000)
+            .filter(|&i| !(1..=3).contains(&i) && !(4096..8192).contains(&i))
+            .collect();
+        assert_eq!(ids_of(&rows), expected, "format version {version}");
+        assert_eq!(stats.total_row_groups, 2);
+        assert_eq!(stats.pruned_row_groups, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Renaming a column and adding one with an `initial-default` resolve `.goose` columns by
+/// their stored Iceberg field IDs.
+#[test]
+fn renamed_and_added_columns_resolve_by_goose_field_id() {
+    let dir = temp_table("evolve");
+    let schema = Schema::new(schema().fields[..2].to_vec());
+    let create = iceberg_config(&dir, SinkWriteMode::Overwrite)
+        .with_iceberg_data_format(IcebergDataFormat::Goose);
+    sink_write(&dir, create, &schema, &[batch(&schema, 0..50)]);
+
+    let (version, _, mut meta) = crate::iceberg::writer::load_existing_metadata_version(&dir)
+        .unwrap()
+        .unwrap();
+    let mut evolved = meta.current_schema().unwrap().clone();
+    evolved.schema_id += 1;
+    // Reorder so the renamed column precedes `id`.
+    let id_field = evolved.fields.remove(0);
+    evolved.fields[0].name = "full_name".into();
+    evolved.fields.push(id_field);
+    evolved.fields.push(IcebergField {
+        id: meta.last_column_id + 1,
+        name: "extra".into(),
+        required: false,
+        field_type: serde_json::json!("long"),
+        initial_default: Some(serde_json::json!(7)),
+        write_default: None,
+    });
+    meta.last_column_id += 1;
+    meta.current_schema_id = evolved.schema_id;
+    meta.schemas.push(evolved);
+    crate::iceberg::writer::write_metadata_and_hint(
+        &dir.join("metadata"),
+        version + 1,
+        &meta,
+        None,
+    )
+    .unwrap();
+
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    let names: Vec<_> = src.schema().fields.iter().map(|f| f.name.clone()).collect();
+    assert_eq!(names, ["full_name", "id", "extra"]);
+    let (rows, _, morsels) = scan(&src, None, &[col("full_name").eq(lit("n7"))]);
+    assert_eq!(
+        rows,
+        vec![vec![
+            ScalarValue::Utf8("n7".into()),
+            ScalarValue::Int64(7),
+            ScalarValue::Int64(7),
+        ]]
+    );
+    assert!(morsels.iter().all(|m| m
+        .downcast_custom::<IcebergGooseMorsel>()
+        .is_some_and(|g| g.adapt.is_some())));
+    let (rows, _, _) = scan(&src, Some(&[2, 1]), &[]);
+    assert_eq!(rows.len(), 50);
+    assert_eq!(rows[3], vec![ScalarValue::Int64(7), ScalarValue::Int64(3)]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Compaction reads a snapshot mixing Parquet and `.goose` files and writes `.goose` output
+/// when the table's `write.format.default` is `goose`.
+#[test]
+fn compaction_rewrites_mixed_files_into_goose() {
+    use crate::iceberg::compact::CompactionRun;
+    use crate::iceberg::CompactionGroupTask;
+    use crate::iceberg::DataCompactionConfig;
+
+    let dir = temp_table("compact");
+    let schema = Schema::new(schema().fields[..2].to_vec());
+    IcebergTableWriter::write_table_v3(&dir, &schema, &[batch(&schema, 0..100)], None, 64, &[])
+        .unwrap();
+    let append = iceberg_config(&dir, SinkWriteMode::Append)
+        .with_iceberg_data_format(IcebergDataFormat::Goose);
+    sink_write(&dir, append, &schema, &[batch(&schema, 100..200)]);
+    let append = iceberg_config(&dir, SinkWriteMode::Append);
+    sink_write(&dir, append, &schema, &[batch(&schema, 200..300)]);
+
+    let config = DataCompactionConfig {
+        force_rewrite_all: true,
+        ..DataCompactionConfig::default()
+    };
+    let plan = crate::iceberg::plan_data_compaction(&dir, &config).unwrap();
+    assert!(!plan.groups.is_empty());
+    let run = CompactionRun::start(&dir, true).unwrap().unwrap();
+    let outcomes = plan
+        .groups
+        .iter()
+        .map(|group| {
+            crate::iceberg::execute_compaction_group(&CompactionGroupTask {
+                table_dir: plan.table_dir.clone(),
+                table_location: plan.table_location.clone(),
+                storage_credentials: vec![],
+                base_snapshot_id: plan.base_snapshot_id,
+                group_id: group.group_id,
+                partition_spec_id: group.partition_spec_id,
+                input_file_paths: group.input_file_paths.clone(),
+                target_file_size_bytes: config.target_file_size_bytes,
+                sort_by: config.sort_by.clone(),
+                encoder: config.encoder.clone(),
+                staging_dir: run.staging_dir().to_path_buf(),
+                run_id: run.run_id().into(),
+                worker_id: 0,
+            })
+            .unwrap()
+        })
+        .collect();
+    crate::iceberg::commit_data_compaction(&plan, outcomes).unwrap();
+    drop(run);
+
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    let files = src.try_data_files().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].file_format, "GOOSE");
+    assert!(files[0].file_path.ends_with(".goose"));
+    assert_eq!(files[0].record_count, 300);
+    let (rows, _, _) = scan(&src, None, &[]);
+    assert_eq!(ids_of(&rows), (0..300).collect::<Vec<_>>());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Through an object store, each `.goose` data file opens with one tail range read placed
+/// by the manifest's file length: no length request precedes it.
+#[test]
+fn store_scans_open_goose_catalogs_from_manifest_lengths() {
+    use crate::object_store::request_log::Request;
+    use crate::object_store::request_log::RequestLogStore;
+
+    let dir = temp_table("store");
+    let schema = schema();
+    IcebergTableWriter::write_table_with_data_format(
+        &dir,
+        &schema,
+        &[batch(&schema, 0..1000), batch(&schema, 5000..6000)],
+        Some(PartitionConfig {
+            source_col: "region".into(),
+            partition_field_name: "region".into(),
+            transform: PartitionTransform::Identity,
+        }),
+        256,
+        &[(0, vec![3])],
+        3,
+        IcebergDataFormat::Goose,
+    )
+    .unwrap();
+    let local = IcebergTableSource::open("t", &dir, None).unwrap();
+    let log = Arc::new(RequestLogStore::wrapping(Arc::new(
+        crate::LocalFileStore::default(),
+    )));
+    let remote = IcebergTableSource::open_with_store(
+        "t",
+        local.metadata_location.as_deref().unwrap(),
+        None,
+        log.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    let (remote_rows, _, _) = scan(&remote, None, &[]);
+    let (local_rows, _, _) = scan(&local, None, &[]);
+    assert_eq!(remote_rows.len(), 1999);
+    assert_eq!(remote_rows, local_rows);
+
+    let requests = log.requests();
+    let mut keys: Vec<&str> = requests
+        .iter()
+        .map(Request::key)
+        .filter(|key| key.ends_with(".goose"))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), 2, "{requests:?}");
+    for key in keys {
+        let len = std::fs::metadata(crate::local_path_from_location(key).unwrap())
+            .unwrap()
+            .len();
+        let (start, size) = crate::goose_db::GooseDb::remote_tail_range(len);
+        let first = requests.iter().find(|request| request.key() == key);
+        assert_eq!(
+            first,
+            Some(&Request::Range(key.to_owned(), start, size)),
+            "{requests:?}"
+        );
+        assert!(
+            !requests.contains(&Request::Head(key.to_owned())),
+            "{key} was probed: {requests:?}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -2148,3 +2148,111 @@ pub(super) fn compress_catalog_payload(fb_bytes: &[u8]) -> (Vec<u8>, u8) {
         (fb_bytes.to_vec(), CATALOG_CODEC_NONE)
     }
 }
+
+/// Table metadata key marking field IDs a writer assigned from an external schema (such as an
+/// Apache Iceberg table's) rather than by column position.
+pub(super) const ASSIGNED_FIELD_IDS_KEY: &str = "goose.assigned-field-ids";
+
+/// `(field_id, storage_bytes, bounds and null count)` of each column of a table.
+pub(super) type ColumnSummaries = Vec<(u32, u64, ColumnStats)>;
+
+/// File-level statistics of each column, keyed by the field ID the writer stored:
+/// `(field_id, storage_bytes, bounds and null count)`. A bound some stripe could not
+/// record is omitted, so the remaining bounds always cover every stored value.
+pub(super) fn summarize_columns(
+    schema: &GooseSchema,
+    summaries: &[MergedColumnSummary],
+) -> ColumnSummaries {
+    schema
+        .fields
+        .iter()
+        .zip(summaries)
+        .map(|(field, summary)| {
+            let stats = ColumnStats {
+                min: summary.min.clone().filter(|_| !summary.min_incomplete),
+                max: summary.max.clone().filter(|_| !summary.max_incomplete),
+                null_count: Some(summary.null_count),
+            };
+            (field.id, summary.storage_bytes, stats)
+        })
+        .collect()
+}
+
+impl super::GooseTableSource {
+    fn table_location(&self) -> Result<&TableLocation, IoError> {
+        self.catalog.tables.get(&self.table_name).ok_or_else(|| {
+            IoError::table_not_found(format!("Goose table '{}' does not exist", self.table_name))
+                .into()
+        })
+    }
+
+    /// Field IDs stored for the table's columns, in schema order.
+    pub(crate) fn field_ids(&self) -> Result<Vec<u32>, IoError> {
+        Ok(self
+            .table_location()?
+            .schema
+            .fields
+            .iter()
+            .map(|f| f.id)
+            .collect())
+    }
+
+    /// Whether the writer assigned the field IDs from an external schema; see
+    /// [`ASSIGNED_FIELD_IDS_KEY`]. Positional IDs alone do not identify a column across schemas.
+    pub(crate) fn has_assigned_field_ids(&self) -> Result<bool, IoError> {
+        Ok(self
+            .table_location()?
+            .metadata
+            .get(ASSIGNED_FIELD_IDS_KEY)
+            .is_some_and(|v| v == "true"))
+    }
+
+    /// Committed row count of the table.
+    pub(crate) fn total_rows(&self) -> Result<u64, IoError> {
+        Ok(self.table_location()?.total_rows)
+    }
+
+    /// Table-level column statistics; see [`summarize_columns`].
+    pub(crate) fn column_summaries(&self) -> Result<ColumnSummaries, IoError> {
+        let loc = self.table_location()?;
+        Ok(summarize_columns(&loc.schema, &loc.column_summaries))
+    }
+
+    /// `(stripe_id, num_rows)` of each stripe in row order. A row's ordinal position in the
+    /// table is the sum of the rows of the stripes before its own plus its offset in it.
+    pub(crate) fn stripe_rows(&self) -> Result<Vec<(u64, u64)>, IoError> {
+        let tv = TableView {
+            catalog: self.catalog.as_ref(),
+            loc: self.table_location()?,
+        };
+        (0..tv.num_stripes())
+            .map(|i| {
+                let sv = tv.stripe(i)?;
+                Ok((sv.stripe_id(), sv.num_rows()))
+            })
+            .collect()
+    }
+
+    /// Zone-map statistics of each column in stripe `stripe_idx`, when recorded.
+    pub(crate) fn stripe_column_stats(
+        &self,
+        stripe_idx: usize,
+    ) -> Result<Vec<Option<ColumnStats>>, IoError> {
+        let tv = TableView {
+            catalog: self.catalog.as_ref(),
+            loc: self.table_location()?,
+        };
+        let sv = tv.stripe(stripe_idx)?;
+        Ok(self
+            .schema
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(c, field)| {
+                (c < sv.num_columns())
+                    .then(|| sv.column(c).ok()?.stats(&field.data_type).ok())
+                    .flatten()
+            })
+            .collect())
+    }
+}

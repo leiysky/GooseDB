@@ -14,12 +14,14 @@
 
 //! Apache Iceberg table writes.
 //!
-//! [`IcebergTableWriter`] commits staged Parquet files to local (`commit`) or remote
-//! (`remote`) tables, creates empty tables (`create`), and writes complete tables from
+//! [`IcebergTableWriter`] commits staged Parquet or `.goose` data files to local (`commit`) or
+//! remote (`remote`) tables, creates empty tables (`create`), and writes complete tables from
 //! in-memory batches (`batch`). A commit prepares the next table state from the current
 //! metadata (`prepare`), resolves field IDs and evolves the schema and partition spec
-//! (`schema`), builds the snapshot's manifests (`snapshot`) from Parquet footer statistics
-//! (`stats`), and publishes the new metadata file (`publish`).
+//! (`schema`), builds the snapshot's manifests (`snapshot`) from Parquet footer or `.goose`
+//! catalog statistics (`stats`), and publishes the new metadata file (`publish`). The table
+//! property `write.format.default` selects the format of newly written data files; each
+//! manifest entry records the format of its own file, so one snapshot may mix both.
 
 mod batch;
 mod commit;
@@ -46,9 +48,11 @@ pub(crate) use self::publish::write_remote_metadata_and_hint;
 pub(crate) use self::publish::CommitArtifacts;
 pub(crate) use self::schema::iceberg_schema_for_write;
 pub(crate) use self::schema::resolve_iceberg_write_field_ids_location;
+pub(crate) use self::schema::resolve_iceberg_write_layout_location;
 pub(crate) use self::snapshot::compute_partition_summaries;
-pub(crate) use self::stats::compute_parquet_footer_stats;
+pub(crate) use self::stats::compute_data_file_stats;
 pub(crate) use self::stats::compute_parquet_footer_stats_from_bytes;
+pub(crate) use self::stats::goose_file_stats;
 pub(crate) use self::stats::validate_precomputed_footer_stats;
 pub use self::stats::ParquetFooterStats;
 
@@ -72,7 +76,8 @@ pub struct PartitionConfig {
     pub transform: PartitionTransform,
 }
 
-/// Pre-written Parquet file staged for atomic commit into an Apache Iceberg snapshot.
+/// Pre-written data file staged for atomic commit into an Apache Iceberg snapshot. A
+/// `relative_name` ending in `.goose` marks a `.goose` data file; any other name is Parquet.
 #[derive(Debug, Clone)]
 pub struct IcebergStagedFile {
     pub staged_path: PathBuf,

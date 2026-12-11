@@ -78,7 +78,7 @@ impl IcebergTableWriter {
     ) -> exn::Result<String, IoError> {
         let format_version = options.effective_iceberg_format_version();
         validate_format_version(format_version)?;
-        crate::AdaptiveEncoderConfig::from_sink_options(options).validate_for_schema(schema)?;
+        crate::iceberg::metadata::validate_iceberg_write_options(options, schema, None)?;
         let now_ms = current_timestamp_ms();
 
         if let Some(target) = &options.iceberg_catalog {
@@ -214,6 +214,7 @@ fn build_empty_table_metadata(
             .max(prev_meta.format_version.max(2) as u8);
         let mut updated = prev_meta;
         updated.set_write_options(spec.options);
+        updated.apply_requested_data_format(spec.options)?;
         updated.format_version = i32::from(eff_ver);
         if spec.force_file_uri_location && !updated.location.starts_with("file://") {
             updated.location = spec.table_uri;
@@ -248,6 +249,7 @@ fn build_empty_table_metadata(
             spec.schema.len() as i32,
         );
         metadata.set_write_options(spec.options);
+        metadata.apply_requested_data_format(spec.options)?;
         Ok(BuiltTableMetadata {
             next_ver: 1,
             metadata,

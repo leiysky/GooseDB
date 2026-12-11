@@ -14,6 +14,9 @@
 
 mod deletes;
 mod evolution;
+mod goose_file;
+#[cfg(test)]
+mod goose_tests;
 mod morsel;
 mod partition;
 mod statistics;
@@ -33,6 +36,9 @@ use deletes::LazyDeleteCache;
 use deletes::ResolvedDeletes;
 use evolution::adapted_rg_stats;
 use evolution::build_file_column_mapping;
+use goose_file::GooseDataFile;
+use goose_file::GooseScanRequest;
+use goose_file::IcebergGooseMorsel;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
@@ -64,6 +70,7 @@ use crate::iceberg::metadata::iceberg_schema_to_ir;
 use crate::iceberg::metadata::local_iceberg_path;
 use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::metadata::resolve_iceberg_path_with_location;
+use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
@@ -185,6 +192,7 @@ pub struct IcebergTableSource {
     manifest_cache: RwLock<HashMap<usize, Arc<ParsedManifest>>>,
     delete_cache: RwLock<LazyDeleteCache>,
     footer_cache: RwLock<HashMap<String, Arc<CachedIcebergFooter>>>,
+    goose_cache: RwLock<HashMap<String, Arc<GooseDataFile>>>,
     all_data_files: RwLock<Option<Vec<DataFileEntry>>>,
     manifests_loaded: AtomicUsize,
     delete_files_loaded: AtomicUsize,
@@ -195,6 +203,11 @@ pub struct IcebergTableSource {
 impl IcebergTableSource {
     pub fn write_options(&self) -> exn::Result<goose_ir::SinkOptions, IoError> {
         super::metadata::read_write_options(&self.properties)
+    }
+
+    /// File format of new data files, from the table's `write.format.default`.
+    pub fn write_data_format(&self) -> exn::Result<IcebergDataFormat, IoError> {
+        IcebergDataFormat::from_properties(&self.properties)
     }
 
     pub fn with_storage_credentials(
@@ -391,6 +404,7 @@ impl IcebergTableSource {
             manifest_cache: RwLock::new(manifest_cache),
             delete_cache: RwLock::new(LazyDeleteCache::default()),
             footer_cache: RwLock::new(HashMap::new()),
+            goose_cache: RwLock::new(HashMap::new()),
             all_data_files: RwLock::new(None),
             manifests_loaded: AtomicUsize::new(0),
             delete_files_loaded: AtomicUsize::new(0),
@@ -767,6 +781,7 @@ impl IcebergTableSource {
             manifest_cache: RwLock::new(HashMap::new()),
             delete_cache: RwLock::new(LazyDeleteCache::default()),
             footer_cache: RwLock::new(HashMap::new()),
+            goose_cache: RwLock::new(HashMap::new()),
             all_data_files: RwLock::new(None),
             manifests_loaded: AtomicUsize::new(0),
             delete_files_loaded: AtomicUsize::new(0),
@@ -1196,9 +1211,27 @@ impl IcebergTableSource {
             }
         }
 
-        let queued_footers: parking_lot::Mutex<HashSet<String>> =
-            parking_lot::Mutex::new(self.footer_cache.read().keys().cloned().collect());
-        let mut initial_footers: Vec<(String, Option<u64>)> = Vec::new();
+        let mut queued: HashSet<String> = self.footer_cache.read().keys().cloned().collect();
+        queued.extend(self.goose_cache.read().keys().cloned());
+        let queued_footers: parking_lot::Mutex<HashSet<String>> = parking_lot::Mutex::new(queued);
+        // `(resolved_key, known_len, is_goose)` of each surviving data file whose footer or
+        // `.goose` catalog is not cached yet.
+        let footer_of = |tracked: &TrackedFile| {
+            let resolved_key = resolve_iceberg_location(
+                &self.table_dir,
+                Some(&self.table_location),
+                &tracked.file.file_path,
+            );
+            let known_len = (tracked.file.file_size_in_bytes > 0)
+                .then_some(tracked.file.file_size_in_bytes as u64);
+            let is_goose = IcebergDataFormat::of_manifest(&tracked.file.file_format)
+                == Some(IcebergDataFormat::Goose);
+            queued_footers
+                .lock()
+                .insert(resolved_key.clone())
+                .then_some((resolved_key, known_len, is_goose))
+        };
+        let mut initial_footers: Vec<(String, Option<u64>, bool)> = Vec::new();
         let mut any_surviving_data = false;
 
         for parsed in &cached_data_manifests {
@@ -1208,16 +1241,7 @@ impl IcebergTableSource {
                 }
                 any_surviving_data = true;
                 if include_footers {
-                    let resolved_key = resolve_iceberg_location(
-                        &self.table_dir,
-                        Some(&self.table_location),
-                        &tracked.file.file_path,
-                    );
-                    let known_len = (tracked.file.file_size_in_bytes > 0)
-                        .then_some(tracked.file.file_size_in_bytes as u64);
-                    if queued_footers.lock().insert(resolved_key.clone()) {
-                        initial_footers.push((resolved_key, known_len));
-                    }
+                    initial_footers.extend(footer_of(tracked));
                 }
             }
         }
@@ -1242,12 +1266,31 @@ impl IcebergTableSource {
                     resolved_key: String,
                     known_len: Option<u64>,
                 },
+                GooseTail {
+                    resolved_key: String,
+                    len: u64,
+                },
             }
 
             enum StageRaw {
                 Manifest(bytes::Bytes),
                 Footer(RawParquetFooter),
+                GooseTail(bytes::Bytes),
             }
+
+            // A `.goose` catalog prefetch needs the manifest length to place its tail read;
+            // without one, planning opens the file lazily.
+            let footer_job =
+                |(resolved_key, known_len, is_goose): (String, Option<u64>, bool)| match (
+                    is_goose, known_len,
+                ) {
+                    (false, _) => Some(StageJob::Footer {
+                        resolved_key,
+                        known_len,
+                    }),
+                    (true, Some(len)) => Some(StageJob::GooseTail { resolved_key, len }),
+                    (true, None) => None,
+                };
 
             let pending_delete_manifests: parking_lot::Mutex<Vec<(usize, String, Option<usize>)>> =
                 parking_lot::Mutex::new(if any_surviving_data {
@@ -1275,13 +1318,8 @@ impl IcebergTableSource {
                     },
                 ));
             }
-            let initial_low: Vec<StageJob> = initial_footers
-                .into_iter()
-                .map(|(resolved_key, known_len)| StageJob::Footer {
-                    resolved_key,
-                    known_len,
-                })
-                .collect();
+            let initial_low: Vec<StageJob> =
+                initial_footers.into_iter().filter_map(footer_job).collect();
 
             if initial_high.len() + initial_low.len() <= 1 && initial_high.is_empty() {
                 return Ok(());
@@ -1336,6 +1374,18 @@ impl IcebergTableSource {
                                     .await?;
                                 Ok(StageRaw::Footer(raw))
                             }
+                            StageJob::GooseTail { resolved_key, len } => {
+                                let (start, size) =
+                                    crate::goose_db::GooseDb::remote_tail_range(*len);
+                                let tail = io
+                                    .read(
+                                        store.as_ref(),
+                                        size as u64,
+                                        store.get_range(resolved_key, start, size),
+                                    )
+                                    .await?;
+                                Ok(StageRaw::GooseTail(tail))
+                            }
                         }
                     })
                 },
@@ -1365,18 +1415,8 @@ impl IcebergTableSource {
                                 }
                                 manifest_had_surviving = true;
                                 if include_footers {
-                                    let resolved_key = resolve_iceberg_location(
-                                        &self.table_dir,
-                                        Some(&self.table_location),
-                                        &tracked.file.file_path,
-                                    );
-                                    let known_len = (tracked.file.file_size_in_bytes > 0)
-                                        .then_some(tracked.file.file_size_in_bytes as u64);
-                                    if queued_footers.lock().insert(resolved_key.clone()) {
-                                        enqueue_low(StageJob::Footer {
-                                            resolved_key,
-                                            known_len,
-                                        });
+                                    if let Some(job) = footer_of(tracked).and_then(footer_job) {
+                                        enqueue_low(job);
                                     }
                                 }
                             }
@@ -1412,6 +1452,17 @@ impl IcebergTableSource {
                             local: None,
                         });
                         let _ = self.store_cached_footer(resolved_key, footer);
+                        Ok(())
+                    }
+                    (StageJob::GooseTail { resolved_key, len }, StageRaw::GooseTail(tail)) => {
+                        let db = crate::goose_db::GooseDb::inspect_remote_with_len(
+                            &resolved_key,
+                            Arc::clone(store),
+                            len,
+                            Some(tail),
+                        )?;
+                        let file = Arc::new(GooseDataFile::open(&db, &self.object_store_opts)?);
+                        let _ = self.store_goose_file(resolved_key, file);
                         Ok(())
                     }
                     _ => unreachable!("mismatched staged job and raw payload"),
@@ -1477,14 +1528,7 @@ impl IcebergTableSource {
                         if self.is_data_file_pruned(tracked, zone_filters) {
                             continue;
                         }
-                        let resolved_key = resolve_iceberg_location(
-                            &self.table_dir,
-                            Some(&self.table_location),
-                            &tracked.file.file_path,
-                        );
-                        if queued_footers.lock().insert(resolved_key.clone()) {
-                            local_footers.push((resolved_key, None));
-                        }
+                        local_footers.extend(footer_of(tracked));
                     }
                 }
             }
@@ -1513,10 +1557,16 @@ impl IcebergTableSource {
                                     break;
                                 }
                                 let pos = next.fetch_add(1, Ordering::Relaxed);
-                                let Some((resolved_key, _)) = items.get(pos) else {
+                                let Some((resolved_key, known_len, is_goose)) = items.get(pos)
+                                else {
                                     break;
                                 };
-                                if let Err(err) = self.load_footer_cached(resolved_key, None) {
+                                let loaded = if *is_goose {
+                                    self.load_goose_cached(resolved_key, *known_len).map(|_| ())
+                                } else {
+                                    self.load_footer_cached(resolved_key, None).map(|_| ())
+                                };
+                                if let Err(err) = loaded {
                                     let mut slot = first_err.lock();
                                     if slot.is_none() {
                                         *slot = Some(err);
@@ -1809,6 +1859,20 @@ impl TableSource for IcebergTableSource {
         if self.store.is_some() {
             crate::parquet_reader::arm_parquet_prefetch(morsels);
         }
+        for morsel in morsels {
+            if let Some(goose) = morsel.downcast_custom::<IcebergGooseMorsel>() {
+                goose
+                    .file
+                    .source
+                    .arm_morsels(std::slice::from_ref(&goose.inner));
+            }
+        }
+    }
+
+    fn release_morsel(&self, morsel: &IoMorsel) {
+        if let Some(goose) = morsel.downcast_custom::<IcebergGooseMorsel>() {
+            goose.file.source.release_morsel(&goose.inner);
+        }
     }
 
     fn prefers_cache_affinity(&self) -> bool {
@@ -2086,6 +2150,7 @@ impl TableSource for IcebergTableSource {
         enum PendingIcebergMorsel {
             Parquet(ParquetMorsel, Option<Arc<PageScanPlan>>),
             Adapted(Box<IcebergAdaptedMorsel>),
+            Ready(IoMorsel),
         }
         let mut raw_morsels: Vec<PendingIcebergMorsel> = Vec::new();
         let mut stats = ScanPlanStats {
@@ -2152,6 +2217,16 @@ impl TableSource for IcebergTableSource {
             .then(|| crate::table_source::AdaptiveFilterFeedback::new(self.schema.len()));
         let full_schema_arc = Arc::new(self.schema.clone());
         let proj_arc: Option<Arc<[usize]>> = proj_opt.as_deref().map(Arc::from);
+        let goose_request = GooseScanRequest {
+            projection,
+            proj_indices: &proj_indices,
+            filters,
+            runtime_filters,
+            zone_filters: &zone_filters,
+            rf_arc: &rf_arc,
+            morsel_size: m_size,
+            drivers,
+        };
 
         // Phase 4: Plan row-group morsels using cached Parquet footers.
         for SurvivingDataEntry {
@@ -2171,6 +2246,22 @@ impl TableSource for IcebergTableSource {
 
             let delete_positions = pos_deletes.get(&file_key).cloned();
             let raw_eq_deletes = eq_deletes_map.get(&file_key);
+            if IcebergDataFormat::of_manifest(&df.file_format) == Some(IcebergDataFormat::Goose) {
+                let morsels = self.plan_goose_data_file(
+                    &goose_request,
+                    &resolved_key,
+                    tracked,
+                    lineage,
+                    delete_positions,
+                    raw_eq_deletes,
+                    &mut stats,
+                )?;
+                for morsel in morsels {
+                    morsel_slot_ids.push(None);
+                    raw_morsels.push(PendingIcebergMorsel::Ready(morsel));
+                }
+                continue;
+            }
             // The manifest states the data file's length, so the footer range read
             // needs no size probe. A zero means the writer did not record it.
             let known_len = (df.file_size_in_bytes > 0).then_some(df.file_size_in_bytes as u64);
@@ -2454,6 +2545,7 @@ impl TableSource for IcebergTableSource {
                     crate::parquet_reader::indexed_morsel(pm, pages)
                 }
                 PendingIcebergMorsel::Adapted(am) => IoMorsel::custom(*am),
+                PendingIcebergMorsel::Ready(morsel) => morsel,
             })
             .collect();
         Ok((morsels, stats))
@@ -2473,6 +2565,16 @@ impl TableSource for IcebergTableSource {
         batch_size: usize,
         max_window_bytes: usize,
     ) -> exn::Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, IoError> {
+        if let Some(goose) = morsel.downcast_custom::<IcebergGooseMorsel>() {
+            if goose.adapt.is_some() {
+                return Ok(None);
+            }
+            return goose.file.source.open_morsel_cursor(
+                &goose.inner,
+                batch_size,
+                max_window_bytes,
+            );
+        }
         if morsel.downcast_custom::<IcebergAdaptedMorsel>().is_some() {
             return Ok(None);
         }
@@ -2494,6 +2596,9 @@ impl TableSource for IcebergTableSource {
     ) -> exn::Result<(), IoError> {
         if let Some(adapted) = morsel.downcast_custom::<IcebergAdaptedMorsel>() {
             return stream_adapted_iceberg_morsel(adapted, batch_size, max_window_bytes, on_batch);
+        }
+        if let Some(goose) = morsel.downcast_custom::<IcebergGooseMorsel>() {
+            return goose_file::stream_goose_morsel(goose, batch_size, max_window_bytes, on_batch);
         }
         crate::parquet_reader::stream_parquet_or_hive(
             morsel,
