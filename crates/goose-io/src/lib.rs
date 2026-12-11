@@ -48,6 +48,7 @@ pub mod iceberg;
 mod io_channel;
 pub mod io_scheduler;
 mod local_io;
+mod local_scan;
 mod location;
 pub mod memory;
 pub mod mounts;

@@ -17,6 +17,7 @@ mod evolution;
 mod goose_file;
 #[cfg(test)]
 mod goose_tests;
+mod local_prefetch;
 mod morsel;
 mod partition;
 mod statistics;
@@ -78,6 +79,7 @@ use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::local_scan::LocalUringDriver;
 use crate::object_store::decode_parquet_footer_metadata;
 use crate::object_store::fetch_parquet_footer_bytes;
 use crate::object_store::load_parquet_metadata_and_tail_with_len;
@@ -2272,7 +2274,7 @@ impl TableSource for IcebergTableSource {
         crate::table_source::collect_morsel(self, morsel, batch_size)
     }
 
-    /// Local `.goose` data files opened by planning share one set of driver rings.
+    /// Local Parquet and `.goose` data files opened by planning share one set of driver rings.
     fn create_local_prefetchers(
         &self,
         num_drivers: usize,
@@ -2280,22 +2282,25 @@ impl TableSource for IcebergTableSource {
         if self.store.is_some() {
             return Vec::new();
         }
-        let files: Vec<Arc<GooseDataFile>> = self
+        let footers: Vec<Arc<CachedIcebergFooter>> =
+            self.footer_cache.read().values().cloned().collect();
+        let goose_files: Vec<Arc<GooseDataFile>> = self
             .goose_cache
             .read()
             .live()
             .map(|(_, file)| file)
             .collect();
-        crate::goose_db::GooseTableSource::create_shared_local_prefetchers(
-            files.iter().map(|file| file.source.as_ref()),
-            num_drivers,
-        )
-        .into_iter()
-        .map(|stored| {
-            Box::new(goose_file::IcebergGooseLocalPrefetcher { stored })
-                as Box<dyn goose_vector::LocalScanPrefetcher>
-        })
-        .collect()
+        let local_files = footers
+            .iter()
+            .filter_map(|footer| footer.local.as_ref().map(|(pread, _)| pread))
+            .chain(goose_files.iter().filter_map(|f| f.source.local_file()));
+        LocalUringDriver::acquire_for_files(local_files, num_drivers)
+            .into_iter()
+            .map(|driver| {
+                Box::new(local_prefetch::IcebergLocalPrefetcher { driver })
+                    as Box<dyn goose_vector::LocalScanPrefetcher>
+            })
+            .collect()
     }
 
     fn open_morsel_cursor(

@@ -93,6 +93,16 @@ const MAX_URING_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 /// Minimum file size for `Auto` mode to consider `O_DIRECT` (keeps small dimension tables cached).
 pub(crate) const DIRECT_MIN_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Whether an `io_uring_setup` failure with OS error `errno` holds for the life of the process.
+///
+/// A kernel without `io_uring` (`ENOSYS`) and a sandbox or sysctl policy that denies it (`EPERM`,
+/// `EACCES`) never change while the process runs. Locked-memory or descriptor pressure (`ENOMEM`,
+/// `EMFILE`, `ENFILE`) can clear, so those fail only the current checkout.
+#[cfg(target_os = "linux")]
+fn is_permanent_uring_unavailable_errno(errno: i32) -> bool {
+    matches!(errno, libc::ENOSYS | libc::EPERM | libc::EACCES)
+}
+
 /// Coalesces nearby column ranges into contiguous spans while respecting the span cap.
 #[cfg(any(target_os = "linux", test))]
 fn coalesce_column_ranges(
@@ -152,6 +162,8 @@ mod imp {
     use std::io;
     use std::os::fd::AsRawFd;
     use std::ptr::NonNull;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use std::sync::OnceLock;
     use std::time::Duration;
@@ -164,6 +176,7 @@ mod imp {
     use parking_lot::Mutex;
 
     use super::coalesce_column_ranges;
+    use super::is_permanent_uring_unavailable_errno;
     use super::CoalescedSpan;
     use super::ColumnRangeReq;
     use super::LocalIoMode;
@@ -181,8 +194,16 @@ mod imp {
     const MAX_POOLED_ALIGNED_BYTES: usize = 16 * 1024 * 1024;
     const CANCEL_USER_DATA: u64 = u64::MAX;
 
-    static URING_AVAILABLE: OnceLock<bool> = OnceLock::new();
+    /// Set once `io_uring` is known to be permanently unusable in this process, so later
+    /// checkouts return `None` without issuing another failing `io_uring_setup`.
+    static URING_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
     static RING_POOL: OnceLock<Mutex<Vec<LocalUring>>> = OnceLock::new();
+
+    /// Whether an earlier `io_uring_setup` or opcode probe proved `io_uring` unusable for the
+    /// rest of the process. Local scans then read through `PreadFile`.
+    pub(crate) fn uring_unavailable() -> bool {
+        URING_UNAVAILABLE.load(Ordering::Relaxed)
+    }
 
     fn ring_pool() -> &'static Mutex<Vec<LocalUring>> {
         RING_POOL.get_or_init(|| Mutex::new(Vec::new()))
@@ -603,10 +624,8 @@ mod imp {
             if mode == LocalIoMode::Pread {
                 return None;
             }
-            if let Some(&avail) = URING_AVAILABLE.get() {
-                if !avail {
-                    return None;
-                }
+            if uring_unavailable() {
+                return None;
             }
             match IoUring::new(RING_ENTRIES) {
                 Ok(ring) => {
@@ -615,13 +634,12 @@ mod imp {
                         && probe.is_supported(opcode::Read::CODE)
                         && probe.is_supported(opcode::AsyncCancel::CODE);
                     if !supported {
-                        let _ = URING_AVAILABLE.set(false);
+                        URING_UNAVAILABLE.store(true, Ordering::Relaxed);
                         log::debug!(
                             "io_uring lacks Read/AsyncCancel opcode support; falling back to PreadFile"
                         );
                         return None;
                     }
-                    let _ = URING_AVAILABLE.set(true);
                     let slots = (0..RING_ENTRIES as usize)
                         .map(|_| SlotEntry {
                             generation: 1,
@@ -643,11 +661,11 @@ mod imp {
                     // Only permanent capability/policy denials disable io_uring process-wide.
                     // Transient `ENOMEM` (e.g. `RLIMIT_MEMLOCK` pressure under high concurrency)
                     // falls back to `PreadFile` for this acquisition without poisoning later ones.
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
-                    ) {
-                        let _ = URING_AVAILABLE.set(false);
+                    if err
+                        .raw_os_error()
+                        .is_some_and(is_permanent_uring_unavailable_errno)
+                    {
+                        URING_UNAVAILABLE.store(true, Ordering::Relaxed);
                     }
                     log::debug!("io_uring unavailable ({err}); falling back to PreadFile");
                     None
@@ -1602,6 +1620,11 @@ mod imp {
     pub(crate) struct UringBatchHandle;
     pub(crate) struct PooledUring;
 
+    /// `io_uring` is Linux-only, so local scans always read through `PreadFile`.
+    pub(crate) fn uring_unavailable() -> bool {
+        true
+    }
+
     impl PooledUring {
         pub(crate) fn acquire_with_mode_and_cache(
             _mode: LocalIoMode,
@@ -1646,6 +1669,7 @@ mod imp {
     }
 }
 
+pub(crate) use imp::uring_unavailable;
 pub(crate) use imp::PooledUring;
 pub(crate) use imp::ScanStrategyCache;
 pub(crate) use imp::UringBatchHandle;
@@ -1692,6 +1716,22 @@ mod tests {
         assert_eq!(spans[1].start, 100_000);
         assert_eq!(spans[1].len, 200);
         assert_eq!(spans[1].slices, vec![(3, 0, 200)]);
+    }
+
+    /// Kernel and policy denials disable `io_uring` for the process; resource pressure only
+    /// fails the current checkout.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn permanent_uring_errors_are_kernel_and_policy_denials() {
+        for errno in [libc::ENOSYS, libc::EPERM, libc::EACCES] {
+            assert!(is_permanent_uring_unavailable_errno(errno), "errno {errno}");
+        }
+        for errno in [libc::ENOMEM, libc::EMFILE, libc::ENFILE, libc::EINTR] {
+            assert!(
+                !is_permanent_uring_unavailable_errno(errno),
+                "errno {errno}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
