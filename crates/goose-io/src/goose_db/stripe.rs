@@ -224,20 +224,62 @@ impl BlockSpan {
     }
 }
 
+/// Threads encoding stripe columns across the process. Concurrent writers, such as the drivers
+/// of one sink, share the host's parallelism instead of each spawning a thread per core.
+static ACTIVE_STRIPE_ENCODE_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Encoder threads a stripe write holds from a shared count until it is dropped, including
+/// during a panic.
+struct EncodeThreads<'a> {
+    active: &'a AtomicUsize,
+    count: usize,
+}
+
+impl<'a> EncodeThreads<'a> {
+    /// Takes up to `want` threads while at most `budget` are active. A writer that would get
+    /// fewer than two takes none and encodes on its own thread.
+    fn acquire(active: &'a AtomicUsize, budget: usize, want: usize) -> Self {
+        let mut current = active.load(Ordering::Acquire);
+        loop {
+            let count = want.min(budget.saturating_sub(current));
+            if count < 2 {
+                return Self { active, count: 0 };
+            }
+            match active.compare_exchange_weak(
+                current,
+                current + count,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Self { active, count },
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for EncodeThreads<'_> {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            self.active.fetch_sub(self.count, Ordering::AcqRel);
+        }
+    }
+}
+
 pub(super) fn write_stripe(
     out: &mut (impl Seek + Write),
     schema: &Schema,
     batch: &RowVector,
     options: &StripeOptions,
 ) -> Result<(StripeMeta, Vec<Option<TableHll>>), IoError> {
-    let threads = if batch.num_rows >= MIN_PARALLEL_ENCODE_ROWS && schema.len() >= 2 {
-        GlobalContext::current()
-            .available_parallelism()
-            .min(schema.len())
+    let budget = GlobalContext::current().available_parallelism();
+    let want = if batch.num_rows >= MIN_PARALLEL_ENCODE_ROWS && schema.len() >= 2 {
+        budget.min(schema.len())
     } else {
-        1
+        0
     };
-    write_stripe_with_threads(out, schema, batch, options, threads)
+    let threads = EncodeThreads::acquire(&ACTIVE_STRIPE_ENCODE_THREADS, budget, want);
+    write_stripe_with_threads(out, schema, batch, options, threads.count.max(1))
 }
 
 /// Writes one stripe: its column chunks in column order, then a region holding the chunks'
@@ -679,5 +721,60 @@ impl StripeWriter {
             self.widths.fill(ColumnSize::default());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::sync::Barrier;
+
+    use super::EncodeThreads;
+
+    #[test]
+    fn concurrent_stripe_writers_share_one_encoder_budget() {
+        const BUDGET: usize = 8;
+        const WRITERS: usize = 16;
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let held = Barrier::new(WRITERS);
+        let counts = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let threads = EncodeThreads::acquire(&active, BUDGET, 3);
+                        peak.fetch_max(active.load(Ordering::Acquire), Ordering::AcqRel);
+                        // Every writer holds its threads at once.
+                        held.wait();
+                        threads.count
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|writer| writer.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(peak.load(Ordering::Acquire) <= BUDGET);
+        // Two writers get three threads, a third gets the remaining two, and the rest encode
+        // on their own threads.
+        let mut counts = counts;
+        counts.sort_unstable();
+        assert_eq!(counts[WRITERS - 3..], [2, 3, 3]);
+        assert!(counts[..WRITERS - 3].iter().all(|&count| count == 0));
+        assert_eq!(active.load(Ordering::Acquire), 0);
+
+        // A lone writer gets every thread it wants, and a panic returns them.
+        let lone = EncodeThreads::acquire(&active, BUDGET, BUDGET);
+        assert_eq!(lone.count, BUDGET);
+        assert_eq!(EncodeThreads::acquire(&active, BUDGET, BUDGET).count, 0);
+        drop(lone);
+        let unwound = std::panic::catch_unwind(|| {
+            let _threads = EncodeThreads::acquire(&active, BUDGET, BUDGET);
+            panic!("encode failed");
+        });
+        assert!(unwound.is_err());
+        assert_eq!(active.load(Ordering::Acquire), 0);
     }
 }

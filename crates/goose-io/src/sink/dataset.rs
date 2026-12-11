@@ -91,9 +91,16 @@ fn validate_existing(
         )));
     }
     if parquet && config.write_mode == SinkWriteMode::Append {
+        // The parts of a dataset share one layout, so one footer checks it. Opening every
+        // part would read one footer per existing file.
+        let sample = keys
+            .iter()
+            .max()
+            .expect("existing keys are not empty")
+            .clone();
         let source = ParquetTableSource::open_locations(
             "sink_append",
-            keys.to_vec(),
+            vec![sample],
             config.credentials.clone(),
         )?;
         if !source.schema().same_layout(schema) {

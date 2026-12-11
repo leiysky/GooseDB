@@ -325,16 +325,47 @@ pub(super) fn remote_single_file_staging_prefix(
     ))
 }
 
-pub(super) fn delete_remote_if_present(
+/// Deletes a remote sink keeps in flight at once.
+const REMOTE_DELETE_CONCURRENCY: usize = 64;
+
+/// Deletes `keys` concurrently, `REMOTE_DELETE_CONCURRENCY` at a time, treating a missing
+/// object as deleted. Best-effort `cleanup` uses the cleanup deadline for each batch and
+/// continues past failures. Otherwise the first failure is returned once its batch settles.
+pub(super) fn delete_remote_objects(
     store: &OpenDalObjectStore,
-    key: &str,
+    keys: &[String],
+    cleanup: bool,
 ) -> exn::Result<(), IoError> {
-    let st = store.clone();
-    let k = key.to_owned();
-    match crate::run_io(async move { st.delete_object(&k).await }) {
-        Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Ok(()),
-        result => result,
+    for batch in keys.chunks(REMOTE_DELETE_CONCURRENCY) {
+        let st = store.clone();
+        let batch = batch.to_vec();
+        let deletes = async move {
+            let deletes = batch
+                .iter()
+                .map(|key| -> crate::BoxFuture<'_, exn::Result<_, IoError>> {
+                    let st = &st;
+                    Box::pin(async move {
+                        Ok(match st.delete_object(key).await {
+                            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Ok(()),
+                            result => result,
+                        })
+                    })
+                })
+                .collect();
+            crate::object_store::JoinAllResults::new(deletes).await
+        };
+        let results = if cleanup {
+            crate::object_store::run_cleanup_io(deletes)
+        } else {
+            crate::run_io(deletes)
+        };
+        let first_error =
+            results.and_then(|results| results.into_iter().collect::<exn::Result<(), _>>());
+        if !cleanup {
+            first_error?;
+        }
     }
+    Ok(())
 }
 
 pub(super) fn publish_remote_single_file(
@@ -1142,12 +1173,12 @@ pub(super) fn commit_remote_dataset_files(
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        for old_key in ctx.existing_keys {
-            if !new_set.contains(&old_key) {
-                delete_remote_if_present(ctx.store, &old_key)
-                    .map_err(IoError::after_sink_publication)?;
-            }
-        }
+        let stale: Vec<String> = ctx
+            .existing_keys
+            .into_iter()
+            .filter(|old_key| !new_set.contains(old_key))
+            .collect();
+        delete_remote_objects(ctx.store, &stale, false).map_err(IoError::after_sink_publication)?;
     }
 
     Ok(SinkCommitSummary {

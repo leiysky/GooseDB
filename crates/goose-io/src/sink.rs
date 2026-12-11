@@ -50,6 +50,7 @@ use hive::format_hive_relative_path;
 use hive::scalar_to_partition_string;
 use hive::staged_files_to_iceberg;
 pub use lock::cleanup_staging_dir;
+use lock::delete_remote_objects;
 use lock::dir_is_empty;
 pub(crate) use lock::ensure_directories;
 pub(crate) use lock::lock_sink_target;
@@ -809,28 +810,27 @@ fn sweep_uncommitted_remote_run_objects(
     else {
         return;
     };
-    for entry in entries {
-        if !entry.is_dir
-            && entry.uri.strip_prefix(&key_prefix).is_some_and(|key| {
-                !check_part_name
-                    || key
-                        .rsplit('/')
-                        .next()
-                        .is_some_and(|name| matches_sink_run_part(name, &part_prefix))
-            })
-            && !committed_uris.contains(&entry.uri)
-            && config
-                .credentials
-                .location_policy()
-                .check_write_path(&entry.uri)
-                .is_ok()
-        {
-            let st = store.clone();
-            let uri = entry.uri;
-            let _ =
-                crate::object_store::run_cleanup_io(async move { st.delete_object(&uri).await });
-        }
-    }
+    let uncommitted: Vec<String> = entries
+        .into_iter()
+        .filter(|entry| {
+            !entry.is_dir
+                && entry.uri.strip_prefix(&key_prefix).is_some_and(|key| {
+                    !check_part_name
+                        || key
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|name| matches_sink_run_part(name, &part_prefix))
+                })
+                && !committed_uris.contains(&entry.uri)
+                && config
+                    .credentials
+                    .location_policy()
+                    .check_write_path(&entry.uri)
+                    .is_ok()
+        })
+        .map(|entry| entry.uri)
+        .collect();
+    let _ = delete_remote_objects(&store, &uncommitted, true);
 }
 
 fn matches_sink_run_part(name: &str, part_prefix: &str) -> bool {
@@ -1138,15 +1138,65 @@ pub struct DriverSinkWriter {
     total_bytes: u64,
 }
 
+/// Most Iceberg write layouts a process keeps for the drivers of running sinks.
+const SHARED_ICEBERG_WRITE_LAYOUTS: usize = 64;
+
+/// What determines the Iceberg write layout the drivers of one sink run resolve.
+#[derive(PartialEq, Eq)]
+struct IcebergLayoutKey {
+    run_id: String,
+    target: String,
+    write_mode: SinkWriteMode,
+    requested: Option<IcebergDataFormat>,
+    schema: Schema,
+}
+
+type IcebergWriteLayout = (Vec<i32>, IcebergDataFormat);
+type IcebergLayoutSlot = Arc<parking_lot::Mutex<Option<IcebergWriteLayout>>>;
+
+/// Layouts resolved for recent sink runs, oldest first. Every driver of a run opens a writer,
+/// and without sharing each one would list and read the table metadata again.
+static ICEBERG_WRITE_LAYOUTS: parking_lot::Mutex<
+    std::collections::VecDeque<(IcebergLayoutKey, IcebergLayoutSlot)>,
+> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+/// Resolves the layout for `key` once per sink run. Concurrent drivers of the run wait for the
+/// first resolution, and a failed one is retried by the next driver. A writer without a
+/// shared run ID resolves its own layout.
+fn shared_iceberg_write_layout(
+    key: Option<IcebergLayoutKey>,
+    resolve: impl FnOnce() -> exn::Result<IcebergWriteLayout, IoError>,
+) -> exn::Result<IcebergWriteLayout, IoError> {
+    let Some(key) = key.filter(|key| !key.run_id.is_empty()) else {
+        return resolve();
+    };
+    let slot = {
+        let mut layouts = ICEBERG_WRITE_LAYOUTS.lock();
+        match layouts.iter().find(|(candidate, _)| *candidate == key) {
+            Some((_, slot)) => Arc::clone(slot),
+            None => {
+                if layouts.len() >= SHARED_ICEBERG_WRITE_LAYOUTS {
+                    layouts.pop_front();
+                }
+                let slot = IcebergLayoutSlot::default();
+                layouts.push_back((key, Arc::clone(&slot)));
+                slot
+            }
+        }
+    };
+    let mut layout = slot.lock();
+    if let Some(layout) = layout.as_ref() {
+        return Ok(layout.clone());
+    }
+    let resolved = resolve()?;
+    *layout = Some(resolved.clone());
+    Ok(resolved)
+}
+
 impl Drop for DriverSinkWriter {
     fn drop(&mut self) {
         if let Some(store) = &self.remote_store {
-            for uri in self.remote_uploaded_uris.drain(..).rev() {
-                let st = Arc::clone(store);
-                let _ = crate::object_store::run_cleanup_io(
-                    async move { st.delete_object(&uri).await },
-                );
-            }
+            let _ = delete_remote_objects(store, &self.remote_uploaded_uris, true);
         }
     }
 }
@@ -1193,13 +1243,13 @@ impl DriverSinkWriter {
 
         let staging_dir = staging_dir.as_ref().to_path_buf();
         validate_staging_dir_location(&target_loc, &staging_dir)?;
-        let run_id = staging_dir
+        let shared_run_id = staging_dir
             .file_name()
             .and_then(|n| n.to_str())
             .and_then(|n| n.strip_prefix(STAGING_DIR_PREFIX))
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .unwrap_or_else(new_run_id);
+            .map(|s| s.to_string());
+        let run_id = shared_run_id.clone().unwrap_or_else(new_run_id);
 
         let remote_store = if is_remote_uri(&target_loc) {
             Some(Arc::new(OpenDalObjectStore::from_uri(
@@ -1212,14 +1262,24 @@ impl DriverSinkWriter {
 
         let (iceberg_field_ids, iceberg_data_format) =
             if config.format == SinkFormat::Iceberg && custom_driver.is_none() {
-                let (ids, format) = resolve_iceberg_write_layout_location(
-                    &target_loc,
-                    &schema,
-                    config.write_mode,
-                    &config.credentials,
-                    config.iceberg_catalog.as_ref().map(|v| &v.0),
-                    config.requested_iceberg_data_format()?,
-                )?;
+                let requested = config.requested_iceberg_data_format()?;
+                let key = shared_run_id.map(|run_id| IcebergLayoutKey {
+                    run_id,
+                    target: target_loc.clone(),
+                    write_mode: config.write_mode,
+                    requested,
+                    schema: schema.clone(),
+                });
+                let (ids, format) = shared_iceberg_write_layout(key, || {
+                    resolve_iceberg_write_layout_location(
+                        &target_loc,
+                        &schema,
+                        config.write_mode,
+                        &config.credentials,
+                        config.iceberg_catalog.as_ref().map(|v| &v.0),
+                        requested,
+                    )
+                })?;
                 (Some(ids), format)
             } else {
                 (None, IcebergDataFormat::Parquet)
@@ -2552,5 +2612,65 @@ mod goose_memory_tests {
 
         let summary = commit_sink(&config, &schema, vec![outcome]).unwrap();
         assert_eq!(summary.rows_written, 2 * 8_192);
+    }
+}
+
+#[cfg(test)]
+mod iceberg_layout_tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::sync::Barrier;
+
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+
+    use super::shared_iceberg_write_layout;
+    use super::IcebergLayoutKey;
+    use crate::error::IoError;
+    use crate::iceberg::metadata::IcebergDataFormat;
+    use crate::new_run_id;
+    use crate::sink::SinkWriteMode;
+
+    fn key(run_id: &str) -> Option<IcebergLayoutKey> {
+        Some(IcebergLayoutKey {
+            run_id: run_id.to_owned(),
+            target: "s3://fixture/table".to_owned(),
+            write_mode: SinkWriteMode::Append,
+            requested: None,
+            schema: Schema::new(vec![Field::new("id", DataType::Int64, false)]),
+        })
+    }
+
+    #[test]
+    fn drivers_of_one_run_resolve_the_iceberg_layout_once() {
+        const DRIVERS: usize = 16;
+        let run_id = new_run_id();
+        let resolutions = AtomicUsize::new(0);
+        let start = Barrier::new(DRIVERS);
+        let resolve = || {
+            resolutions.fetch_add(1, Ordering::Relaxed);
+            Ok((vec![1], IcebergDataFormat::Goose))
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..DRIVERS {
+                scope.spawn(|| {
+                    start.wait();
+                    let layout = shared_iceberg_write_layout(key(&run_id), resolve).unwrap();
+                    assert_eq!(layout, (vec![1], IcebergDataFormat::Goose));
+                });
+            }
+        });
+        assert_eq!(resolutions.load(Ordering::Relaxed), 1);
+
+        // A failed resolution is retried, and a writer without a run ID resolves its own.
+        let failing = new_run_id();
+        let fail = || Err(IoError::transport("fixture metadata unavailable").into());
+        assert!(shared_iceberg_write_layout(key(&failing), fail).is_err());
+        shared_iceberg_write_layout(key(&failing), resolve).unwrap();
+        shared_iceberg_write_layout(key(&failing), resolve).unwrap();
+        shared_iceberg_write_layout(None, resolve).unwrap();
+        shared_iceberg_write_layout(key(""), resolve).unwrap();
+        assert_eq!(resolutions.load(Ordering::Relaxed), 4);
     }
 }
