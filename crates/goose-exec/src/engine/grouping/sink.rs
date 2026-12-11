@@ -187,7 +187,10 @@ impl AggregateSink {
                 {
                     driver.spill_groups(None)?;
                 }
-                Ok(())
+                match &driver.spill {
+                    Some(spill) => spill.flush_staged(),
+                    None => Ok(()),
+                }
             }
         }
     }

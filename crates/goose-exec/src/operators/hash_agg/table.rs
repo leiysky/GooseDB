@@ -936,8 +936,8 @@ pub(crate) trait GroupKeyStore: Send + Sync + Sized {
     // reconstruct it from the stored value when merging or resizing the table.
     const CACHE_HASH: bool = true;
     const TAG_SLOTS: bool = false;
-    /// Derive the probe start and slot tag from [`slot_hash`]. Packed composite
-    /// keys probe [`AggHashTable::slots`] with the raw group hash directly.
+    /// Derive the probe start and slot tag from [`slot_hash`], so keys sharing
+    /// exchange-bucket low bits or radix-partition high bits still spread out.
     const MIX_SLOTS: bool = true;
     /// Verify a hash match while counting new groups before a slot replacement.
     fn equals_input(&self, group: usize, columns: &[Arc<Vector>], row: usize) -> bool;

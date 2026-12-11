@@ -356,6 +356,7 @@ impl StagedSpillPartition {
     ) -> exn::Result<(), ExecError> {
         let bytes = rows.approx_memory_bytes();
         let charged = !direct
+            && self.has_staging_headroom(bytes)
             && match self.reservation.try_grow(bytes) {
                 Ok(()) => true,
                 Err(err) if err.code == ErrorCode::MemoryLimitExceeded => false,
@@ -371,6 +372,17 @@ impl StagedSpillPartition {
             }
         }
         self.flush(write)
+    }
+
+    /// Staging is opportunistic: it only borrows memory while the query pool
+    /// stays at most a quarter full, so coalescing never crowds out the operators'
+    /// own state or the pipeline's output batches.
+    fn has_staging_headroom(&self, bytes: usize) -> bool {
+        self.reservation.pool().is_none_or(|pool| {
+            !pool.is_bounded()
+                || pool.available_bytes().saturating_sub(bytes)
+                    >= pool.limit_bytes() - pool.limit_bytes() / 4
+        })
     }
 
     /// Writes the staged rows as one frame and releases their charge.
