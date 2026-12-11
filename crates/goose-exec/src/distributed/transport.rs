@@ -3066,7 +3066,7 @@ mod tests {
             100
         ));
         assert_eq!(idle.len(), MAX_IDLE_PER_PEER + 1);
-        let later = start + IDLE_CONNECTION_TTL;
+        let later = start + IDLE_CONNECTION_TTL + Duration::from_millis(1);
         assert!(retain_idle(
             &mut idle,
             "cold:1",
@@ -3090,13 +3090,13 @@ mod tests {
         pinned.try_resize(process_pool.limit_bytes()).unwrap();
 
         let payload = vec![7u8; MAX_SPLIT_FRAME_BYTES + 1024];
-        let reply_msg = WireMessage::CommittedChunk {
-            bytes: super::super::protocol::ChunkPayload::from(payload.clone()),
-        };
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let server = std::thread::spawn(move || {
-            for _ in 0..2 {
+        let serve_once = |payload: Vec<u8>| {
+            let reply_msg = WireMessage::CommittedChunk {
+                bytes: super::super::protocol::ChunkPayload::from(payload),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let handle = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut tc = TimeoutCache::default();
                 let req = tc
@@ -3104,21 +3104,26 @@ mod tests {
                     .unwrap();
                 assert!(matches!(req, WireMessage::Ping { .. }));
                 tc.write_frame(&mut stream, &reply_msg).unwrap();
-            }
-        });
+            });
+            (addr, handle)
+        };
 
+        let (addr1, server1) = serve_once(payload.clone());
         let query_pool = crate::MemoryPool::new(4 * MAX_FRAME_BYTES);
-        let got = send_rpc_typed_in_pool(&addr, &WireMessage::ping(), &query_pool).unwrap();
+        let got = send_rpc_typed_in_pool(&addr1, &WireMessage::ping(), &query_pool).unwrap();
         assert!(
             matches!(got, WireMessage::CommittedChunk { bytes } if bytes.len() == payload.len())
         );
         assert_eq!(query_pool.reserved_bytes(), 0);
+        server1.join().unwrap();
 
-        // Without the query pool, the same bulk reply is refused because process_pool is full.
-        let err = send_rpc_typed(&addr, &WireMessage::ping()).unwrap_err();
+        // Use a fresh endpoint so the pooled keep-alive socket from `addr1` cannot race
+        // server-side close (`ErrorCode::Transport`) before reading the oversized reply.
+        let (addr2, server2) = serve_once(payload);
+        let err = send_rpc_typed(&addr2, &WireMessage::ping()).unwrap_err();
         assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
         drop(pinned);
-        server.join().unwrap();
+        server2.join().unwrap();
     }
 
     #[test]
