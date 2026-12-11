@@ -73,11 +73,11 @@ pub(super) fn physical_type_for_ir(dt: &DataType) -> fb::PhysicalType {
     }
 }
 
+/// Whether a column chunk of IR type `dt` may store physical type `pt`. A decimal chunk of any
+/// precision stores `Int64` when all of its values fit, and `Int128` otherwise.
 pub(super) fn physical_type_compatible_with_ir(pt: fb::PhysicalType, dt: &DataType) -> bool {
     match dt {
-        DataType::Decimal(p, _) => {
-            pt == fb::PhysicalType::Int128 || (*p <= 18 && pt == fb::PhysicalType::Int64)
-        }
+        DataType::Decimal(..) => pt == fb::PhysicalType::Int128 || pt == fb::PhysicalType::Int64,
         _ => pt == physical_type_for_ir(dt),
     }
 }
@@ -511,7 +511,11 @@ impl GooseField {
                             "Invalid Goose Decimal({precision}, {scale}): {e}"
                         )))
                     })?;
-                if !physical_type_compatible_with_ir(self.physical_type, &dt) {
+                // A field declares the canonical type for its precision, or `Int128`; only
+                // its chunks narrow wider decimals to `Int64`.
+                if self.physical_type != physical_type_for_ir(&dt)
+                    && self.physical_type != fb::PhysicalType::Int128
+                {
                     exn::bail!(IoError::data_corruption(format!(
                         "Incompatible physical type {:?} for Goose Decimal({precision}, {scale})",
                         self.physical_type
