@@ -357,7 +357,7 @@ fn membership(
             {
                 return None;
             }
-            let name = filter_lineage::build_scan_column(right, dst)?;
+            let name = filter_lineage::membership_target_column(right, dst, catalog)?;
             let left_domain = filter_lineage::column_index(probe, &left_schema)
                 .and_then(|i| filter_lineage::origin(left, i))
                 .and_then(|(p, name)| super::cardinality::key_ndv(p, &name, catalog));

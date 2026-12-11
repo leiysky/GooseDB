@@ -674,6 +674,97 @@ pub(super) fn sibling_column(
     }
 }
 
+/// Name the source column that a membership filter on `plan`'s output `slot`
+/// restricts. Follow the same probe spine the pipeline decomposes; an inner
+/// join's build column crosses to its equal, identically typed probe key.
+/// A grouped source accepts the filter in its own group-key namespace.
+pub(crate) fn membership_target_column(
+    mut plan: &PhysicalPlan,
+    mut slot: usize,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+) -> Option<String> {
+    loop {
+        if let Some(name) = build_scan_column(plan, slot) {
+            return Some(name);
+        }
+        match plan {
+            PhysicalPlan::Window { input, .. }
+                if super::steps::streams_row_numbers(plan) && slot < input.schema_ref().len() =>
+            {
+                plan = input;
+            }
+            PhysicalPlan::Project {
+                exprs,
+                input,
+                schema,
+            } => {
+                let source = input.schema_ref();
+                let groups = grouped_layout(input, HashAggMode::Single, catalog);
+                if !safe_group_project(exprs, &source, groups.as_ref()) {
+                    return None;
+                }
+                slot = LineageUse::Estimate.project_slot(&source, exprs, schema, slot)?;
+                plan = input;
+            }
+            PhysicalPlan::Filter { predicate, input } => {
+                let groups = grouped_layout(input, HashAggMode::Single, catalog);
+                if super::not_in::Spec::new(plan).is_some()
+                    || !safe_group_expr(predicate, &input.schema_ref(), groups.as_ref())
+                {
+                    return None;
+                }
+                plan = input;
+            }
+            PhysicalPlan::HashJoin {
+                left,
+                right,
+                on,
+                null_equals_null,
+                filter,
+                join_type,
+                output_projection,
+                ..
+            } if matches!(
+                join_type,
+                JoinType::Inner | JoinType::LeftSemi | JoinType::Left | JoinType::LeftAnti
+            ) =>
+            {
+                let ls = left.schema_ref();
+                let rs = right.schema_ref();
+                if !join_exprs_are_infallible(on, filter.as_ref(), &ls, &rs) {
+                    return None;
+                }
+                let (l, r) = crate::planner::properties::join_input_slots(
+                    slot,
+                    ls.len(),
+                    output_projection.as_ref(),
+                );
+                slot = match (l, r) {
+                    (Some(l), _) => l,
+                    (None, Some(r)) if *join_type == JoinType::Inner => {
+                        goose_ir::properties::equal_key_slots(on, null_equals_null, &ls, &rs)
+                            .find(|&(l, b)| {
+                                b == r
+                                    && goose_ir::properties::is_substitutable_eq_type(
+                                        &ls.field(l).data_type,
+                                    )
+                            })?
+                            .0
+                    }
+                    _ => return None,
+                };
+                plan = left;
+            }
+            _ => {
+                let groups = grouped_layout(plan, HashAggMode::Single, catalog)?;
+                let schema = plan.schema_ref();
+                let name = &schema.fields.get(slot)?.name;
+                return groups.names.contains_key(name).then(|| name.clone());
+            }
+        }
+    }
+}
+
 pub(crate) fn build_scan_column(plan: &PhysicalPlan, slot: usize) -> Option<String> {
     let (source, field) = filter_origin(plan, slot, LineageUse::Filter)?;
     matches!(source, PhysicalPlan::Scan { .. }).then(|| field.name.clone())
@@ -1035,6 +1126,68 @@ mod tests {
         );
         assert!(format!("{prof:?}").contains("RuntimeFilterExec ([ts])"));
     }
+    #[test]
+    fn membership_target_crosses_only_equal_inner_keys_to_the_probe_spine() {
+        let fact = Schema::new(vec![
+            Field::new("f_key", DataType::Int64, true),
+            Field::new("f_narrow", DataType::Int32, true),
+        ]);
+        let dim = Schema::new(vec![
+            Field::new("d_key", DataType::Int64, true),
+            Field::new("d_wide", DataType::Int64, true),
+        ]);
+        let scan = |name: &str, schema: &Schema| {
+            Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new(name, schema.clone()),
+            })
+        };
+        let mut both = fact.fields.clone();
+        both.extend(dim.fields.iter().cloned());
+        let join = |join_type, on: Vec<(Expr, Expr)>, filter| PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: scan("fact", &fact),
+            right: scan("dim", &dim),
+            null_equals_null: vec![false; on.len()],
+            on,
+            join_type,
+            filter,
+            output_projection: None,
+            schema: Schema::new(both.clone()),
+        };
+        let catalog = HashMap::new();
+        let target = |plan: &PhysicalPlan, slot| membership_target_column(plan, slot, &catalog);
+        let keyed = join(JoinType::Inner, vec![(col("f_key"), col("d_key"))], None);
+        // A build key maps to its probe peer; another build column has no peer.
+        assert_eq!(target(&keyed, 2).as_deref(), Some("f_key"));
+        assert_eq!(target(&keyed, 0).as_deref(), Some("f_key"));
+        assert!(target(&keyed, 3).is_none());
+        // Unequal key types, a preserved build side, or a fallible residual stop the walk.
+        let widened = join(
+            JoinType::Inner,
+            vec![(col("f_narrow"), col("d_wide"))],
+            None,
+        );
+        assert!(target(&widened, 3).is_none());
+        let full = join(JoinType::Full, vec![(col("f_key"), col("d_key"))], None);
+        assert!(target(&full, 0).is_none() && target(&full, 2).is_none());
+        let fallible = join(
+            JoinType::Inner,
+            vec![(col("f_key"), col("d_key"))],
+            Some(
+                goose_ir::col_typed(None, "f_key", DataType::Int64)
+                    .div(goose_ir::col_typed(None, "d_wide", DataType::Int64))
+                    .gt(goose_ir::lit(ScalarValue::Int64(0))),
+            ),
+        );
+        assert!(target(&fallible, 2).is_none());
+        let limited = PhysicalPlan::Limit {
+            input: Box::new(keyed),
+            skip: 0,
+            fetch: Some(1),
+        };
+        assert!(target(&limited, 2).is_none());
+    }
+
     #[test]
     fn union_routes_only_passthrough_keys_and_stops_at_membership_barriers() {
         let schema = Schema::new(vec![Field::new("raw", DataType::Int32, true)]);

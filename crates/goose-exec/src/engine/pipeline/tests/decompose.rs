@@ -919,3 +919,359 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
     assert_eq!(pool.reserved_bytes(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A preserved semi-join side publishes membership on a key that an inner join
+/// receives from its build input. The filter crosses to the equal probe key and
+/// reaches both the grouped probe's scan and the sibling build scan.
+#[test]
+fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
+    use goose_io::MemoryTableSource;
+    use goose_ir::col;
+    use goose_ir::col_typed;
+    use goose_ir::TableScanSpec;
+    use goose_vector::IoError;
+    use goose_vector::IoMorsel;
+    use goose_vector::RuntimeFilter;
+    use goose_vector::ScanPlanStats;
+    use goose_vector::SelectivityVector;
+    use parking_lot::Mutex;
+
+    use crate::engine::HashMap;
+    use crate::operators::hash_agg::HashAggMode;
+    use crate::planner::BuildSide;
+    use crate::planner::LeftBuild;
+
+    // Records every runtime filter offered to the scan.
+    struct Recording {
+        inner: MemoryTableSource,
+        seen: Arc<Mutex<Vec<RuntimeFilter>>>,
+    }
+
+    impl TableSource for Recording {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn schema(&self) -> &Schema {
+            self.inner.schema()
+        }
+        fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+            self.inner.estimated_row_count()
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            self.inner.estimated_size_bytes()
+        }
+        fn row_count_upper_bound(&self) -> Option<u64> {
+            self.inner.row_count_upper_bound()
+        }
+        fn plan_morsels(
+            &self,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            morsel_size: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+            self.inner.plan_morsels(projection, filters, morsel_size)
+        }
+        fn plan_morsels_with_runtime_filters(
+            &self,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            runtime_filters: &[RuntimeFilter],
+            morsel_size: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+            self.seen.lock().extend_from_slice(runtime_filters);
+            self.inner.plan_morsels_with_runtime_filters(
+                projection,
+                filters,
+                runtime_filters,
+                morsel_size,
+            )
+        }
+        fn read_morsel(
+            &self,
+            morsel: &IoMorsel,
+            batch_size: usize,
+        ) -> exn::Result<Vec<RowVector>, IoError> {
+            self.inner.read_morsel(morsel, batch_size)
+        }
+    }
+
+    let int64 = |values: &mut dyn Iterator<Item = i64>| {
+        Arc::new(
+            Vector::from_scalars(
+                &DataType::Int64,
+                &values.map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        )
+    };
+    let qty = DataType::Decimal(15, 2);
+    let field = |name: &str, ty: &DataType| Field::new(name, ty.clone(), false);
+
+    // 1,000 suppliers in 25 nations; nation 3 keeps 40 (4%).
+    let supplier = Schema::new(vec![
+        field("s_suppkey", &DataType::Int64),
+        field("s_nationkey", &DataType::Int64),
+    ]);
+    let supplier_rows = RowVector::new(
+        Arc::new(supplier.clone()),
+        vec![
+            int64(&mut (0..1_000)),
+            int64(&mut (0..1_000).map(|s| s % 25)),
+        ],
+    )
+    .unwrap();
+    // 20,000 line items over 500 parts, two suppliers per part.
+    let line = |i: i64| (i % 500, (i * 7) % 1_000, (i % 50 + 1) * 100);
+    let lineitem = Schema::new(vec![
+        field("l_partkey", &DataType::Int64),
+        field("l_suppkey", &DataType::Int64),
+        field("l_quantity", &qty),
+    ]);
+    let lineitem_rows = RowVector::new(
+        Arc::new(lineitem.clone()),
+        vec![
+            int64(&mut (0..20_000).map(|i| line(i).0)),
+            int64(&mut (0..20_000).map(|i| line(i).1)),
+            Arc::new(
+                Vector::from_scalars(
+                    &qty,
+                    &(0..20_000)
+                        .map(|i| ScalarValue::Decimal128(i128::from(line(i).2), 15, 2))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    // Four suppliers per part; half of the parts qualify.
+    let stock = |n: i64| (n / 4, (7 * (n / 4) + 250 * (n % 4)) % 1_000, (n * 37) % 600);
+    let partsupp = Schema::new(vec![
+        field("ps_partkey", &DataType::Int64),
+        field("ps_suppkey", &DataType::Int64),
+        field("ps_availqty", &DataType::Int32),
+    ]);
+    let partsupp_rows = RowVector::new(
+        Arc::new(partsupp.clone()),
+        vec![
+            int64(&mut (0..2_000).map(|n| stock(n).0)),
+            int64(&mut (0..2_000).map(|n| stock(n).1)),
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int32,
+                    &(0..2_000)
+                        .map(|n| ScalarValue::Int32(stock(n).2 as i32))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    let part = Schema::new(vec![
+        field("p_partkey", &DataType::Int64),
+        field("p_flag", &DataType::Int64),
+    ]);
+    let part_rows = RowVector::new(
+        Arc::new(part.clone()),
+        vec![int64(&mut (0..500)), int64(&mut (0..500).map(|p| p % 2))],
+    )
+    .unwrap();
+
+    let mut seen = HashMap::new();
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    for (name, schema, rows) in [
+        ("supplier", &supplier, supplier_rows),
+        ("lineitem", &lineitem, lineitem_rows),
+        ("partsupp", &partsupp, partsupp_rows),
+        ("part", &part, part_rows),
+    ] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        seen.insert(name, Arc::clone(&log));
+        catalog.insert(
+            name.to_string(),
+            Arc::new(Recording {
+                inner: MemoryTableSource::new(name, schema.clone(), vec![rows]),
+                seen: log,
+            }),
+        );
+    }
+    let scan = |name: &str, schema: &Schema| {
+        Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new(name, schema.clone()),
+        })
+    };
+    let eq = |l: &str, r: i64| col(l).eq(Expr::Literal(ScalarValue::Int64(r)));
+
+    // Grouped probe: SUM(l_quantity) per (part, supplier), scaled by one half.
+    let sum_ty = DataType::Decimal(38, 2);
+    let grouped = Schema::new(vec![
+        field("g_partkey", &DataType::Int64),
+        field("g_suppkey", &DataType::Int64),
+        Field::new("sum_qty", sum_ty.clone(), true),
+    ]);
+    let half = col_typed(None, "sum_qty", sum_ty.clone())
+        * Expr::Literal(ScalarValue::Decimal128(5, 1, 1));
+    let half_ty = half.data_type(&grouped).unwrap();
+    let scaled = Schema::new(vec![
+        field("p_partkey", &DataType::Int64),
+        field("p_suppkey", &DataType::Int64),
+        Field::new("half_qty", half_ty.clone(), true),
+    ]);
+    let renamed = Schema::new(vec![
+        field("sq6", &DataType::Int64),
+        field("sq7", &DataType::Int64),
+        Field::new("half_qty", half_ty.clone(), true),
+    ]);
+    let probe = PhysicalPlan::Project {
+        exprs: vec![
+            col("p_partkey").alias("sq6"),
+            col("p_suppkey").alias("sq7"),
+            col("half_qty"),
+        ],
+        schema: renamed.clone(),
+        input: Box::new(PhysicalPlan::Project {
+            exprs: vec![
+                col("g_partkey").alias("p_partkey"),
+                col("g_suppkey").alias("p_suppkey"),
+                half.alias("half_qty"),
+            ],
+            schema: scaled,
+            input: Box::new(PhysicalPlan::HashAgg {
+                input: scan("lineitem", &lineitem),
+                mode: HashAggMode::Single,
+                group_exprs: vec![col("l_partkey"), col("l_suppkey")],
+                aggr_exprs: vec![goose_ir::sum(col_typed(None, "l_quantity", qty.clone()))],
+                schema: grouped,
+                default_key_positions: vec![],
+                default_groups: vec![],
+            }),
+        }),
+    };
+    // Build: partsupp restricted to qualifying parts.
+    let stocked = PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: scan("partsupp", &partsupp),
+        right: Box::new(PhysicalPlan::Filter {
+            input: scan("part", &part),
+            predicate: eq("p_flag", 0),
+        }),
+        join_type: JoinType::LeftSemi,
+        on: vec![(col("ps_partkey"), col("p_partkey"))],
+        filter: None,
+        null_equals_null: vec![false],
+        output_projection: None,
+        schema: partsupp.clone(),
+    };
+    let mut joined = renamed.fields.clone();
+    joined.extend(partsupp.fields.iter().cloned());
+    let excess = PhysicalPlan::Project {
+        exprs: vec![col("ps_suppkey").alias("sq9")],
+        schema: Schema::new(vec![field("sq9", &DataType::Int64)]),
+        input: Box::new(PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(probe),
+            right: Box::new(stocked),
+            join_type: JoinType::Inner,
+            on: vec![
+                (col("sq6"), col("ps_partkey")),
+                (col("sq7"), col("ps_suppkey")),
+            ],
+            filter: Some(
+                col_typed(None, "ps_availqty", DataType::Int32)
+                    .gt(col_typed(None, "half_qty", half_ty)),
+            ),
+            null_equals_null: vec![false, false],
+            output_projection: None,
+            schema: Schema::new(joined),
+        }),
+    };
+    let mut plan = PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(PhysicalPlan::Filter {
+            input: scan("supplier", &supplier),
+            predicate: eq("s_nationkey", 3),
+        }),
+        right: Box::new(excess),
+        join_type: JoinType::LeftSemi,
+        on: vec![(col("s_suppkey"), col("sq9"))],
+        filter: None,
+        null_equals_null: vec![false],
+        output_projection: None,
+        schema: supplier.clone(),
+    };
+    let ordinary = plan.clone();
+    crate::planner::build_side::prepare(&mut plan, &catalog);
+    let PhysicalPlan::HashJoin {
+        build_side: BuildSide::Left(LeftBuild::Membership { keys, .. }),
+        ..
+    } = &plan
+    else {
+        panic!("preserved side was not selected: {}", plan.display_tree())
+    };
+    assert_eq!(keys.as_slice(), [(0, "g_suppkey".to_string())]);
+
+    let config = ExecutionConfig::default().with_num_drivers(2);
+    let ctx = ExecutionContext::local(&config, &catalog);
+    let run = |plan: &PhysicalPlan| {
+        for log in seen.values() {
+            log.lock().clear();
+        }
+        let (out, _) = execute_node(plan, &ctx, &mut None).unwrap();
+        let mut keys: Vec<i64> = out
+            .iter()
+            .map(RowVector::compact)
+            .flat_map(|b| (0..b.num_rows).map(move |r| b.get_row(r)))
+            .map(|row| match row[0] {
+                ScalarValue::Int64(key) => key,
+                ref other => panic!("unexpected key {other:?}"),
+            })
+            .collect();
+        keys.sort_unstable();
+        keys
+    };
+
+    // Independent oracle over the generated rows.
+    let mut sums = HashMap::new();
+    for i in 0..20_000 {
+        let (p, s, cents) = line(i);
+        *sums.entry((p, s)).or_insert(0) += cents;
+    }
+    let mut expected: Vec<i64> = (0..2_000)
+        .map(stock)
+        .filter(|&(p, s, avail)| {
+            p % 2 == 0 && sums.get(&(p, s)).is_some_and(|&cents| avail * 200 > cents)
+        })
+        .map(|(_, s, _)| s)
+        .filter(|s| s % 25 == 3)
+        .collect();
+    expected.sort_unstable();
+    expected.dedup();
+    assert!(!expected.is_empty() && expected.len() < 40);
+
+    assert_eq!(run(&plan), expected);
+    // Both scans receive the preserved suppliers, not the full key domain.
+    let members = Vector::from_scalars(
+        &DataType::Int64,
+        &[3, 28, 0, 1, 500, 999].map(ScalarValue::Int64),
+    )
+    .unwrap();
+    for (table, column) in [("lineitem", "l_suppkey"), ("partsupp", "ps_suppkey")] {
+        let log = seen[table].lock();
+        assert!(
+            log.iter().any(|rf| {
+                let kept: SelectivityVector = rf.eval_on_vector(&members, None);
+                rf.column_name == column
+                    && (0..6)
+                        .map(|i| kept.is_selected(i))
+                        .eq([true, true, false, false, false, false])
+            }),
+            "{table} lacks the preserved {column} filter: {:?}",
+            log.iter().map(|rf| &rf.column_name).collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(run(&ordinary), expected);
+}

@@ -319,6 +319,8 @@ struct LazyParquetFile {
     key: String,
     /// Object length recorded at planning time, so a deferred footer read needs no size probe.
     known_size: Option<u64>,
+    /// Footer row count recorded at planning time; bounds rows before the footer loads.
+    known_rows: Option<u64>,
     loaded: OnceLock<CachedParquetFile>,
 }
 
@@ -835,6 +837,7 @@ impl ParquetTableSource {
                     path: lf.path.clone(),
                     key: lf.key.clone(),
                     known_size: lf.known_size,
+                    known_rows: lf.known_rows,
                     loaded: cell,
                 }
             })
@@ -1058,6 +1061,7 @@ impl ParquetTableSource {
                 path,
                 key: f.key,
                 known_size: f.file_size,
+                known_rows: f.file_rows,
                 loaded: cell,
             });
         }
@@ -1904,7 +1908,8 @@ impl TableSource for ParquetTableSource {
             return self.total_rows.upper_bound();
         }
         self.lazy_files.iter().try_fold(0u64, |rows, file| {
-            rows.checked_add(file.loaded.get()?.total_rows)
+            let loaded = file.loaded.get().map(|cf| cf.total_rows);
+            rows.checked_add(loaded.or(file.known_rows)?)
         })
     }
 
