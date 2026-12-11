@@ -25,6 +25,7 @@ use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
 use goose_vector::SpillFileReader;
 use goose_vector::TableSource;
+use parking_lot::Mutex;
 
 use super::join_filters::collect_join_advisory_filters;
 use super::join_filters::try_build_elided_exact_rf;
@@ -40,6 +41,7 @@ use crate::engine::steps::StreamStep;
 use crate::engine::ExecutionContext;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
+use crate::memory_pool::SharedSlabs;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_join::spill::can_grace_spill;
@@ -50,6 +52,7 @@ use crate::operators::hash_join::spill::GraceSource;
 use crate::operators::hash_join::spill::SpillKeyRange;
 use crate::operators::hash_join::HashJoinTable;
 use crate::planner::PhysicalPlan;
+use crate::pool::MorselThreadPool;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
 
@@ -398,11 +401,31 @@ pub(super) fn build_one_join(
                 && retain_for_grace =>
         {
             let writers = grace_writers.expect("grace writers present");
+            let mut donor = input_charge.take().expect("charged Grace build");
+            // Convert the collector's deduplicated charge to per-batch leases before
+            // any worker drops a batch. Shared slabs stay charged through their last use.
+            let mut pending = Vec::with_capacity(build_batches.len());
             for batch in build_batches {
-                writers.write_batch(batch)?;
+                let mut slabs = SharedSlabs::default();
+                batch.visit_allocations(|id, bytes| {
+                    slabs.insert((id, bytes), bytes);
+                });
+                let mut lease = MemoryReservation::new(donor.pool().cloned(), "GraceBuildDrain");
+                let private = size_of::<RowVector>()
+                    + batch.columns.capacity() * size_of::<Arc<goose_vector::Vector>>();
+                lease.charge_batch(private, slabs, Some(&mut donor))?;
+                pending.push(Mutex::new(Some((batch, lease))));
             }
+            drop(donor);
+            MorselThreadPool::global()
+                .map(pending.len(), ctx.config.num_drivers, |i| {
+                    ctx.check_cancelled()?;
+                    let (batch, _lease) = pending[i].lock().take().expect("batch claimed once");
+                    writers.write_batch(batch)
+                })
+                .into_iter()
+                .collect::<exn::Result<(), _>>()?;
             let build_readers = writers.finish()?;
-            drop(input_charge);
             return finish_spill(build_readers, right_prof);
         }
         Err(err) => return Err(err),
@@ -606,4 +629,61 @@ pub(super) fn execute_grace_join_step(
             children: vec![left_pipe.profile, spilled.right_profile],
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::col;
+    use goose_ir::count_star;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_vector::SpillRuntime;
+    use goose_vector::Vector;
+
+    use super::*;
+    use crate::engine::grouping::sink::AggregateSink;
+    use crate::memory_pool::MemoryPool;
+    use crate::operators::hash_agg::spill::AggSpillCoordinator;
+    use crate::operators::hash_agg::HashAggExec;
+    use crate::operators::hash_agg::HashAggMode;
+
+    #[test]
+    fn aggregate_sink_flush_releases_partition_staging() {
+        let pool = MemoryPool::new(16 << 20);
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let output = Arc::new(Schema::new(vec![
+            schema.fields[0].clone(),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let exec = Arc::new(
+            HashAggExec::new(
+                vec![col("k")],
+                &[count_star()],
+                &schema,
+                HashAggMode::Single,
+                output,
+                1,
+                OperatorMetrics::new_arc(),
+            )
+            .unwrap()
+            .with_memory_pool(Some(&pool)),
+        );
+        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        let spill = Arc::new(AggSpillCoordinator::new(
+            exec.clone(),
+            runtime.clone(),
+            256,
+            Some(&pool),
+            1,
+        ));
+        let mut sink = AggregateSink::new(exec, Some(spill), Some(pool.clone()));
+        let key = Arc::new(Vector::new_constant(ScalarValue::Int64(42), 1));
+        sink.ingest(&RowVector::new(schema, vec![key]).unwrap(), None)
+            .unwrap();
+        assert!(pool.reserved_bytes() > 0);
+        sink.flush_memory().unwrap();
+        assert!(runtime.files_created() > 0);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 }

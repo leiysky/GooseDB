@@ -799,9 +799,8 @@ fn execute_charged(
         }
     });
     let schema = Arc::new(schema.clone());
-    // Independent hash shards already use the pool. A global SQL partition
-    // can share its ordering and gather work while keeping one frame cursor.
-    let partition_workers = if keys.is_empty() { workers } else { 1 };
+    // Share the driver budget between active shards and work within each shard.
+    let partition_workers = workers.div_ceil(nshards);
     let results = pool
         .map(nshards, workers, |i| -> exn::Result<_, ExecError> {
             let rows: Vec<u32> = if keys.is_empty() {

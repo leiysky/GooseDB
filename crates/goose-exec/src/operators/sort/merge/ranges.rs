@@ -22,10 +22,20 @@ use crate::spill_buffer::PartitionResult;
 type Position = (usize, usize);
 
 #[derive(Clone)]
-struct RangeReader {
+pub(super) struct RangeReader {
     source: Arc<dyn SpillFileReader>,
     start: Position,
     end: Position,
+}
+
+impl RangeReader {
+    pub(super) fn full(reader: Box<dyn SpillFileReader>) -> Self {
+        Self {
+            start: (0, 0),
+            end: (reader.num_batches(), 0),
+            source: Arc::from(reader),
+        }
+    }
 }
 
 impl SpillFileReader for RangeReader {
@@ -178,9 +188,9 @@ pub(super) fn try_merge(
     {
         return Ok(None);
     }
-    let sample = runs.iter().max_by_key(|r| r.num_batches()).unwrap();
+    let largest_run = runs.iter().map(|run| run.num_batches()).max().unwrap();
     // Small runs cost less to merge directly than to seek/decode boundary batches.
-    let splits = drivers.min(8).min(sample.num_batches() / 4);
+    let splits = drivers.clamp(1, 64).min(largest_run / 4);
     if splits < 2 {
         return Ok(None);
     }
@@ -209,22 +219,63 @@ pub(super) fn try_merge(
         return Err(error);
     }
 
-    let mut boundaries = vec![vec![(0, 0)]; runs.len()];
-    for i in 1..splits {
-        let pivot_batch = sample
-            .read_batch(i * (sample.num_batches() / splits))
+    // Stratify over the combined frame index. Copy one key tuple per sample so
+    // retaining a string pivot does not pin the entire decoded frame.
+    let frames: usize = runs.iter().map(|r| r.num_batches()).sum();
+    let count = frames.min((4 * splits).max(runs.len()));
+    let mut samples = Vec::with_capacity(count);
+    let (mut run, mut base) = (0, 0);
+    for i in 0..count {
+        check_sort_cancelled(spec.cancelled, spec.parent_cancelled)?;
+        let at = ((2 * i + 1) as u128 * frames as u128 / (2 * count) as u128) as usize;
+        while at - base >= runs[run].num_batches() {
+            base += runs[run].num_batches();
+            run += 1;
+        }
+        let batch = runs[run]
+            .read_batch(at - base)
             .map_err(ExecError::from_io)?;
-        if pivot_batch.num_rows == 0 || pivot_batch.selection.is_some() {
+        if batch.num_rows == 0 || batch.selection.is_some() {
             return Ok(None);
         }
-        let pivot = keys(&pivot_batch, spec.sort_exprs)?;
+        let mut sample = Vec::with_capacity(spec.sort_exprs.len());
+        let mut bytes = sample.capacity() * size_of::<FlatVector>();
+        for expr in spec.sort_exprs {
+            let col = eval_expr(&expr.expr, &batch)?;
+            let value = col.get_scalar(batch.num_rows / 2);
+            let key = Vector::from_scalars(&col.data_type(), &[value])
+                .map_err(ExecError::from_vector)?
+                .to_flat();
+            key.visit_allocations(&mut |_, n| bytes += n);
+            sample.push(key);
+        }
+        if let Err(err) = charge.try_grow(bytes) {
+            if err.code == ErrorCode::MemoryLimitExceeded {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        samples.push(sample);
+    }
+    samples.sort_unstable_by(|a, b| {
+        spec.sort_exprs
+            .iter()
+            .enumerate()
+            .map(|(i, expr)| compare_flat_rows(&a[i], 0, &b[i], 0, expr))
+            .find(|o| !o.is_eq())
+            .unwrap_or(Ordering::Equal)
+    });
+    let mut boundaries = vec![vec![(0, 0)]; runs.len()];
+    for i in 1..splits {
+        let pivot = &samples[i * count / splits];
         for (run, bounds) in runs.iter().zip(&mut boundaries) {
-            let Some(boundary) = first_at_or_above(run.as_ref(), &pivot, spec)? else {
+            let Some(boundary) = first_at_or_above(run.as_ref(), pivot, spec)? else {
                 return Ok(None);
             };
             bounds.push(boundary);
         }
     }
+    drop(samples);
     drop(charge);
     let mut ranges = vec![Vec::new(); splits];
     for (source, mut bounds) in runs.drain(..).zip(boundaries) {
