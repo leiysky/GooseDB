@@ -111,8 +111,8 @@ const ptr = plotPointer(pick)
             <i class="sn-sw sn-goose" aria-hidden="true" />{{ isZh ? '修复后' : 'Final' }}
           </template>
           <template v-else>
-            <i class="sn-sw sn-goose" aria-hidden="true" />{{ isZh ? '< 1.0× GooseDB 胜 (20)' : '< 1.0× GooseDB faster (20)' }}
-            <i class="sn-sw sn-duck" aria-hidden="true" />{{ isZh ? '> 1.0× (2)' : '> 1.0× (2)' }}
+            <i class="sn-sw sn-goose" aria-hidden="true" />{{ isZh ? '<= 1.0× GooseDB 胜/平 (19)' : '<= 1.0× GooseDB faster/tie (19)' }}
+            <i class="sn-sw sn-duck" aria-hidden="true" />{{ isZh ? '> 1.0× (3)' : '> 1.0× (3)' }}
           </template>
         </span>
       </div>
@@ -128,8 +128,8 @@ const ptr = plotPointer(pick)
         @click="ptr.onClick"
         :aria-label="
           isZh
-            ? 'SF1000 1 TB 单机 AWS i8g.4xlarge 22 道 TPC-H 冷读对比：GooseDB 总耗时 393.05 秒 vs DuckDB 2.0.1 492.84 秒（0.80×，20 胜 2 负），峰值内存 59.39 GiB vs 96.94 GiB，全程 0 spill。'
-            : 'SF1000 1 TB single-node AWS i8g.4xlarge 22 TPC-H cold-cache comparison: GooseDB total 393.05 s vs DuckDB 2.0.1 492.84 s (0.80x, 20 wins / 2 losses), peak RSS 59.39 GiB vs 96.94 GiB, zero spill.'
+            ? 'SF1000 1 TB 单机 AWS i8g.4xlarge 22 道 TPC-H 冷读对比：GooseDB 总耗时 346.10 秒 vs DuckDB 2.0.1 419.49 秒（0.83×，19 胜/平 3 负），峰值内存 59.39 GiB vs 96.95 GiB，全程 0 spill。'
+            : 'SF1000 1 TB single-node AWS i8g.4xlarge 22 TPC-H cold-cache comparison: GooseDB total 346.10 s vs DuckDB 2.0.1 419.49 s (0.83x, 19 wins/tie / 3 losses), peak RSS 59.39 GiB vs 96.95 GiB, zero spill.'
         "
       >
         <!-- Hover column highlight -->
