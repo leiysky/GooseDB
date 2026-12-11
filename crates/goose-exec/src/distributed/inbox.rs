@@ -312,7 +312,7 @@ struct BucketQueue {
     spool: Arc<BucketSpill>,
     // Wire retries arrive as separate RPCs for the same destination.
     capacity_wait: Option<CapacityWait>,
-    writing: bool,
+    pending_writes: usize,
     spilled_bytes: u64,
     spill_files: u64,
 }
@@ -629,7 +629,7 @@ impl InboxInner {
         }
         for (&exchange, ex) in &mut self.jobs.get_mut(&job_id)?.exchanges {
             for (&bucket, queue) in &mut ex.buckets {
-                if queue.writing {
+                if queue.pending_writes != 0 {
                     continue;
                 }
                 if let Some(entry) = queue
@@ -642,7 +642,7 @@ impl InboxInner {
                     else {
                         unreachable!()
                     };
-                    queue.writing = true;
+                    queue.pending_writes += 1;
                     return Some(SpillWork {
                         profile: hot.profile.clone(),
                         exchange,
@@ -1198,7 +1198,12 @@ impl WorkerInbox {
                 limit
             };
             let mut stalled = false;
-            let refusal = if queue.writing || throttled {
+            // Legacy wire pushes can retry via backpressure. A mux reader already
+            // owns its frame and must be able to publish behind a pending slot.
+            if queue.pending_writes != 0 && wire && remote.is_none() {
+                return Ok(false);
+            }
+            let refusal = if throttled {
                 None
             } else {
                 let mut accounts = ledger.lock();
@@ -1255,7 +1260,12 @@ impl WorkerInbox {
                             .entry(bucket_id)
                             .or_default();
                         let slot = SpillSlot::default();
-                        queue.writing = true;
+                        let spool = if queue.pending_writes == 0 {
+                            queue.spool.clone()
+                        } else {
+                            Arc::default()
+                        };
+                        queue.pending_writes += 1;
                         queue.entries.push_back(Entry::Cold(slot.clone()));
                         SpillWork {
                             profile: peer.clone(),
@@ -1263,7 +1273,7 @@ impl WorkerInbox {
                             bucket: bucket_id,
                             chunk: chunk.clone(),
                             slot,
-                            spool: queue.spool.clone(),
+                            spool,
                             evicted: None,
                         }
                     };
@@ -1342,7 +1352,7 @@ impl WorkerInbox {
             .and_then(|j| j.exchanges.get_mut(&work.exchange))
             .expect("pending exchange");
         let queue = ex.buckets.get_mut(&work.bucket).expect("pending bucket");
-        queue.writing = false;
+        queue.pending_writes -= 1;
         let status =
             match result {
                 Ok((mut record, bytes, files)) => {
@@ -1370,14 +1380,14 @@ impl WorkerInbox {
                     Err(error)
                 }
             };
-        if status.is_ok() {
-            ex.available(Some(work.bucket));
-        }
-        let closed = if ex.consumer_closed {
+        let closed = if ex.consumer_closed && queue.pending_writes == 0 {
             ex.buckets.remove(&work.bucket)
         } else {
             None
         };
+        if status.is_ok() {
+            ex.available(Some(work.bucket));
+        }
         self.cv.notify_all();
         drop(inner);
         drop(closed);
@@ -1521,9 +1531,9 @@ impl WorkerInbox {
                 .exchanges
                 .get(&exchange_id)
                 .is_some_and(|ex| {
-                    ex.buckets
-                        .iter()
-                        .any(|(id, bq)| bq.writing && filter.is_none_or(|ids| ids.contains(id)))
+                    ex.buckets.iter().any(|(id, bq)| {
+                        bq.pending_writes != 0 && filter.is_none_or(|ids| ids.contains(id))
+                    })
                 })
             {
                 return Ok(inner);
@@ -1671,7 +1681,7 @@ impl Drop for ConsumingInboxStream {
                     if let Some(queue) = ex.buckets.get_mut(&bid) {
                         removed.extend(queue.entries.drain(..));
                         // Keep the pending write's bucket until publication.
-                        if !queue.writing {
+                        if queue.pending_writes == 0 {
                             buckets.push(ex.buckets.remove(&bid));
                         }
                     }
@@ -2028,6 +2038,49 @@ mod tests {
             out.push(b);
         }
         Ok(out)
+    }
+
+    #[test]
+    fn mux_admits_hot_and_spilled_frames_behind_pending_eviction() {
+        let deadline = goose_vector::QueryDeadline::after_ms(Some(3000));
+        let _scope = deadline.enter();
+        let pool = MemoryPool::new(1 << 20);
+        let inbox = WorkerInbox::with_pool(pool.clone());
+        let disk = Arc::new(MemSpillRuntime::default());
+        inbox.open_with_spill(1, Some(disk.clone()));
+        inbox.open_stream_exchange(1, 2, 1, 4096).unwrap();
+        let remote = inbox
+            .mux_open(
+                super::super::protocol::ShuffleStreamId {
+                    job: 1,
+                    exchange: 2,
+                    producer: 0,
+                },
+                1,
+                4096,
+                |_| {},
+            )
+            .unwrap();
+        let first = vec![1; 8];
+        inbox.push_wire(1, 2, 0, first.clone(), 4096).unwrap();
+        let pending = inbox.inner.lock().evict(1, 0).unwrap();
+        let push = |bytes: Vec<u8>, limit| {
+            let ingress = remote.ingress(&inbox, bytes.len()).unwrap();
+            inbox
+                .mux_push(&remote, 0, ReceivedChunk::Bytes(bytes), limit, ingress)
+                .unwrap();
+        };
+        push(vec![2; 8], 4096);
+        push(vec![3; 8], 1);
+        inbox
+            .write_spill(1, &remote.cancelled, disk.as_ref(), pending)
+            .unwrap();
+        assert_eq!(disk.files_created(), 2);
+        assert_eq!(
+            inbox.drain_exchange_wire_chunks(1, 2).unwrap(),
+            [(0, first), (0, vec![2; 8]), (0, vec![3; 8])]
+        );
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 
     #[test]

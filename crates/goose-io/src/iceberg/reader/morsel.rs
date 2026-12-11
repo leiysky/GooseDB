@@ -21,14 +21,12 @@ use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::ConstantVector;
-use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use roaring::RoaringTreemap;
 
 use super::deletes::BoundEqualityDelete;
-use super::deletes::EqKeyValue;
 use super::evolution::promote_vector;
 use super::evolution::FileColumnSource;
 use crate::error::IoError;
@@ -330,33 +328,10 @@ fn adapt_window(morsel: &IcebergAdaptedMorsel) -> exn::Result<Option<RowVector>,
         let eq_vecs: Vec<_> = bound
             .table_col_indices
             .iter()
-            .map(|ci| &loaded_cols[ci])
+            .map(|ci| Arc::clone(&loaded_cols[ci]))
             .collect();
-        let mut mb = MutableBitmap::with_capacity(morsel.num_rows);
-        let mut any_eq_deleted = false;
-        let mut key_buf = Vec::with_capacity(eq_vecs.len());
-        for r in 0..morsel.num_rows {
-            if sel.as_ref().is_some_and(|s| !s.is_selected(r)) {
-                mb.push(false);
-                continue;
-            }
-            key_buf.clear();
-            for v in &eq_vecs {
-                key_buf.push(EqKeyValue::from_scalar(&v.get_scalar(r)));
-            }
-            if bound.set.deleted_keys.contains(&key_buf) {
-                any_eq_deleted = true;
-                mb.push(false);
-            } else {
-                mb.push(true);
-            }
-        }
-        if any_eq_deleted {
-            let next_sel = SelectivityVector::from_bitmap(mb.freeze());
-            if next_sel.active_count() == 0 {
-                return Ok(None);
-            }
-            sel = Some(next_sel);
+        if !bound.filter(&eq_vecs, morsel.num_rows, &mut sel) {
+            return Ok(None);
         }
     }
 

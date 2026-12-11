@@ -860,3 +860,79 @@ fn staged_interleaved_iceberg_planning_overlaps_manifests_footers_and_reuses_tai
     assert_eq!(total_rows, 6 * 120);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn repeated_text_key_deletes_filter_parquet_and_goose_morsels() {
+    use crate::iceberg::metadata::IcebergDataFormat;
+    use crate::stage_scan::decode_io_stage_scan;
+    use crate::stage_scan::IoStageScanPayload;
+
+    let schema = Schema::new(vec![Field::new("k", DataType::Utf8, false)]);
+    let value = |i: usize| ScalarValue::Utf8(format!("out-of-line equality key {i}"));
+    let batch = |values: &[ScalarValue]| {
+        RowVector::new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Utf8, values).unwrap(),
+            )],
+        )
+        .unwrap()
+    };
+    for format in [IcebergDataFormat::Parquet, IcebergDataFormat::Goose] {
+        let dir = std::env::temp_dir().join(crate::new_run_id());
+        IcebergTableWriter::write_table_with_data_format(
+            &dir,
+            &schema,
+            &[batch(&(0..200).map(value).collect::<Vec<_>>())],
+            None,
+            200,
+            &[],
+            2,
+            format,
+        )
+        .unwrap();
+        let source = IcebergTableSource::open("t", &dir, None).unwrap();
+        let wire = source.encode_stage_source(&[]).unwrap().unwrap();
+        let (IoStageScanPayload::Iceberg(mut scan), _, _) = decode_io_stage_scan(&wire).unwrap()
+        else {
+            panic!("expected Iceberg stage scan");
+        };
+        for i in (0..200).step_by(2) {
+            let path = dir.join(format!("delete-{i}.parquet"));
+            crate::parquet_writer::write_parquet_file_with_field_ids(
+                &path,
+                &schema,
+                &[1],
+                &[batch(&[value(i)])],
+                1,
+            )
+            .unwrap();
+            let mut delete = scan.surviving_data[0].tracked.clone();
+            delete.sequence_number += 1;
+            delete.file.content = 2;
+            delete.file.file_size_in_bytes = path.metadata().unwrap().len() as i64;
+            delete.file.file_path = path.to_str().unwrap().to_owned();
+            delete.file.file_format = "PARQUET".into();
+            delete.file.record_count = 1;
+            delete.file.equality_ids = vec![1];
+            scan.applicable_eq_deletes.push(delete);
+        }
+        let source =
+            IcebergTableSource::from_stage_scan("t", schema.clone(), scan, Default::default())
+                .unwrap();
+        for grain in [200, 8] {
+            let (tasks, _) = source.plan_morsels(None, &[], grain).unwrap();
+            super::deletes::ROW_KEY_READS.set(0);
+            let mut rows = Vec::new();
+            for task in tasks {
+                for batch in source.read_morsel(&task, grain).unwrap() {
+                    let batch = batch.compact();
+                    rows.extend((0..batch.num_rows).map(|i| batch.column(0).get_scalar(i)));
+                }
+            }
+            assert_eq!(super::deletes::ROW_KEY_READS.get(), 200);
+            assert_eq!(rows, (1..200).step_by(2).map(value).collect::<Vec<_>>());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
