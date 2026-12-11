@@ -75,6 +75,32 @@ fn encode_events_parquet(ids: &[i64], amounts: &[i64]) -> Vec<u8> {
     w.finish_to_vec().unwrap().0
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "known bug: remote listing preserves Hive partition escapes"]
+async fn remote_hive_partition_value() {
+    let objects = HashMap::from([(
+        "cities/city=New%20York/part.parquet".into(),
+        encode_events_parquet(&[1], &[1]),
+    )]);
+    let (addr, shutdown, handle) =
+        common::mock_s3::start(Arc::new(MockS3Server::new(objects)), BUCKET, None).await;
+    let rows = tokio::task::spawn_blocking(move || {
+        let mut ctx =
+            goose_dataframe::SessionContext::new().with_storage_credentials(s3_creds(addr));
+        let sql = format!("SELECT city FROM 's3://{BUCKET}/cities/city=*/*.parquet'");
+        let goose_dataframe::SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(&sql).unwrap()
+        else {
+            panic!("expected rows")
+        };
+        crate::parquet_fixture::collect_rows(&batches)
+    })
+    .await
+    .unwrap();
+    shutdown.request_shutdown();
+    handle.await.unwrap();
+    assert_eq!(rows, vec![vec![ScalarValue::Utf8("New York".into())]]);
+}
+
 fn encode_trajectories_parquet(rows: &[(i64, &str, f64, &str, &str)]) -> Vec<u8> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),

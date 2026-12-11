@@ -462,9 +462,7 @@ pub fn remove_orphan_files_location(
 
     let t0 = Instant::now();
     let backend = CompactBackend::from_location(location, credentials)?;
-    let loaded_table = backend.load_metadata("No Iceberg table found")?;
-    let active_meta_uri = loaded_table.prev_meta_uri;
-    let metadata = &loaded_table.metadata;
+    let mut head = backend.load_metadata("No Iceberg table found")?;
     let CompactBackend::Remote {
         store, obj_store, ..
     } = &backend
@@ -472,19 +470,30 @@ pub fn remove_orphan_files_location(
         unreachable!();
     };
 
-    let mut live_keys =
-        collect_remote_snapshot_keys(obj_store, &metadata.location, &metadata.snapshots)?;
-    live_keys.insert(crate::canonicalize_remote_uri(&active_meta_uri)?);
-    live_keys.insert(crate::canonicalize_remote_uri(&child_uri(
-        &metadata.location,
-        "metadata/version-hint.text",
-    ))?);
-    protect_remote_metadata_files(metadata, &mut live_keys)?;
-    let cutoff = older_than_ms.unwrap_or_else(|| current_timestamp_ms().saturating_sub(86_400_000));
+    let referenced_keys = |head: &super::LoadedTable| -> exn::Result<_, IoError> {
+        let metadata = &head.metadata;
+        let mut keys =
+            collect_remote_snapshot_keys(obj_store, &metadata.location, &metadata.snapshots)?;
+        keys.insert(crate::canonicalize_remote_uri(&head.prev_meta_uri)?);
+        keys.insert(crate::canonicalize_remote_uri(&child_uri(
+            &metadata.location,
+            "metadata/version-hint.text",
+        ))?);
+        protect_remote_metadata_files(metadata, &mut keys)?;
+        Ok(keys)
+    };
+    let mut live_keys = referenced_keys(&head)?;
+    // Staged files are invisible to the head. Writers taking longer than the retention window
+    // need a longer cutoff to protect their earliest uploads until commit.
+    const MIN_ORPHAN_AGE_MS: i64 = 3_600_000;
+    let now = current_timestamp_ms();
+    let cutoff = older_than_ms
+        .unwrap_or_else(|| now.saturating_sub(86_400_000))
+        .min(now.saturating_sub(MIN_ORPHAN_AGE_MS));
 
     let mut all_entries = Vec::new();
     for sub in ["data", "metadata"] {
-        let sub_uri = child_uri(&metadata.location, sub);
+        let sub_uri = child_uri(&head.metadata.location, sub);
         let st = Arc::clone(store);
         match crate::run_io(async move { st.list_entries(&sub_uri, true).await }) {
             Ok(entries) => all_entries.extend(entries),
@@ -496,6 +505,7 @@ pub fn remove_orphan_files_location(
     let mut orphan_paths = Vec::new();
     let mut orphan_files_deleted = 0usize;
     let mut bytes_reclaimed = 0u64;
+    let mut last_head_refresh: Option<Instant> = None;
     for entry in all_entries {
         if entry.is_dir
             || live_keys.contains(&entry.uri)
@@ -505,14 +515,27 @@ pub fn remove_orphan_files_location(
         {
             continue;
         }
+        if last_head_refresh.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(200)) {
+            let latest = backend.load_metadata("No Iceberg table found")?;
+            last_head_refresh = Some(Instant::now());
+            if latest.prev_meta_uri != head.prev_meta_uri {
+                live_keys.extend(referenced_keys(&latest)?);
+                head = latest;
+            }
+        }
+        if live_keys.contains(&entry.uri) {
+            continue;
+        }
         orphan_paths.push(entry.uri.clone());
-        bytes_reclaimed = bytes_reclaimed.saturating_add(entry.content_length);
-        if !dry_run && {
+        if dry_run {
+            bytes_reclaimed = bytes_reclaimed.saturating_add(entry.content_length);
+        } else {
             let st = Arc::clone(store);
             let uri = entry.uri;
-            crate::run_io(async move { st.delete_object(&uri).await }).is_ok()
-        } {
-            orphan_files_deleted += 1;
+            if crate::run_io(async move { st.delete_object(&uri).await }).is_ok() {
+                orphan_files_deleted += 1;
+                bytes_reclaimed = bytes_reclaimed.saturating_add(entry.content_length);
+            }
         }
     }
 

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod arrow_c_ffi;
+mod comparison_semantics;
 mod cooperative_scan;
 mod distributed_exchange;
 mod dynamic_pivot;

@@ -289,9 +289,13 @@ impl SessionContext {
                     "Cannot optimize a read-only mount"
                 ));
             }
-            if mount.kind == goose_io::mounts::MountKind::IcebergRest {
+            if matches!(
+                mount.kind,
+                goose_io::mounts::MountKind::IcebergDirectory
+                    | goose_io::mounts::MountKind::IcebergRest
+            ) {
                 exn::bail!(DataFrameError::invalid_sql(
-                    "Maintenance for REST catalog tables requires a catalog commit"
+                    "Maintenance for named Iceberg catalog tables requires a catalog commit"
                 ));
             }
             if mount.kind == goose_io::mounts::MountKind::Goose && !self.catalog.contains_key(name)

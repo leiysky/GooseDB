@@ -1101,6 +1101,14 @@ mod tests {
             scalar(reader.fixture_output("SELECT SUM(id) FROM events").unwrap()),
             ScalarValue::Int64(12)
         );
+        reader
+            .execute_etl_sql("INSERT INTO events VALUES (9)")
+            .unwrap();
+        let err = reader
+            .fixture_output("OPTIMIZE TABLE events (REMOVE_ORPHANS, DRY_RUN)")
+            .unwrap_err();
+        assert!(err.to_string().contains("catalog commit"), "{err}");
+
         std::fs::remove_dir_all(root).unwrap();
     }
 
