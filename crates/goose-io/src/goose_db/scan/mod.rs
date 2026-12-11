@@ -445,13 +445,6 @@ impl GooseMorsel {
 }
 
 /// Attaches a file-level Iceberg position-delete / Puffin DV bitmap to a `.goose` morsel.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into Iceberg v2/v3 position-delete and Puffin deletion-vector reader"
-    )
-)]
 pub(crate) fn with_goose_delete_positions(
     morsel: &IoMorsel,
     delete_positions: Arc<roaring::RoaringTreemap>,
@@ -738,15 +731,32 @@ impl GooseTableSource {
         };
         let mut tables = BTreeMap::new();
         tables.insert(scan.table_name.clone(), loc);
-        let catalog = Arc::new(CatalogView {
+        let mut catalog = CatalogView {
             segments: vec![seg],
             file_metadata: BTreeMap::new(),
             tables,
-        });
-        let tv = catalog.table(&scan.table_name).unwrap();
-        for i in 0..tv.num_stripes() {
-            tv.stripe(i)?.validate_for_schema(schema)?;
+        };
+        // The stage carries the surviving stripes, so their metadata yields the column
+        // summaries that size projected reads on the worker.
+        let column_summaries = {
+            let tv = catalog
+                .table(&scan.table_name)
+                .ok_or_else(|| IoError::data_corruption("Missing table in Goose stage catalog"))?;
+            let mut summaries = vec![MergedColumnSummary::default(); schema.len()];
+            for i in 0..tv.num_stripes() {
+                let stripe = tv.stripe(i)?;
+                stripe.validate_for_schema(schema)?;
+                let owned = stripe.to_owned_meta(schema)?;
+                for (summary, column) in summaries.iter_mut().zip(&owned.columns) {
+                    summary.record_stripe_col(column, owned.num_rows, None);
+                }
+            }
+            summaries
+        };
+        if let Some(loc) = catalog.tables.get_mut(&scan.table_name) {
+            loc.column_summaries = column_summaries;
         }
+        let catalog = Arc::new(catalog);
         let col_count = schema.len();
         Ok(Self {
             name: name.to_owned(),

@@ -218,7 +218,8 @@ pub(super) fn build_file_column_mapping(
 /// [`build_file_column_mapping`] for Parquet. Columns resolve by Iceberg field ID when the
 /// writer assigned the table's IDs (`file_ids`), and otherwise through the table's name
 /// mapping or by name. The mapping is the identity when every table column is stored at its
-/// own position under its own name and type.
+/// own position with its own type. A renamed column keeps the identity: a scan reads it under
+/// the table's name.
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors the Parquet column mapping inputs"
@@ -275,7 +276,7 @@ pub(super) fn build_goose_column_mapping(
         let file_field = file_schema.field(file_col_idx);
         validate_iceberg_type_compat(&file_field.data_type, &field.data_type, &field.name)?;
         if file_field.data_type == field.data_type {
-            is_identity &= file_col_idx == table_idx && file_field.name == field.name;
+            is_identity &= file_col_idx == table_idx;
             mapping.push(FileColumnSource::Direct { file_col_idx });
         } else {
             is_identity = false;
