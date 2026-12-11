@@ -111,6 +111,12 @@ use crate::table_source::ParquetMorsel;
 use crate::table_source::ScanPlanStats;
 use crate::table_source::TableSource;
 
+/// Largest page-index region of one Parquet file that planning reads in one request.
+const MAX_PAGE_INDEX_PREFETCH_BYTES: u64 = 4 << 20;
+
+/// Parquet files whose page-index regions planning requests at once.
+const PAGE_INDEX_PREFETCH_WIDTH: usize = 128;
+
 struct SurvivingDataEntry<'a> {
     file_key: String,
     tracked: &'a TrackedFile,
@@ -2447,6 +2453,104 @@ impl TableSource for IcebergTableSource {
 }
 
 impl IcebergTableSource {
+    /// Reads, for each remote flat Parquet file of `entries`, the bytes from its first column
+    /// or offset index to the end of the file, when the scan has page predicates. Writers
+    /// place the page indexes in front of the footer, so these bytes serve every row group's
+    /// page planning from memory instead of one round trip per row group. Files are read
+    /// `PAGE_INDEX_PREFETCH_WIDTH` at a time. A region over `MAX_PAGE_INDEX_PREFETCH_BYTES`,
+    /// or past the scan's prefetch budget, is left to the per-row-group reads. Returns the
+    /// bytes by resolved file key.
+    fn prefetch_page_index_regions(
+        &self,
+        entries: &[SurvivingDataEntry<'_>],
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+    ) -> exn::Result<HashMap<String, bytes::Bytes>, IoError> {
+        let mut regions = HashMap::new();
+        let Some(store) = self.store.as_ref() else {
+            return Ok(regions);
+        };
+        if crate::parquet_reader::collect_table_early_predicates(
+            &self.schema,
+            runtime_filters,
+            filters,
+        )
+        .is_empty()
+        {
+            return Ok(regions);
+        }
+        let mut budget = self.object_store_opts.max_prefetch_bytes as u64;
+        // `(resolved key, region start, bytes before the footer tail, footer tail)`.
+        let mut requests = Vec::new();
+        for entry in entries {
+            let df = &entry.tracked.file;
+            if IcebergDataFormat::of_manifest(&df.file_format) == Some(IcebergDataFormat::Goose) {
+                continue;
+            }
+            let resolved_key = resolve_iceberg_location(
+                &self.table_dir,
+                Some(&self.table_location),
+                &df.file_path,
+            );
+            let known_len = (df.file_size_in_bytes > 0).then_some(df.file_size_in_bytes as u64);
+            let footer = self.load_footer_cached(&resolved_key, known_len)?;
+            let meta = footer.metadata.as_ref();
+            if crate::parquet_variant::has_nested_parquet_fields(meta) {
+                continue;
+            }
+            let tail = footer.tail_bytes.clone().unwrap_or_default();
+            let Some(tail_start) = footer.file_len.checked_sub(tail.len() as u64) else {
+                continue;
+            };
+            let first_index = meta
+                .row_groups()
+                .iter()
+                .flat_map(|rg| rg.columns())
+                .flat_map(|column| [column.column_index_range(), column.offset_index_range()])
+                .flatten()
+                .filter(|range| range.start < range.end && range.end <= footer.file_len)
+                .map(|range| range.start)
+                .min();
+            let Some(start) = first_index.filter(|&start| start < tail_start) else {
+                continue;
+            };
+            let len = tail_start - start;
+            if len > MAX_PAGE_INDEX_PREFETCH_BYTES || len > budget {
+                continue;
+            }
+            budget -= len;
+            requests.push((resolved_key, start, len as usize, tail));
+        }
+        for wave in requests.chunks(PAGE_INDEX_PREFETCH_WIDTH) {
+            let store = Arc::clone(store);
+            let ranges: Vec<(String, u64, usize)> = wave
+                .iter()
+                .map(|(key, start, len, _)| (key.clone(), *start, *len))
+                .collect();
+            let fetched = crate::run_io(async move {
+                let reads = ranges
+                    .iter()
+                    .map(|(key, start, len)| {
+                        store.get_with_hint(key, *start, *len, crate::CacheHint::HotMetadata)
+                    })
+                    .collect();
+                crate::object_store::JoinAllResults::new(reads).await
+            })?;
+            for ((key, _, len, tail), bytes) in wave.iter().zip(fetched) {
+                if bytes.len() != *len {
+                    exn::bail!(IoError::data_corruption(format!(
+                        "Short Parquet page index read of '{key}'"
+                    )));
+                }
+                let mut region = bytes::BytesMut::with_capacity(len + tail.len());
+                region.extend_from_slice(&bytes);
+                region.extend_from_slice(tail);
+                regions.insert(key.clone(), region.freeze());
+            }
+        }
+        Ok(regions)
+    }
+
     /// Zone-map predicates of a scan under `filters` and `runtime_filters`, and whether a
     /// runtime filter admits no row.
     fn zone_filters(
@@ -2570,6 +2674,9 @@ impl IcebergTableSource {
             rf_arc: &rf_arc,
             drivers,
         };
+
+        let mut index_regions =
+            self.prefetch_page_index_regions(&surviving_entries, filters, runtime_filters)?;
 
         // Phase 4: Plan row-group morsels using cached Parquet footers.
         for SurvivingDataEntry {
@@ -2710,6 +2817,7 @@ impl IcebergTableSource {
                 .into_iter()
                 .filter_map(|(ci, preds)| Some((direct(ci)?, preds)))
                 .collect::<Vec<_>>();
+            let index_region = index_regions.remove(&resolved_key);
             let index_file = IndexFile {
                 key: &resolved_key,
                 metadata: meta,
@@ -2718,7 +2826,7 @@ impl IcebergTableSource {
                     .as_ref()
                     .map_or(&self.schema, |f| &f.template.full_schema),
                 pread: footer.local.as_ref().map(|(file, _)| file),
-                tail_bytes: footer.tail_bytes.as_ref(),
+                tail_bytes: index_region.as_ref().or(footer.tail_bytes.as_ref()),
             };
             let mut rg_offset = 0u64;
             let mut surviving_groups = Vec::new();

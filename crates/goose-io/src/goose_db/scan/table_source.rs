@@ -349,37 +349,74 @@ impl TableSource for GooseTableSource {
         _morsel_size: usize,
         drivers: usize,
     ) -> Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        let mut prefetch_plans = Vec::new();
-        let (planned, stats) = self.plan_morsels_with_shared_state(
-            projection,
-            filters,
-            runtime_filters,
-            drivers,
-            None,
-            &mut prefetch_plans,
-            &mut |_, _, _| Ok(false),
-        )?;
-        let hub = match &self.reader {
-            LocationReader::Remote(store) if !prefetch_plans.is_empty() => {
-                Some(MorselPrefetchHub::new_deferred(
-                    Arc::clone(store),
-                    self.scan_options.clone(),
-                    prefetch_plans,
-                ))
+        self.plan_owned_stripes(projection, filters, runtime_filters, drivers, None)
+    }
+
+    /// Lists the stripes that the catalog's zone maps keep under the filters every worker
+    /// holds, named by stripe ID and weighted by stored bytes, before any Bloom filter is
+    /// read. Every worker holds the same catalog, so each derives the same listing.
+    fn plan_worker_files(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        shared_filters: usize,
+        _morsel_size: usize,
+        drivers: usize,
+        assign: &mut goose_vector::source::FileOwners<'_>,
+    ) -> Result<Option<(Vec<IoMorsel>, ScanPlanStats)>, IoError> {
+        let shared = &runtime_filters[..shared_filters.min(runtime_filters.len())];
+        let mut zone_filters = filters.to_vec();
+        zone_filters.extend(
+            shared
+                .iter()
+                .map(|rf| rf.to_zone_map_expr_for_schema(&self.schema)),
+        );
+        let tv = self.table_view()?;
+        let num_stripes = tv.num_stripes();
+        let mut listed = Vec::with_capacity(num_stripes);
+        let mut names = Vec::with_capacity(num_stripes);
+        for s_idx in 0..num_stripes {
+            let (run, local_idx) = tv.locate_stripe(s_idx)?;
+            let sv = self.catalog.stripe_by_loc(run, local_idx)?;
+            if self.prune(sv, &zone_filters)? {
+                continue;
             }
-            _ => None,
+            let mut bytes = 0u64;
+            for col in 0..sv.num_columns() {
+                bytes = bytes.saturating_add(sv.column(col)?.storage_bytes());
+            }
+            names.push((
+                format!("{}#stripe={}", self.location, sv.stripe_id()),
+                bytes,
+            ));
+            listed.push(s_idx);
+        }
+        if listed.is_empty() {
+            return Ok(None);
+        }
+        let stripes: Vec<(&str, u64)> = names
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), *bytes))
+            .collect();
+        let Some(owners) = assign(&stripes).filter(|owners| owners.len() == stripes.len()) else {
+            return Ok(None);
         };
-        let morsels = planned
-            .into_iter()
-            .map(|(morsel, slot)| {
-                let ticket = hub
-                    .as_ref()
-                    .zip(slot)
-                    .map(|(hub, slot)| hub.new_ticket(slot));
-                Self::finish_planned_morsel(&morsel, ticket, None)
-            })
-            .collect::<Result<_, _>>()?;
-        Ok((morsels, stats))
+        let mut owned = vec![false; num_stripes];
+        for (&s_idx, &own) in listed.iter().zip(&owners) {
+            owned[s_idx] = own;
+        }
+        let (morsels, mut stats) =
+            self.plan_owned_stripes(projection, filters, runtime_filters, drivers, Some(&owned))?;
+        // The owner of the first listed stripe also reports the stripes pruned before listing.
+        if owners[0] {
+            let unlisted = self.pre_pruned + (num_stripes - listed.len());
+            stats.total_files += unlisted;
+            stats.pruned_files += unlisted;
+            stats.total_row_groups += unlisted;
+            stats.pruned_row_groups += unlisted;
+        }
+        Ok(Some((morsels, stats)))
     }
 
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
@@ -520,9 +557,12 @@ pub(crate) type PlannedGooseMorsel = (IoMorsel, Option<usize>);
 /// coalesced request reads filter columns first and fetches payload pages with surviving rows.
 const SELECTIVE_PAYLOAD_DEFERRAL: f64 = 0.30;
 
-/// Largest total of Bloom filter bytes one planning read requests, which bounds the filter bytes
-/// held at once while a scan with many stripes is planned.
+/// Largest Bloom filter read of one stripe, and the unit of the planning reads in flight.
 const MAX_BLOOM_READ_BATCH_BYTES: usize = 8 << 20;
+
+/// Batches of Bloom filter reads requested concurrently, which bounds the filter bytes held at
+/// once while a scan with many stripes is planned.
+const BLOOM_READ_BATCHES_IN_FLIGHT: usize = 4;
 
 /// First row of `page` in `gm`'s stripe when every page holds `page_rows` rows except the last.
 fn page_start_row(gm: &GooseMorsel, page_rows: usize, page: usize) -> usize {
@@ -591,9 +631,11 @@ impl GooseTableSource {
 
     /// Reads the Bloom filters named by `probes` (`(stripe position, span, local column,
     /// predicates)`) and returns, for each of `stripes` positions, whether a filter proves that
-    /// no row of the stripe matches. Ranges are read in batches of at most
-    /// `MAX_BLOOM_READ_BATCH_BYTES`, merging a stripe's adjacent filters into one request. A
-    /// filter whose bytes do not match their checksum or format prunes nothing.
+    /// no row of the stripe matches. One stripe's filters separated by at most the coalescing
+    /// gap are read by one request; a request never bridges two stripes, whose column data lie
+    /// between their filters. Requests are issued concurrently in waves of at most
+    /// `BLOOM_READ_BATCHES_IN_FLIGHT` batches of `MAX_BLOOM_READ_BATCH_BYTES`. A filter whose
+    /// bytes do not match their checksum or format prunes nothing.
     fn probe_bloom_filters(
         &self,
         probes: &[(usize, BlockSpan, usize, &[EarlyPredicate])],
@@ -601,38 +643,63 @@ impl GooseTableSource {
         schema: &Schema,
     ) -> Result<Vec<bool>, IoError> {
         let mut pruned = vec![false; stripes];
-        let mut rest = probes;
+        let gap = self.coalesce_gap(false);
+        let mut order: Vec<usize> = (0..probes.len()).collect();
+        order.sort_by_key(|&i| (probes[i].0, probes[i].1.offset));
+        // `(stripe position, offset, length)` of each request, and the request of each probe.
+        let mut reads: Vec<(usize, u64, usize)> = Vec::new();
+        let mut probe_read = vec![0usize; probes.len()];
+        for &i in &order {
+            let (pos, span, ..) = &probes[i];
+            let start = span.offset;
+            let end = start.saturating_add(u64::from(span.compressed_len));
+            match reads.last_mut() {
+                Some((last_pos, offset, len))
+                    if *last_pos == *pos
+                        && start <= (*offset + *len as u64).saturating_add(gap)
+                        && end - *offset <= MAX_BLOOM_READ_BATCH_BYTES as u64 =>
+                {
+                    *len = (*len).max((end - *offset) as usize);
+                }
+                _ => reads.push((*pos, start, (end - start) as usize)),
+            }
+            probe_read[i] = reads.len() - 1;
+        }
+        let mut buffers = Vec::with_capacity(reads.len());
+        let mut rest = &reads[..];
         while !rest.is_empty() {
-            let mut batch_bytes = 0usize;
+            let mut wave_bytes = 0usize;
             let count = rest
                 .iter()
-                .take_while(|(_, span, ..)| {
-                    batch_bytes = batch_bytes.saturating_add(span.compressed_len as usize);
-                    batch_bytes <= MAX_BLOOM_READ_BATCH_BYTES
+                .take_while(|(_, _, len)| {
+                    wave_bytes = wave_bytes.saturating_add(*len);
+                    wave_bytes <= MAX_BLOOM_READ_BATCH_BYTES * BLOOM_READ_BATCHES_IN_FLIGHT
                 })
                 .count()
                 .max(1);
-            let (batch, tail) = rest.split_at(count);
+            let (wave, tail) = rest.split_at(count);
             rest = tail;
-            let ranges: Vec<(u64, usize)> = batch
-                .iter()
-                .map(|(_, span, ..)| (span.offset, span.compressed_len as usize))
-                .collect();
-            // Only touching ranges merge: bridging a gap would read the column data between
-            // stripes, which can outweigh the filters themselves.
+            let ranges: Vec<(u64, usize)> = wave.iter().map(|&(_, off, len)| (off, len)).collect();
+            // Remote reads of the wave's ranges are requested concurrently.
             let (filters, bytes_read) =
                 self.reader
                     .read_ranges_coalesced_with_gap(&self.location, &ranges, 0)?;
             self.scan_metrics
                 .bytes_read
                 .fetch_add(bytes_read, Ordering::Relaxed);
-            for ((pos, span, local_col, preds), filter) in batch.iter().zip(&filters) {
-                if !pruned[*pos]
-                    && span.verify(filter).is_ok()
-                    && bloom_excludes(filter, &schema.field(*local_col).data_type, preds)
-                {
-                    pruned[*pos] = true;
-                }
+            buffers.extend(filters);
+        }
+        for ((pos, span, local_col, preds), &read) in probes.iter().zip(&probe_read) {
+            let (_, offset, _) = reads[read];
+            let at = (span.offset - offset) as usize;
+            let Some(filter) = buffers[read].get(at..at + span.compressed_len as usize) else {
+                exn::bail!(IoError::data_corruption("Short Goose Bloom filter read"));
+            };
+            if !pruned[*pos]
+                && span.verify(filter).is_ok()
+                && bloom_excludes(filter, &schema.field(*local_col).data_type, preds)
+            {
+                pruned[*pos] = true;
             }
         }
         Ok(pruned)
@@ -733,6 +800,81 @@ impl GooseTableSource {
         prefetch_plans: &mut Vec<RgPrefetchPlan>,
         skip_stripe: &mut dyn FnMut(usize, u64, u64) -> Result<bool, IoError>,
     ) -> Result<(Vec<PlannedGooseMorsel>, ScanPlanStats), IoError> {
+        self.plan_stripes(
+            projection,
+            filters,
+            runtime_filters,
+            drivers,
+            filter_feedback,
+            prefetch_plans,
+            skip_stripe,
+            None,
+        )
+    }
+
+    /// Plans this table's splits, of only the stripes that `owned` marks by position when it
+    /// is given, and serves their remote prefetch plans from one hub.
+    fn plan_owned_stripes(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        drivers: usize,
+        owned: Option<&[bool]>,
+    ) -> Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        let mut prefetch_plans = Vec::new();
+        let (planned, stats) = self.plan_stripes(
+            projection,
+            filters,
+            runtime_filters,
+            drivers,
+            None,
+            &mut prefetch_plans,
+            &mut |_, _, _| Ok(false),
+            owned,
+        )?;
+        let hub = match &self.reader {
+            LocationReader::Remote(store) if !prefetch_plans.is_empty() => {
+                Some(MorselPrefetchHub::new_deferred(
+                    Arc::clone(store),
+                    self.scan_options.clone(),
+                    prefetch_plans,
+                ))
+            }
+            _ => None,
+        };
+        let morsels = planned
+            .into_iter()
+            .map(|(morsel, slot)| {
+                let ticket = hub
+                    .as_ref()
+                    .zip(slot)
+                    .map(|(hub, slot)| hub.new_ticket(slot));
+                Self::finish_planned_morsel(&morsel, ticket, None)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok((morsels, stats))
+    }
+
+    /// Plans the splits of [`Self::plan_morsels_with_shared_state`], of only the stripes that
+    /// `owned` marks by position when it is given. Stripe counts then cover only the owned
+    /// stripes, without the stripes pruned before planning, and only owned stripes read their
+    /// Bloom filters.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extends `plan_morsels_with_shared_state` with a worker's owned stripes"
+    )]
+    fn plan_stripes(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        drivers: usize,
+        filter_feedback: Option<&Arc<AdaptiveFilterFeedback>>,
+        prefetch_plans: &mut Vec<RgPrefetchPlan>,
+        skip_stripe: &mut dyn FnMut(usize, u64, u64) -> Result<bool, IoError>,
+        owned: Option<&[bool]>,
+    ) -> Result<(Vec<PlannedGooseMorsel>, ScanPlanStats), IoError> {
         let tv = self.table_view()?;
         let mut combined = filters.to_vec();
         combined.extend(
@@ -786,9 +928,14 @@ impl GooseTableSource {
             stripe_row_offsets.push(row_acc);
             row_acc = row_acc.saturating_add(tv.stripe(s_idx)?.num_rows());
         }
+        let is_owned = |s_idx: usize| owned.is_none_or(|owned| owned[s_idx]);
+        let pre_pruned = if owned.is_some() { 0 } else { self.pre_pruned };
+        let owned_stripes = owned.map_or(num_stripes, |owned| {
+            owned.iter().filter(|&&own| own).count()
+        });
         let mut stats = ScanPlanStats {
-            total_files: num_stripes.saturating_add(self.pre_pruned),
-            pruned_files: self.pre_pruned,
+            total_files: owned_stripes.saturating_add(pre_pruned),
+            pruned_files: pre_pruned,
             ..Default::default()
         };
         struct SurvivingStripe {
@@ -840,11 +987,24 @@ impl GooseTableSource {
             }
         }
         if let Some(sb) = bounds_for_pages {
-            let skipped_stripes = stripe_lo + (num_stripes - stripe_hi);
+            let (skipped_stripes, skipped_pages) = match owned {
+                None => (
+                    stripe_lo + (num_stripes - stripe_hi),
+                    sb.prefix_pages[stripe_lo]
+                        + (sb.prefix_pages[num_stripes] - sb.prefix_pages[stripe_hi]),
+                ),
+                Some(_) => (0..stripe_lo)
+                    .chain(stripe_hi..num_stripes)
+                    .filter(|&s| is_owned(s))
+                    .fold((0, 0), |(stripes, pages), s| {
+                        (
+                            stripes + 1,
+                            pages + sb.prefix_pages[s + 1] - sb.prefix_pages[s],
+                        )
+                    }),
+            };
             if skipped_stripes > 0 {
                 stats.pruned_files += skipped_stripes;
-                let skipped_pages = sb.prefix_pages[stripe_lo]
-                    + (sb.prefix_pages[num_stripes] - sb.prefix_pages[stripe_hi]);
                 if skipped_pages > 0 {
                     self.scan_metrics
                         .total_pages
@@ -866,7 +1026,7 @@ impl GooseTableSource {
             .collect();
         let mut kept = Vec::with_capacity(stripe_hi.saturating_sub(stripe_lo));
         let mut bloom_probes = Vec::new();
-        for s_idx in stripe_lo..stripe_hi {
+        for s_idx in (stripe_lo..stripe_hi).filter(|&s| is_owned(s)) {
             let (run, local_idx) = tv.locate_stripe(s_idx)?;
             let sv = self.catalog.stripe_by_loc(run, local_idx)?;
             let zone_pruned = self.prune(sv, &combined)?;
@@ -1255,5 +1415,120 @@ impl GooseTableSource {
             .downcast_custom::<GooseMorsel>()?
             .filter_feedback
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod worker_stripe_tests {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_vector::Vector;
+
+    use super::*;
+    use crate::credentials::StorageCredentials;
+    use crate::goose_db::GooseDb;
+
+    const STRIPES: i64 = 4;
+    const WORKERS: usize = 2;
+
+    /// Workers that choose owners from the stripe listing read only the Bloom filters of their
+    /// own stripes, and together they plan every stripe exactly once.
+    #[test]
+    fn worker_stripe_owners_probe_only_their_own_bloom_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stripes.goose");
+        let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+        // Stripe `s` holds `id = 8 * i + s`, so every zone map spans the same range.
+        for s in 0..STRIPES {
+            let ids: Vec<ScalarValue> = (0..4_096).map(|i| ScalarValue::Int64(8 * i + s)).collect();
+            let column = Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap());
+            let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
+            GooseDb::append_batches(&path, "u", &schema, std::slice::from_ref(&batch)).unwrap();
+        }
+        let db = GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default())
+            .unwrap();
+        let filter = goose_ir::col("id").eq(Expr::Literal(ScalarValue::Int64(8 * 100 + 2)));
+
+        let mut listings = Vec::new();
+        let mut planned = Vec::new();
+        let mut ids = Vec::new();
+        let (mut total, mut pruned) = (0, 0);
+        for worker in 0..WORKERS {
+            let src = db.open_table("u", None).unwrap();
+            let blooms: Vec<u64> = {
+                let tv = src.table_view().unwrap();
+                (0..tv.num_stripes())
+                    .map(|s| {
+                        let span = tv.stripe(s).unwrap().column(0).unwrap().bloom_span();
+                        u64::from(span.expect("stripe Bloom filter").compressed_len)
+                    })
+                    .collect()
+            };
+            assert_eq!(blooms.len(), STRIPES as usize);
+            let mut owners = Vec::new();
+            let mut owned_names = Vec::new();
+            let before = src.scan_metrics().bytes_read;
+            let (morsels, stats) = src
+                .plan_worker_files(
+                    None,
+                    std::slice::from_ref(&filter),
+                    &[],
+                    0,
+                    4096,
+                    1,
+                    &mut |listed| {
+                        listings.push(
+                            listed
+                                .iter()
+                                .map(|&(name, bytes)| {
+                                    assert!(bytes > 0);
+                                    name.to_owned()
+                                })
+                                .collect::<Vec<_>>(),
+                        );
+                        owners = (0..listed.len()).map(|i| i % WORKERS == worker).collect();
+                        owned_names = listed
+                            .iter()
+                            .zip(&owners)
+                            .filter(|(_, &own)| own)
+                            .map(|(&(name, _), _)| name.to_owned())
+                            .collect();
+                        Some(owners.clone())
+                    },
+                )
+                .unwrap()
+                .expect("the listing is assigned");
+            let owned_blooms: u64 = blooms
+                .iter()
+                .zip(&owners)
+                .filter(|(_, &own)| own)
+                .map(|(bytes, _)| bytes)
+                .sum();
+            assert_eq!(
+                src.scan_metrics().bytes_read - before,
+                owned_blooms,
+                "worker {worker}"
+            );
+            total += stats.total_files;
+            pruned += stats.pruned_files;
+            for morsel in &morsels {
+                let gm = morsel.downcast_custom::<GooseMorsel>().unwrap();
+                let name = format!("{}#stripe={}", src.location, gm.stripe_id);
+                assert!(owned_names.contains(&name), "worker {worker}: {name}");
+                planned.push(gm.stripe_id);
+                for batch in src.read_morsel(morsel, 4096).unwrap() {
+                    let batch = batch.compact();
+                    ids.extend((0..batch.num_rows).map(|row| batch.get_row(row)[0].clone()));
+                }
+            }
+        }
+        assert_eq!(listings.len(), WORKERS);
+        assert!(listings.iter().all(|listing| *listing == listings[0]));
+        assert_eq!(listings[0].len(), STRIPES as usize);
+        // Only the stripe holding the value survives its Bloom filter, on its one owner.
+        assert_eq!((total, pruned), (STRIPES as usize, STRIPES as usize - 1));
+        assert_eq!(planned.len(), 1);
+        assert_eq!(ids, vec![ScalarValue::Int64(802)]);
     }
 }

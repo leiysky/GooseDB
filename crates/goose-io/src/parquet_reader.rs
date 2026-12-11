@@ -317,6 +317,11 @@ impl CachedParquetFile {
     }
 }
 
+/// Footer bytes that one stage descriptor carries inline. Every worker receives and decodes
+/// the descriptor, so the files past this budget ship only their recorded length and row
+/// count, and each worker reads just the footers of the files it plans.
+const MAX_STAGE_INLINE_FOOTER_BYTES: usize = 8 << 20;
+
 struct LazyParquetFile {
     path: PathBuf,
     key: String,
@@ -1737,6 +1742,7 @@ impl TableSource for ParquetTableSource {
         };
         let mut stage_files = Vec::with_capacity(num_files);
         let mut footer_blobs: Vec<bytes::Bytes> = Vec::new();
+        let mut inline_footer_bytes = 0usize;
         let mut pre_pruned_files = self.pre_pruned_files;
         for file_idx in 0..num_files {
             if self
@@ -1746,23 +1752,36 @@ impl TableSource for ParquetTableSource {
                 pre_pruned_files += 1;
                 continue;
             }
-            let (key, loaded_opt) = if !self.lazy_files.is_empty() {
+            let (key, loaded_opt, recorded) = if !self.lazy_files.is_empty() {
                 let lf = &self.lazy_files[file_idx];
-                (lf.key.clone(), lf.loaded.get())
+                (
+                    lf.key.clone(),
+                    lf.loaded.get(),
+                    (lf.known_size, lf.known_rows),
+                )
             } else {
                 let cf = &self.files[file_idx];
-                (cf.key.clone(), Some(cf))
+                (cf.key.clone(), Some(cf), (None, None))
             };
             let (file_size, file_rows, footer_blob_idx) = match loaded_opt {
                 Some(cf) => {
-                    let bidx = cf.footer_bytes.as_ref().map(|b| {
-                        let idx = footer_blobs.len();
-                        footer_blobs.push(b.clone());
-                        idx
-                    });
+                    // Only a remote worker decodes an inline footer. Past the budget it
+                    // reads the footer of a file it plans, by its recorded length.
+                    let bidx = cf
+                        .footer_bytes
+                        .as_ref()
+                        .filter(|b| {
+                            crate::is_remote_uri(&key)
+                                && inline_footer_bytes + b.len() <= MAX_STAGE_INLINE_FOOTER_BYTES
+                        })
+                        .map(|b| {
+                            inline_footer_bytes += b.len();
+                            footer_blobs.push(b.clone());
+                            footer_blobs.len() - 1
+                        });
                     (Some(cf.file_size), Some(cf.total_rows), bidx)
                 }
-                None => (None, None, None),
+                None => (recorded.0, recorded.1, None),
             };
             let hive_values = self
                 .hive
@@ -2070,124 +2089,94 @@ impl TableSource for ParquetTableSource {
         morsel_size: usize,
         drivers: usize,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        if self.files.is_empty() && self.lazy_files.is_empty() {
-            return Ok((
-                Vec::new(),
-                ScanPlanStats {
-                    total_files: self.pre_pruned_files,
-                    pruned_files: self.pre_pruned_files,
-                    ..Default::default()
-                },
-            ));
-        }
-        let physical = &self.physical_schema;
-        if !self.lazy_files.is_empty()
-            || self.files.iter().any(|file| !file.is_identity(physical))
-            || self.schema().len() != physical.len()
-            || projection.is_some_and(|cols| cols.iter().any(|&i| i >= physical.len()))
-            || filters.iter().any(|e| !expr_only_uses_schema(e, physical))
-            || runtime_filters
-                .iter()
-                .any(|f| physical.index_of(&f.column_name).is_none())
-        {
-            return self.plan_lazy_or_hive_morsels(
-                projection,
-                filters,
-                runtime_filters,
-                morsel_size,
-            );
-        }
-        let m_size = morsel_size.max(1);
-        let proj_opt = projection.map(|p| p.to_vec());
-        let mut pending = Vec::new();
-        let mut stats = ScanPlanStats {
-            total_files: self.files.len() + self.pre_pruned_files,
-            pruned_files: self.pre_pruned_files,
-            ..Default::default()
-        };
+        self.plan_files(
+            projection,
+            filters,
+            runtime_filters,
+            morsel_size,
+            drivers,
+            None,
+        )
+    }
 
-        let has_empty_rf = runtime_filters
+    /// Lists the files that the hive partition values and the filters every worker holds keep,
+    /// with the lengths recorded when the source was planned, before any footer is read.
+    /// Every worker of a stage decodes the same descriptor, so each derives the same listing.
+    fn plan_worker_files(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        shared_filters: usize,
+        morsel_size: usize,
+        drivers: usize,
+        assign: &mut goose_vector::source::FileOwners<'_>,
+    ) -> exn::Result<Option<(Vec<IoMorsel>, ScanPlanStats)>, IoError> {
+        let shared = &runtime_filters[..shared_filters.min(runtime_filters.len())];
+        if shared
             .iter()
-            .any(|rf| matches!(rf.kind, RuntimeFilterKind::Empty));
+            .any(|rf| matches!(rf.kind, RuntimeFilterKind::Empty))
+        {
+            return Ok(None);
+        }
         let mut zone_filters = filters.to_vec();
-        for rf in runtime_filters {
-            zone_filters.push(rf.to_zone_map_expr_for_schema(&self.physical_schema));
-        }
-
-        let sparse = SparseRowGroups::new(&self.physical_schema, runtime_filters);
-        let excludes = |stats: &[Option<ColumnStats>]| {
-            sparse.excludes(stats)
-                || can_prune_with_filters(&zone_filters, &self.physical_schema, stats)
-        };
-        let threshold = parallel_row_group_threshold(drivers);
-        let whole_groups = !has_empty_rf
-            && self.files.iter().map(|cf| cf.rg_stats.len()).sum::<usize>() >= threshold
-            && self
-                .files
+        zone_filters.extend(
+            shared
                 .iter()
-                .flat_map(|cf| &cf.rg_stats)
-                .filter(|rg| !excludes(rg))
-                .take(threshold)
-                .count()
-                == threshold;
-        let rf_arc = Arc::new(runtime_filters.to_vec());
-        let sf_arc = Arc::new(filters.to_vec());
-        let proj_indices: Vec<usize> = match projection {
-            Some(p) => p.to_vec(),
-            None => (0..self.schema().len()).collect(),
+                .map(|rf| rf.to_zone_map_expr_for_schema(&self.schema)),
+        );
+        let lazy = !self.lazy_files.is_empty();
+        let num_files = if lazy {
+            self.lazy_files.len()
+        } else {
+            self.files.len()
         };
-        if proj_indices
-            .iter()
-            .any(|&col| col >= self.physical_schema.len())
-        {
-            return Err(exn::Exn::new(IoError::internal(
-                "Parquet projection index is outside the table schema",
-            )));
+        let phys_len = self.physical_schema.len();
+        let mut listed = Vec::with_capacity(num_files);
+        let mut files = Vec::with_capacity(num_files);
+        for file_idx in 0..num_files {
+            if self
+                .hive
+                .can_prune_file(file_idx, &self.schema, phys_len, &zone_filters)
+            {
+                continue;
+            }
+            // Only recorded lengths: whether a worker has loaded a footer must not change
+            // the listing.
+            files.push(if lazy {
+                let lf = &self.lazy_files[file_idx];
+                (lf.key.as_str(), lf.known_size.unwrap_or(0))
+            } else {
+                let cf = &self.files[file_idx];
+                (cf.key.as_str(), cf.file_size)
+            });
+            listed.push(file_idx);
         }
-        let is_zero_col_unfiltered =
-            proj_indices.is_empty() && filters.is_empty() && runtime_filters.is_empty();
-        let enable_prefetch = self.object_store.is_some()
-            && self.object_store_opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced
-            && !is_zero_col_unfiltered;
-        let mut rg_plans: Vec<RgPrefetchPlan> = Vec::new();
-        let filter_feedback = (!filters.is_empty() || !runtime_filters.is_empty())
-            .then(|| AdaptiveFilterFeedback::new(self.physical_schema.len()));
-
-        let requested = requested_columns(physical, &proj_indices, filters, runtime_filters);
-        let page_predicates = collect_table_early_predicates(physical, runtime_filters, filters);
-        let planned_columns = scan_chunk_columns(&proj_indices, &page_predicates);
-        let mut bloom_state = bloom::BloomProbeState::default();
-        let mut page_state = PageIndexProbeState::default();
-        for cf in &self.files {
-            cf.validate_selected(physical, &requested)?;
-            self.plan_cached_file_row_groups(
-                cf,
-                &FileRowGroupPlan {
-                    file_schema: &self.physical_schema,
-                    projection: &proj_indices,
-                    morsel_projection: proj_opt.clone(),
-                    page_predicates: &page_predicates,
-                    planned_columns: &planned_columns,
-                    runtime_filters: &rf_arc,
-                    scan_filters: &sf_arc,
-                    filter_feedback: filter_feedback.as_ref(),
-                    alignment: None,
-                    m_size,
-                    whole_groups,
-                    file_prefetch: enable_prefetch
-                        && cf.resident_object().is_none()
-                        && !crate::parquet_variant::has_nested_parquet_fields(&cf.metadata),
-                },
-                |rg| has_empty_rf || excludes(rg),
-                &mut bloom_state,
-                &mut page_state,
-                &mut stats,
-                &mut rg_plans,
-                &mut pending,
-            )?;
+        if files.is_empty() {
+            return Ok(None);
         }
-
-        Ok((self.finish_morsels(pending, rg_plans), stats))
+        let Some(owners) = assign(&files).filter(|owners| owners.len() == files.len()) else {
+            return Ok(None);
+        };
+        let mut owned = vec![false; num_files];
+        for (&file_idx, &own) in listed.iter().zip(&owners) {
+            owned[file_idx] = own;
+        }
+        let (morsels, mut stats) = self.plan_files(
+            projection,
+            filters,
+            runtime_filters,
+            morsel_size,
+            drivers,
+            Some(&owned),
+        )?;
+        // The owner of the first listed file also reports the files pruned before listing.
+        if owners[0] {
+            let unlisted = self.pre_pruned_files + (num_files - files.len());
+            stats.total_files += unlisted;
+            stats.pruned_files += unlisted;
+        }
+        Ok(Some((morsels, stats)))
     }
 
     fn read_morsel(
@@ -2498,12 +2487,157 @@ struct FileRowGroupPlan<'a> {
 }
 
 impl ParquetTableSource {
+    /// Plans the scan's splits, of only the files that `owned` marks, by position across
+    /// `files` or `lazy_files`, when it is given. File counts then cover only the owned
+    /// files, without the files pruned before planning.
+    fn plan_files(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        morsel_size: usize,
+        drivers: usize,
+        owned: Option<&[bool]>,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        if self.files.is_empty() && self.lazy_files.is_empty() {
+            return Ok((
+                Vec::new(),
+                ScanPlanStats {
+                    total_files: self.pre_pruned_files,
+                    pruned_files: self.pre_pruned_files,
+                    ..Default::default()
+                },
+            ));
+        }
+        let physical = &self.physical_schema;
+        if !self.lazy_files.is_empty()
+            || self.files.iter().any(|file| !file.is_identity(physical))
+            || self.schema().len() != physical.len()
+            || projection.is_some_and(|cols| cols.iter().any(|&i| i >= physical.len()))
+            || filters.iter().any(|e| !expr_only_uses_schema(e, physical))
+            || runtime_filters
+                .iter()
+                .any(|f| physical.index_of(&f.column_name).is_none())
+        {
+            return self.plan_lazy_or_hive_morsels(
+                projection,
+                filters,
+                runtime_filters,
+                morsel_size,
+                owned,
+            );
+        }
+        let m_size = morsel_size.max(1);
+        let proj_opt = projection.map(|p| p.to_vec());
+        let mut pending = Vec::new();
+        let files: Vec<&CachedParquetFile> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| owned.is_none_or(|owned| owned[idx]))
+            .map(|(_, cf)| cf)
+            .collect();
+        let pre_pruned = if owned.is_some() {
+            0
+        } else {
+            self.pre_pruned_files
+        };
+        let mut stats = ScanPlanStats {
+            total_files: files.len() + pre_pruned,
+            pruned_files: pre_pruned,
+            ..Default::default()
+        };
+
+        let has_empty_rf = runtime_filters
+            .iter()
+            .any(|rf| matches!(rf.kind, RuntimeFilterKind::Empty));
+        let mut zone_filters = filters.to_vec();
+        for rf in runtime_filters {
+            zone_filters.push(rf.to_zone_map_expr_for_schema(&self.physical_schema));
+        }
+
+        let sparse = SparseRowGroups::new(&self.physical_schema, runtime_filters);
+        let excludes = |stats: &[Option<ColumnStats>]| {
+            sparse.excludes(stats)
+                || can_prune_with_filters(&zone_filters, &self.physical_schema, stats)
+        };
+        let threshold = parallel_row_group_threshold(drivers);
+        let whole_groups = !has_empty_rf
+            && files.iter().map(|cf| cf.rg_stats.len()).sum::<usize>() >= threshold
+            && files
+                .iter()
+                .flat_map(|cf| &cf.rg_stats)
+                .filter(|rg| !excludes(rg))
+                .take(threshold)
+                .count()
+                == threshold;
+        let rf_arc = Arc::new(runtime_filters.to_vec());
+        let sf_arc = Arc::new(filters.to_vec());
+        let proj_indices: Vec<usize> = match projection {
+            Some(p) => p.to_vec(),
+            None => (0..self.schema().len()).collect(),
+        };
+        if proj_indices
+            .iter()
+            .any(|&col| col >= self.physical_schema.len())
+        {
+            return Err(exn::Exn::new(IoError::internal(
+                "Parquet projection index is outside the table schema",
+            )));
+        }
+        let is_zero_col_unfiltered =
+            proj_indices.is_empty() && filters.is_empty() && runtime_filters.is_empty();
+        let enable_prefetch = self.object_store.is_some()
+            && self.object_store_opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced
+            && !is_zero_col_unfiltered;
+        let mut rg_plans: Vec<RgPrefetchPlan> = Vec::new();
+        let filter_feedback = (!filters.is_empty() || !runtime_filters.is_empty())
+            .then(|| AdaptiveFilterFeedback::new(self.physical_schema.len()));
+
+        let requested = requested_columns(physical, &proj_indices, filters, runtime_filters);
+        let page_predicates = collect_table_early_predicates(physical, runtime_filters, filters);
+        let planned_columns = scan_chunk_columns(&proj_indices, &page_predicates);
+        let mut bloom_state = bloom::BloomProbeState::default();
+        let mut page_state = PageIndexProbeState::default();
+        for cf in files {
+            cf.validate_selected(physical, &requested)?;
+            self.plan_cached_file_row_groups(
+                cf,
+                &FileRowGroupPlan {
+                    file_schema: &self.physical_schema,
+                    projection: &proj_indices,
+                    morsel_projection: proj_opt.clone(),
+                    page_predicates: &page_predicates,
+                    planned_columns: &planned_columns,
+                    runtime_filters: &rf_arc,
+                    scan_filters: &sf_arc,
+                    filter_feedback: filter_feedback.as_ref(),
+                    alignment: None,
+                    m_size,
+                    whole_groups,
+                    file_prefetch: enable_prefetch
+                        && cf.resident_object().is_none()
+                        && !crate::parquet_variant::has_nested_parquet_fields(&cf.metadata),
+                },
+                |rg| has_empty_rf || excludes(rg),
+                &mut bloom_state,
+                &mut page_state,
+                &mut stats,
+                &mut rg_plans,
+                &mut pending,
+            )?;
+        }
+
+        Ok((self.finish_morsels(pending, rg_plans), stats))
+    }
+
     fn plan_lazy_or_hive_morsels(
         &self,
         projection: Option<&[usize]>,
         filters: &[Expr],
         runtime_filters: &[RuntimeFilter],
         morsel_size: usize,
+        owned: Option<&[bool]>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         let m_size = morsel_size.max(1);
         let num_files = if !self.lazy_files.is_empty() {
@@ -2511,9 +2645,13 @@ impl ParquetTableSource {
         } else {
             self.files.len()
         };
+        let (listed_files, pre_pruned) = match owned {
+            Some(owned) => (owned.iter().filter(|&&own| own).count(), 0),
+            None => (num_files, self.pre_pruned_files),
+        };
         let mut stats = ScanPlanStats {
-            total_files: num_files + self.pre_pruned_files,
-            pruned_files: self.pre_pruned_files,
+            total_files: listed_files + pre_pruned,
+            pruned_files: pre_pruned,
             ..Default::default()
         };
 
@@ -2571,7 +2709,7 @@ impl ParquetTableSource {
         let mut pending = Vec::new();
         let mut surviving_indices = Vec::with_capacity(num_files);
 
-        for file_idx in 0..num_files {
+        for file_idx in (0..num_files).filter(|&idx| owned.is_none_or(|owned| owned[idx])) {
             if has_empty_rf
                 || self
                     .hive
@@ -3056,4 +3194,152 @@ fn make_os_morsel_ctx(
             prefetch_ticket: None,
         })
     })
+}
+
+#[cfg(test)]
+mod worker_file_tests {
+    use std::sync::Arc;
+
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    use super::ParquetTableSource;
+    use crate::stage_scan::decode_io_stage_scan;
+    use crate::stage_scan::IoStageScanPayload;
+    use crate::stage_scan::ParquetStageFile;
+    use crate::stage_scan::ParquetStageScan;
+    use crate::stage_scan::WireSchema;
+    use crate::table_source::TableSource;
+
+    const FILES: i64 = 6;
+    const ROWS: i64 = 100;
+    const WORKERS: usize = 3;
+
+    /// Writes `ROWS` ids starting at `first` and returns the file's length.
+    fn write_ids(path: &std::path::Path, first: i64) -> u64 {
+        let schema = Arc::new(parse_message_type("message t { REQUIRED INT64 id; }").unwrap());
+        let file = std::fs::File::create(path).unwrap();
+        let props = Arc::new(WriterProperties::builder().build());
+        let mut writer = SerializedFileWriter::new(file, schema, props).unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        let mut column = group.next_column().unwrap().unwrap();
+        column
+            .typed::<parquet::data_type::Int64Type>()
+            .write_batch(&(first..first + ROWS).collect::<Vec<_>>(), None, None)
+            .unwrap();
+        column.close().unwrap();
+        group.close().unwrap();
+        writer.close().unwrap();
+        std::fs::metadata(path).unwrap().len()
+    }
+
+    /// Workers that choose owners from a stage descriptor's listing read only the footers of
+    /// their own files, and together they read every row exactly once.
+    #[test]
+    fn worker_file_owners_open_only_their_own_footers() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<(String, u64)> = (0..FILES)
+            .map(|i| {
+                let path = dir.path().join(format!("part-{i}.parquet"));
+                let len = write_ids(&path, i * ROWS);
+                (path.to_string_lossy().into_owned(), len)
+            })
+            .collect();
+        let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+        let open = || {
+            let scan = ParquetStageScan {
+                hidden_virtual_cols: 0,
+                physical_schema: WireSchema::from(&schema),
+                hive_fields: vec![],
+                files: files
+                    .iter()
+                    .map(|(key, len)| ParquetStageFile {
+                        key: key.clone(),
+                        hive_values: vec![],
+                        file_size: Some(*len),
+                        file_rows: Some(ROWS as u64),
+                        footer_blob_idx: None,
+                    })
+                    .collect(),
+                // Skip the local descriptor cache so every file stays lazy.
+                pre_pruned_files: 1,
+                fallback_rows_per_file: 0,
+                fallback_bytes_per_file: 0,
+            };
+            ParquetTableSource::from_stage_scan("t", scan, &[], Default::default()).unwrap()
+        };
+
+        // A file whose footer was never read keeps its recorded length and row count.
+        let source = open();
+        let encoded = source.encode_stage_source(&[]).unwrap().unwrap();
+        let (IoStageScanPayload::Parquet(scan), blobs, _) = decode_io_stage_scan(&encoded).unwrap()
+        else {
+            panic!("expected a Parquet stage scan");
+        };
+        assert!(blobs.is_empty());
+        let recorded: Vec<_> = scan
+            .files
+            .iter()
+            .map(|f| (f.key.clone(), f.file_size, f.file_rows))
+            .collect();
+        let expected: Vec<_> = files
+            .iter()
+            .map(|(key, len)| (key.clone(), Some(*len), Some(ROWS as u64)))
+            .collect();
+        assert_eq!(recorded, expected);
+
+        // A worker that declines the listing has read no footer.
+        assert!(source
+            .plan_worker_files(None, &[], &[], 0, 4096, 4, &mut |_| None)
+            .unwrap()
+            .is_none());
+        assert!(source.lazy_files.iter().all(|f| f.loaded.get().is_none()));
+
+        let mut listings = Vec::new();
+        let mut ids = Vec::new();
+        let mut reported_files = 0;
+        for worker in 0..WORKERS {
+            let source = open();
+            let mut owners = Vec::new();
+            let (morsels, stats) = source
+                .plan_worker_files(None, &[], &[], 0, 4096, 4, &mut |listed| {
+                    listings.push(
+                        listed
+                            .iter()
+                            .map(|&(name, bytes)| (name.to_owned(), bytes))
+                            .collect::<Vec<_>>(),
+                    );
+                    owners = (0..listed.len()).map(|i| i % WORKERS == worker).collect();
+                    Some(owners.clone())
+                })
+                .unwrap()
+                .expect("the listing is assigned");
+            let loaded: Vec<bool> = source
+                .lazy_files
+                .iter()
+                .map(|f| f.loaded.get().is_some())
+                .collect();
+            assert_eq!(loaded, owners, "worker {worker}");
+            reported_files += stats.total_files;
+            for morsel in &morsels {
+                for batch in source.read_morsel(morsel, 4096).unwrap() {
+                    let batch = batch.compact();
+                    ids.extend((0..batch.num_rows).map(|row| match batch.get_row(row)[0] {
+                        ScalarValue::Int64(id) => id,
+                        ref other => panic!("unexpected {other:?}"),
+                    }));
+                }
+            }
+        }
+        assert!(listings.iter().all(|listing| *listing == files));
+        // Each listed file once, and the pre-pruned file once by the first file's owner.
+        assert_eq!(reported_files, FILES as usize + 1);
+        ids.sort_unstable();
+        assert_eq!(ids, (0..FILES * ROWS).collect::<Vec<_>>());
+    }
 }

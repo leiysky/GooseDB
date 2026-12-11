@@ -210,14 +210,16 @@ impl goose_vector::CustomMorsel for WholeFile {
     }
 }
 
-/// A whole file holds at most this fraction of one worker's bytes, so the 25% placement
-/// slack still balances owners that cannot split a file.
-const WHOLE_FILE_SHARE: u128 = 4;
+/// A whole file holds at most this multiple of one worker's average bytes. Placement fills
+/// owners to 125% of the average before any overflows, so an owner exceeds that by at most
+/// one such file, while every worker opens only its own files instead of every footer.
+const MAX_WHOLE_FILE_SKEW: u128 = 2;
 
 /// Which of `files` this worker owns, placed with the stage's range placement as ranges
 /// that are never subdivided. Every worker computes the same owners from the same listing,
-/// so the owners partition the files. Declines a listing with too few or too uneven files
-/// to balance whole.
+/// so the owners partition the files. Declines a listing with fewer files than workers,
+/// which would leave a worker idle, or with a file larger than `MAX_WHOLE_FILE_SKEW`
+/// workers' average share.
 fn owned_whole_files(
     files: &[(&str, u64)],
     ring: &[u64],
@@ -228,7 +230,9 @@ fn owned_whole_files(
     let bytes = |size: u64| u128::from(size.max(1));
     let total: u128 = files.iter().map(|&(_, size)| bytes(size)).sum();
     let largest = files.iter().map(|&(_, size)| bytes(size)).max();
-    if largest.is_none_or(|largest| largest * WHOLE_FILE_SHARE * ring.len() as u128 > total) {
+    if files.len() < ring.len()
+        || largest.is_none_or(|largest| largest * ring.len() as u128 > total * MAX_WHOLE_FILE_SKEW)
+    {
         return Ok(None);
     }
     let mut units: Vec<IoMorsel> = files
@@ -762,20 +766,22 @@ mod tests {
         assert!(forward.iter().eq(backward.iter().rev()));
     }
 
-    /// A listing with fewer files than a balanced whole-file placement needs is declined.
+    /// A listing with fewer files than workers, or with one file over twice a worker's
+    /// average share, is declined.
     #[test]
     fn whole_file_affinity_declines_uneven_listings() {
         let ring = [5, 9, 13];
         assert!(owned_whole_files(&[], &ring, 0, false, None)
             .unwrap()
             .is_none());
-        let few = [("a", 10), ("b", 10), ("c", 10), ("d", 10)];
+        let few = [("a", 10), ("b", 10)];
         assert!(owned_whole_files(&few, &ring, 0, false, None)
             .unwrap()
             .is_none());
         let names: Vec<String> = (0..64).map(|i| format!("f{i}")).collect();
         let mut skewed: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), 10)).collect();
-        skewed[0].1 = 1_000;
+        // 2,000 of 2,630 bytes is over twice the 877-byte share of each of three workers.
+        skewed[0].1 = 2_000;
         assert!(owned_whole_files(&skewed, &ring, 0, false, None)
             .unwrap()
             .is_none());
@@ -783,5 +789,29 @@ mod tests {
         assert!(owned_whole_files(&skewed, &ring, 0, false, None)
             .unwrap()
             .is_some());
+    }
+
+    /// Two equal files per worker are placed whole: 32 workers each own exactly two of 64
+    /// files, so no worker opens another worker's footer.
+    #[test]
+    fn whole_file_affinity_places_two_equal_files_per_worker() {
+        let names: Vec<String> = (0..64)
+            .map(|i| format!("s3://warehouse/t/data/{i:05}.parquet"))
+            .collect();
+        let files: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), 1 << 30)).collect();
+        let ring: Vec<u64> = (0..32).map(|i| 1_000 + i * 37).collect();
+        for shared_cache in [false, true] {
+            let mut owners = vec![0; files.len()];
+            for shard in 0..ring.len() {
+                let owned = owned_whole_files(&files, &ring, shard, shared_cache, None)
+                    .unwrap()
+                    .expect("64 equal files are placed whole on 32 workers");
+                assert_eq!(owned.iter().filter(|&&own| own).count(), 2, "{shard}");
+                for (index, _) in owned.iter().enumerate().filter(|(_, own)| **own) {
+                    owners[index] += 1;
+                }
+            }
+            assert!(owners.iter().all(|&count| count == 1), "{shared_cache}");
+        }
     }
 }
