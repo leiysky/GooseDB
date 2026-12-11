@@ -730,22 +730,36 @@ const SCALAR_UTF8_TRUNC_UPPER: u8 = 19;
 const SCALAR_BINARY_TRUNC_UPPER: u8 = 20;
 
 pub(super) fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    &s[..s.floor_char_boundary(max_bytes)]
 }
 
-/// Encode a stripe/table min (`is_upper = false`) or max (`is_upper = true`) scalar bound.
-///
-/// Strings and binary values longer than [`MAX_SCALAR_BYTES_LEN`] (64 bytes) are truncated with an
-/// explicit tag matching `PGI1` rules: a truncated lower bound remains a sound inclusive lower
-/// bound, while a truncated upper bound decodes to `None` (skipping upper-bound pruning) so long
-/// text/JSON/log columns never bloat the FlatBuffers catalog.
+pub(super) fn utf8_prefix_upper(s: &str) -> Option<String> {
+    let prefix = truncate_utf8_prefix(s, MAX_SCALAR_BYTES_LEN);
+    for (i, c) in prefix.char_indices().rev() {
+        let next = match c {
+            char::MAX => continue,
+            '\u{d7ff}' => '\u{e000}',
+            _ => char::from_u32(u32::from(c) + 1)?,
+        };
+        if i + next.len_utf8() <= MAX_SCALAR_BYTES_LEN {
+            let mut upper = prefix[..i].to_owned();
+            upper.push(next);
+            return Some(upper);
+        }
+    }
+    None
+}
+
+pub(super) fn binary_prefix_upper(bytes: &[u8]) -> Option<Vec<u8>> {
+    let prefix = &bytes[..MAX_SCALAR_BYTES_LEN];
+    let i = prefix.iter().rposition(|&b| b != u8::MAX)?;
+    let mut upper = prefix[..=i].to_vec();
+    upper[i] += 1;
+    Some(upper)
+}
+
+/// Encode a stripe/table bound using at most 64 payload bytes for byte strings.
+/// A shortened upper bound uses the ordinary scalar tag so older readers can also prune with it.
 pub(super) fn encode_scalar_bound(val: &ScalarValue, is_upper: bool) -> Result<Vec<u8>, IoError> {
     let mut out = Vec::new();
     match val {
@@ -798,29 +812,27 @@ pub(super) fn encode_scalar_bound(val: &ScalarValue, is_upper: bool) -> Result<V
                 out.reserve(1 + s.len());
                 out.push(SCALAR_UTF8);
                 out.extend_from_slice(s.as_bytes());
+            } else if is_upper {
+                if let Some(upper) = utf8_prefix_upper(s) {
+                    out.push(SCALAR_UTF8);
+                    out.extend_from_slice(upper.as_bytes());
+                }
             } else {
-                let prefix = truncate_utf8_prefix(s, MAX_SCALAR_BYTES_LEN);
-                out.reserve(1 + prefix.len());
-                out.push(if is_upper {
-                    SCALAR_UTF8_TRUNC_UPPER
-                } else {
-                    SCALAR_UTF8_TRUNC_LOWER
-                });
-                out.extend_from_slice(prefix.as_bytes());
+                out.push(SCALAR_UTF8_TRUNC_LOWER);
+                out.extend_from_slice(truncate_utf8_prefix(s, MAX_SCALAR_BYTES_LEN).as_bytes());
             }
         }
         ScalarValue::Binary(b) => {
             if b.len() <= MAX_SCALAR_BYTES_LEN {
-                out.reserve(1 + b.len());
                 out.push(SCALAR_BINARY);
                 out.extend_from_slice(b);
+            } else if is_upper {
+                if let Some(upper) = binary_prefix_upper(b) {
+                    out.push(SCALAR_BINARY);
+                    out.extend_from_slice(&upper);
+                }
             } else {
-                out.reserve(1 + MAX_SCALAR_BYTES_LEN);
-                out.push(if is_upper {
-                    SCALAR_BINARY_TRUNC_UPPER
-                } else {
-                    SCALAR_BINARY_TRUNC_LOWER
-                });
+                out.push(SCALAR_BINARY_TRUNC_LOWER);
                 out.extend_from_slice(&b[..MAX_SCALAR_BYTES_LEN]);
             }
         }

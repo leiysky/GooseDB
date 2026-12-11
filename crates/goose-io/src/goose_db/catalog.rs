@@ -189,6 +189,7 @@ impl CatalogSegmentRef {
 #[derive(Clone, Debug)]
 pub(super) struct VerifiedSegment {
     bytes: Bytes,
+    ordered_skip_indexes: bool,
 }
 
 impl VerifiedSegment {
@@ -208,7 +209,29 @@ impl VerifiedSegment {
                 seg.version()
             )));
         }
-        Ok(Self { bytes })
+        // Check once per segment so probing many stripes keeps logarithmic sparse lookups.
+        let tables = seg
+            .tables()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.stripes());
+        let ops = seg.ops().into_iter().flatten().flat_map(|op| {
+            [op.stripes(), op.table().and_then(|t| t.stripes())]
+                .into_iter()
+                .flatten()
+        });
+        let ordered_skip_indexes = tables.chain(ops).all(|batch| {
+            let chunks = batch
+                .stripe_ids()
+                .map_or(0, |ids| ids.len())
+                .saturating_mul(batch.num_columns() as usize);
+            sorted_spans(batch.bloom_spans(), chunks)
+                && sorted_spans(batch.page_dict_mask_spans(), chunks)
+        });
+        Ok(Self {
+            bytes,
+            ordered_skip_indexes,
+        })
     }
 
     #[inline]
@@ -270,8 +293,7 @@ pub(super) struct MergedColumnSummary {
     pub(super) max: Option<ScalarValue>,
     /// True if any non-all-null stripe lacked a valid lower bound (e.g. NaN float / Variant).
     pub(super) min_incomplete: bool,
-    /// True if any non-all-null stripe lacked a valid upper bound (e.g. NaN / Variant / >64B
-    /// string).
+    /// True if any non-all-null stripe lacked a valid upper bound.
     pub(super) max_incomplete: bool,
     /// True if at least one non-null value exists across merged stripes.
     pub(super) has_non_null: bool,
@@ -383,9 +405,6 @@ impl MergedColumnSummary {
         }
         if self.max_incomplete {
             self.max = None;
-        } else if other.max.as_ref().is_some_and(scalar_exceeds_bound_len) {
-            self.max_incomplete = true;
-            self.max = None;
         } else {
             match (&self.max, &other.max) {
                 (Some(a), Some(b)) => {
@@ -443,10 +462,6 @@ impl MergedColumnSummary {
             }
             match &col.max {
                 None => {
-                    self.max_incomplete = true;
-                    self.max = None;
-                }
-                Some(b) if scalar_exceeds_bound_len(b) => {
                     self.max_incomplete = true;
                     self.max = None;
                 }
@@ -618,6 +633,7 @@ impl CatalogView {
             stripe_idx: local_idx,
             num_columns: batch.num_columns() as usize,
             committed_end: run.committed_end,
+            ordered_skip_indexes: seg.ordered_skip_indexes,
         })
     }
 
@@ -691,6 +707,7 @@ pub(super) struct StripeView<'a> {
     stripe_idx: usize,
     num_columns: usize,
     pub(super) committed_end: u64,
+    ordered_skip_indexes: bool,
 }
 
 impl<'a> StripeView<'a> {
@@ -728,6 +745,7 @@ impl<'a> StripeView<'a> {
             chunk_idx,
             stripe_rows: self.num_rows(),
             committed_end: self.committed_end,
+            ordered_skip_indexes: self.ordered_skip_indexes,
         })
     }
 
@@ -762,6 +780,17 @@ impl<'a> StripeView<'a> {
             columns,
         })
     }
+}
+
+fn sorted_spans(
+    spans: Option<flatbuffers::Vector<'_, fb::IndexedBlockSpan>>,
+    chunks: usize,
+) -> bool {
+    let mut prev = None;
+    spans.into_iter().flatten().all(|span| {
+        let idx = span.chunk_idx();
+        (idx as usize) < chunks && prev.replace(idx).is_none_or(|p| p < idx)
+    })
 }
 
 fn find_indexed_span(
@@ -869,6 +898,7 @@ pub(super) struct ColumnChunkView<'a> {
     chunk_idx: usize,
     stripe_rows: u64,
     committed_end: u64,
+    ordered_skip_indexes: bool,
 }
 
 impl<'a> ColumnChunkView<'a> {
@@ -967,6 +997,9 @@ impl<'a> ColumnChunkView<'a> {
     /// Data-area span of this chunk's optional page-level dictionary inverted bitmap. A span with
     /// a length no bitmap can have, or one outside the committed data, reads as absent.
     pub(super) fn page_dict_mask_span(&self) -> Option<BlockSpan> {
+        if !self.ordered_skip_indexes {
+            return None;
+        }
         advisory_span(
             self.batch.page_dict_mask_spans(),
             self.chunk_idx_u32(),
@@ -978,6 +1011,9 @@ impl<'a> ColumnChunkView<'a> {
     /// Data-area span of this chunk's optional stripe Bloom filter. A span with a length no
     /// filter can have, or one outside the committed data, reads as absent.
     pub(super) fn bloom_span(&self) -> Option<BlockSpan> {
+        if !self.ordered_skip_indexes {
+            return None;
+        }
         advisory_span(
             self.batch.bloom_spans(),
             self.chunk_idx_u32(),
@@ -1320,26 +1356,18 @@ pub(super) fn validate_stripe_batch(
             ));
         }
     }
-    let check_sorted_spans =
-        |spans: Option<flatbuffers::Vector<'_, fb::IndexedBlockSpan>>| -> Result<(), IoError> {
-            if let Some(vec) = spans {
-                let mut prev: Option<u32> = None;
-                for i in 0..vec.len() {
-                    let idx = vec.get(i).chunk_idx();
-                    if idx as usize >= n || prev.is_some_and(|p| idx <= p) {
-                        exn::bail!(IoError::data_corruption(
-                            "Goose StripeBatch sparse span indices out of order or range"
-                        ));
-                    }
-                    prev = Some(idx);
-                }
-            }
-            Ok(())
-        };
-    check_sorted_spans(batch.dict_spans())?;
-    check_sorted_spans(batch.fsst_spans())?;
-    check_sorted_spans(batch.zstd_dict_spans())?;
-    check_sorted_spans(batch.blob_spans())?;
+    for spans in [
+        batch.dict_spans(),
+        batch.fsst_spans(),
+        batch.zstd_dict_spans(),
+        batch.blob_spans(),
+    ] {
+        if !sorted_spans(spans, n) {
+            exn::bail!(IoError::data_corruption(
+                "Goose StripeBatch sparse span indices out of order or range"
+            ));
+        }
+    }
     if let Some(vec) = batch.chunk_metadata() {
         let mut prev: Option<u32> = None;
         for i in 0..vec.len() {
@@ -2155,7 +2183,7 @@ fn normalize_summary_bound(bound: &ScalarValue, is_upper: bool) -> Option<Scalar
     match bound {
         ScalarValue::Utf8(s) if s.len() > MAX_SCALAR_BYTES_LEN => {
             if is_upper {
-                None
+                super::schema::utf8_prefix_upper(s).map(ScalarValue::Utf8)
             } else {
                 Some(ScalarValue::Utf8(
                     super::schema::truncate_utf8_prefix(s, MAX_SCALAR_BYTES_LEN).to_owned(),
@@ -2164,7 +2192,7 @@ fn normalize_summary_bound(bound: &ScalarValue, is_upper: bool) -> Option<Scalar
         }
         ScalarValue::Binary(b) if b.len() > MAX_SCALAR_BYTES_LEN => {
             if is_upper {
-                None
+                super::schema::binary_prefix_upper(b).map(ScalarValue::Binary)
             } else {
                 Some(ScalarValue::Binary(b[..MAX_SCALAR_BYTES_LEN].to_vec()))
             }

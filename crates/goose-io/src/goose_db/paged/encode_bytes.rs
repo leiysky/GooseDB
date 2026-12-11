@@ -18,6 +18,7 @@ use std::io::Seek;
 use std::io::Write;
 
 use exn::Result;
+use goose_ir::hash::hash_bytes;
 use goose_ir::ScalarValue;
 use goose_vector::Bitmap;
 
@@ -57,6 +58,7 @@ use crate::goose_db::fsst::FsstTable;
 use crate::goose_db::io_error;
 use crate::goose_db::schema::TableHll;
 use crate::goose_db::skip_index::build_page_dict_masks;
+use crate::goose_db::skip_index::build_stripe_bloom;
 use crate::goose_db::stripe::DistinctCount;
 use crate::IoError;
 
@@ -750,6 +752,9 @@ pub(super) fn write_bytes_column<'a>(
         .as_ref()
         .zip(dict_codes.as_ref())
         .and_then(|(dv, codes)| build_page_dict_masks(codes, nulls, page_rows, dv.len()));
+    let bloom_filter = dict_entries
+        .as_ref()
+        .and_then(|values| build_stripe_bloom(non_null, values.iter().map(|v| hash_bytes(v))));
     let dict_span = dict_sidecar
         .map(|bytes| write_block_span(out, &bytes))
         .transpose()?;
@@ -775,6 +780,7 @@ pub(super) fn write_bytes_column<'a>(
     Ok(PagedColumnWriteResult {
         meta: PagedColumnMeta {
             dict: dict_span,
+            bloom_filter,
             fsst: fsst_span,
             zstd_dict: zstd_dict_span,
             page_dict_masks,

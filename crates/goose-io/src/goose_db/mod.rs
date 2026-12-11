@@ -144,7 +144,7 @@ const ROOT_BYTES: usize = 80;
 const ROOT_SLOTS: usize = 2;
 const DATA_START: u64 = (ROOT_SLOTS * ROOT_BYTES) as u64;
 const MAX_CATALOG_BYTES: usize = 64 << 20;
-const REMOTE_TAIL_BYTES: u64 = 65_536;
+const REMOTE_TAIL_BYTES: u64 = 512 << 10;
 /// Opens of a local file that grows while it is read. Each retry follows a commit that landed
 /// between taking the file length and reading the root slots.
 const LOCAL_OPEN_ATTEMPTS: usize = 4;

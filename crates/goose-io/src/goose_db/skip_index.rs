@@ -23,11 +23,11 @@
 //!   data area after their stripe's Bloom filters; the catalog keeps only a checksummed span per
 //!   chunk, so opening a file, counting rows or scanning without a NULL-rejecting predicate on a
 //!   dictionary column reads none of their bytes.
-//! - Stripe-level Split-Block Bloom Filters over the non-null values of a high-cardinality,
-//!   non-dictionary column let planning skip a whole stripe when every probed literal misses. The
-//!   filters live in the data area after their stripe's column chunks, and the catalog keeps only a
-//!   checksummed span per chunk, so opening a file or planning a scan without equality or `IN`
-//!   predicates reads none of their bytes.
+//! - Stripe-level Split-Block Bloom Filters over the non-null values of a selective column let
+//!   planning skip a whole stripe when every probed literal misses. The filters live in the data
+//!   area after their stripe's column chunks, and the catalog keeps only a checksummed span per
+//!   chunk, so opening a file or planning a scan without equality or `IN` predicates reads none of
+//!   their bytes.
 //!
 //! Both are advisory: readers that predate them read files identically, and a reader that finds an
 //! entry whose size or checksum does not match falls back to reading every page or stripe.
@@ -63,14 +63,16 @@ const BLOOM_BLOCK_BITS: usize = BLOOM_BLOCK_BYTES * 8;
 const BLOOM_BITS_PER_KEY: usize = 10;
 /// A filter that would fall below this density after hitting `MAX_BLOOM_BLOCKS` is not written.
 const BLOOM_MIN_BITS_PER_KEY: usize = 8;
-/// 32 KiB of filter blocks per column chunk.
-const MAX_BLOOM_BLOCKS: usize = 1_024;
+/// 256 KiB of filter blocks per column chunk.
+const MAX_BLOOM_BLOCKS: usize = 8_192;
 const MAX_BLOOM_KEYS: usize = MAX_BLOOM_BLOCKS * BLOOM_BLOCK_BITS / BLOOM_MIN_BITS_PER_KEY;
 /// Largest encoded filter: the header and `MAX_BLOOM_BLOCKS` blocks.
 pub(super) const MAX_BLOOM_FILTER_BYTES: usize =
     BLOOM_HEADER_BYTES + MAX_BLOOM_BLOCKS * BLOOM_BLOCK_BYTES;
 /// Smaller chunks are cheap to scan and their zone maps are already tight.
 const MIN_BLOOM_VALUES: usize = 1_024;
+/// Smaller dictionaries already provide a cheap exact membership test.
+const MIN_BLOOM_DICT_KEYS: usize = 32;
 /// `IN` lists longer than this are not probed.
 const MAX_BLOOM_PROBES: usize = 64;
 /// Odd multipliers that pick one bit in each 32-bit word of a block.
@@ -278,13 +280,12 @@ fn hash_literal(data_type: &DataType, lit: &ScalarValue) -> Option<u64> {
 /// Builds a stripe Bloom filter for a non-dictionary column chunk of a supported type when it has
 /// at least `MIN_BLOOM_VALUES` non-null values and few enough distinct values to keep
 /// `BLOOM_MIN_BITS_PER_KEY` within `MAX_BLOOM_BLOCKS`.
-pub(super) fn build_stripe_bloom(
+pub(super) fn build_flat_bloom(
     data_type: &DataType,
     flat: &FlatVector,
     nulls: Option<&Bitmap>,
-    dictionary_encoded: bool,
 ) -> Option<Bytes> {
-    if dictionary_encoded || !bloom_supported(data_type) {
+    if !bloom_supported(data_type) {
         return None;
     }
     let rows = flat.len();
@@ -305,11 +306,25 @@ pub(super) fn build_stripe_bloom(
     if hashes.len() < 2 {
         return None;
     }
+    Some(encode_bloom(hashes.into_iter()))
+}
+
+/// Distinct dictionary entries are already deduplicated. Hash them directly into the blocks.
+pub(super) fn build_stripe_bloom(
+    non_null: u64,
+    hashes: impl ExactSizeIterator<Item = u64>,
+) -> Option<Bytes> {
+    (non_null >= MIN_BLOOM_VALUES as u64
+        && (MIN_BLOOM_DICT_KEYS..=MAX_BLOOM_KEYS).contains(&hashes.len()))
+    .then(|| encode_bloom(hashes))
+}
+
+fn encode_bloom(hashes: impl ExactSizeIterator<Item = u64>) -> Bytes {
     let num_blocks = (hashes.len() * BLOOM_BITS_PER_KEY)
         .div_ceil(BLOOM_BLOCK_BITS)
         .clamp(1, MAX_BLOOM_BLOCKS);
     let mut blocks = vec![[0u32; BLOOM_WORDS_PER_BLOCK]; num_blocks];
-    for &hash in &hashes {
+    for hash in hashes {
         let block = &mut blocks[bloom_block_index(hash, num_blocks)];
         for (word, bit) in block.iter_mut().zip(bloom_word_bits(hash)) {
             *word |= bit;
@@ -321,7 +336,7 @@ pub(super) fn build_stripe_bloom(
     for word in blocks.iter().flatten() {
         out.extend_from_slice(&word.to_le_bytes());
     }
-    Some(Bytes::from(out))
+    Bytes::from(out)
 }
 
 /// Returns `Some(false)` only when `hash` is definitely absent; `None` for an unrecognized or
@@ -512,7 +527,7 @@ mod tests {
     fn bloom_has_no_false_negatives_and_rejects_absent_keys() {
         let present: Vec<ScalarValue> = (0..4_096).map(|i| ScalarValue::Int64(i * 2)).collect();
         let flat = flat_of(&DataType::Int64, &present);
-        let filter = build_stripe_bloom(&DataType::Int64, &flat, None, false).unwrap();
+        let filter = build_flat_bloom(&DataType::Int64, &flat, None).unwrap();
         for v in &present {
             assert!(!bloom_excludes(&filter, &DataType::Int64, &eq(v.clone())));
         }
@@ -561,7 +576,7 @@ mod tests {
             (DataType::Date32, ScalarValue::Date32 as Make),
         ] {
             let present: Vec<ScalarValue> = (0..4_096).map(|i| make(i * 2)).collect();
-            let filter = build_stripe_bloom(&ty, &flat_of(&ty, &present), None, false).unwrap();
+            let filter = build_flat_bloom(&ty, &flat_of(&ty, &present), None).unwrap();
             for v in &present {
                 assert!(!bloom_excludes(&filter, &ty, &eq(v.clone())), "{ty}");
             }
@@ -576,7 +591,7 @@ mod tests {
         // prunes.
         let present: Vec<ScalarValue> = (0..4_096).map(|i| ScalarValue::Int32(i * 2)).collect();
         let ty = DataType::Int32;
-        let filter = build_stripe_bloom(&ty, &flat_of(&ty, &present), None, false).unwrap();
+        let filter = build_flat_bloom(&ty, &flat_of(&ty, &present), None).unwrap();
         assert!(!bloom_excludes(&filter, &ty, &eq(ScalarValue::Int64(8))));
         assert!((0..64).any(|i| bloom_excludes(&filter, &ty, &eq(ScalarValue::Int64(i * 2 + 1)))));
         assert!(!bloom_excludes(
@@ -599,29 +614,30 @@ mod tests {
 
     #[test]
     fn bloom_build_skips_small_dictionary_and_constant_chunks() {
+        assert!(build_stripe_bloom(1_024, (0..31u32).map(u64::from)).is_none());
+        assert!(build_stripe_bloom(1_023, (0..32u32).map(u64::from)).is_none());
         let strings: Vec<ScalarValue> = (0..2_048)
             .map(|i| ScalarValue::Utf8(format!("k{i}")))
             .collect();
         let flat = flat_of(&DataType::Utf8, &strings);
-        assert!(build_stripe_bloom(&DataType::Utf8, &flat, None, false).is_some());
-        assert!(build_stripe_bloom(&DataType::Utf8, &flat, None, true).is_none());
-        assert!(build_stripe_bloom(&DataType::Binary, &flat, None, false).is_none());
+        assert!(build_flat_bloom(&DataType::Utf8, &flat, None).is_some());
+        assert!(build_flat_bloom(&DataType::Binary, &flat, None).is_none());
         let small = flat_of(&DataType::Utf8, &strings[..100]);
-        assert!(build_stripe_bloom(&DataType::Utf8, &small, None, false).is_none());
+        assert!(build_flat_bloom(&DataType::Utf8, &small, None).is_none());
         let constant = flat_of(&DataType::Utf8, &vec![ScalarValue::Utf8("x".into()); 2_048]);
-        assert!(build_stripe_bloom(&DataType::Utf8, &constant, None, false).is_none());
+        assert!(build_flat_bloom(&DataType::Utf8, &constant, None).is_none());
         let unique: Vec<ScalarValue> = (0..MAX_BLOOM_KEYS as i64 + 1)
             .map(ScalarValue::Int64)
             .collect();
         let wide = flat_of(&DataType::Int64, &unique);
-        assert!(build_stripe_bloom(&DataType::Int64, &wide, None, false).is_none());
+        assert!(build_flat_bloom(&DataType::Int64, &wide, None).is_none());
     }
 
     #[test]
     fn malformed_bloom_bytes_fail_open() {
         let values: Vec<ScalarValue> = (0..2_048).map(|i| ScalarValue::Int64(i * 2)).collect();
         let flat = flat_of(&DataType::Int64, &values);
-        let filter = build_stripe_bloom(&DataType::Int64, &flat, None, false).unwrap();
+        let filter = build_flat_bloom(&DataType::Int64, &flat, None).unwrap();
         let absent = (0..64)
             .map(|i| ScalarValue::Int64(i * 2 + 1))
             .find(|v| bloom_excludes(&filter, &DataType::Int64, &eq(v.clone())))

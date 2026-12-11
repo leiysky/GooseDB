@@ -709,7 +709,12 @@ fn existing_goose_table_append_options_and_bound_normalization() {
         Some(0.0f64.to_le_bytes().as_slice())
     );
     assert_eq!(mem_stats.lower_bounds.get(&3).map(Vec::len), Some(64));
-    assert!(!mem_stats.upper_bounds.contains_key(&3));
+    // A long string keeps a finite upper bound: its 64-byte prefix with the last
+    // character incremented, which still sorts above every value sharing the prefix.
+    assert_eq!(
+        mem_stats.upper_bounds.get(&3).map(Vec::as_slice),
+        Some(format!("{}b", "a".repeat(63)).as_bytes())
+    );
 
     // Create initial .goose Iceberg table, then APPEND with .goose-only `for` encoding WITHOUT
     // repeating `write.format.default = 'goose'` in SinkConfig.

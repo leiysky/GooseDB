@@ -19,6 +19,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use exn::Result;
+use goose_ir::hash::hash_bytes;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -63,6 +64,7 @@ use crate::goose_db::schema::micros_to_nanos;
 use crate::goose_db::schema::nanos_to_micros;
 use crate::goose_db::schema::physical_type_for_ir;
 use crate::goose_db::schema::TableHll;
+use crate::goose_db::skip_index::build_flat_bloom;
 use crate::goose_db::skip_index::build_page_dict_masks;
 use crate::goose_db::skip_index::build_stripe_bloom;
 use crate::goose_db::stripe::BlockSpan;
@@ -817,12 +819,9 @@ pub(in crate::goose_db) fn write_paged_column(
             false,
         ),
     }?;
-    res.meta.bloom_filter = build_stripe_bloom(
-        &field.data_type,
-        &flat,
-        nulls.as_ref(),
-        res.meta.dict.is_some(),
-    );
+    if res.meta.dict.is_none() {
+        res.meta.bloom_filter = build_flat_bloom(&field.data_type, &flat, nulls.as_ref());
+    }
     Ok(res)
 }
 
@@ -1156,6 +1155,19 @@ fn write_int_like_column(
         .as_ref()
         .zip(dict_codes.as_ref())
         .and_then(|(dv, codes)| build_page_dict_masks(codes, nulls, page_rows, dv.len()));
+    let bloom_filter = dict_vals.as_ref().and_then(|values| match kind {
+        IntLikeKind::Int32 | IntLikeKind::Int64 | IntLikeKind::Date32 => build_stripe_bloom(
+            non_null,
+            values.iter().map(|v| hash_bytes(&v.to_le_bytes())),
+        ),
+        IntLikeKind::NarrowDecimal(..) => build_stripe_bloom(
+            non_null,
+            values
+                .iter()
+                .map(|&v| hash_bytes(&i128::from(v).to_le_bytes())),
+        ),
+        _ => None,
+    });
     let dict_span = if let Some(dv) = dict_vals {
         let mut dict_bytes = Vec::with_capacity(4 + dv.len() * 8);
         dict_bytes.extend_from_slice(&(dv.len() as u32).to_le_bytes());
@@ -1171,6 +1183,7 @@ fn write_int_like_column(
     Ok(PagedColumnWriteResult {
         meta: PagedColumnMeta {
             dict: dict_span,
+            bloom_filter,
             page_dict_masks,
             ..summary.meta(kind.physical_type())
         },
