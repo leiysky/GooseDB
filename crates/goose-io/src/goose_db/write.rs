@@ -875,10 +875,21 @@ impl<W: Seek + Write> GooseFragment<W> {
         Ok(fragment)
     }
 
-    /// Bytes of the stripes flushed so far; rows still buffered for the next stripe are not
-    /// counted. Writers that roll files by size compare this with their target.
+    /// Bytes of the stripes flushed so far plus the estimated size of the rows buffered for the
+    /// next stripe. Writers that roll files by size compare this with their target, so a large
+    /// buffered stripe cannot carry a file far past it.
     pub(crate) fn estimated_bytes_written(&mut self) -> u64 {
-        self.out.stream_position().unwrap_or(0)
+        let pending = u64::try_from(self.stripes.pending_bytes()).unwrap_or(u64::MAX);
+        self.out
+            .stream_position()
+            .unwrap_or(0)
+            .saturating_add(pending)
+    }
+
+    /// Encodes the buffered rows as a stripe now, before they reach the stripe size target, so
+    /// a writer under memory pressure can release them.
+    pub(crate) fn flush_stripe(&mut self) -> Result<(), IoError> {
+        self.stripes.flush_to_table(&mut self.out, &mut self.table)
     }
 
     pub(crate) fn finish(self) -> Result<(W, u64, u64), IoError> {
@@ -899,6 +910,23 @@ impl<W: Seek + Write> GooseFragment<W> {
         write_slot(&mut self.out, root)?;
         self.out.flush().map_err(io_error)?;
         Ok((self.out, self.rows, root.committed_len, columns))
+    }
+}
+
+impl<W> GooseFragment<W> {
+    /// Estimated size of the rows buffered for the next stripe.
+    pub(crate) fn pending_bytes(&self) -> usize {
+        self.stripes.pending_bytes()
+    }
+
+    /// Number of stripes flushed so far, each of which adds an entry to the fragment's catalog.
+    pub(crate) fn stripe_count(&self) -> usize {
+        self.table.stripes.len()
+    }
+
+    /// Destination of the encoded stripes.
+    pub(crate) fn output(&self) -> &W {
+        &self.out
     }
 }
 

@@ -28,6 +28,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Cursor;
+use std::io::Seek;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -42,6 +44,8 @@ use goose_ir::SinkWriteMode as IrSinkWriteMode;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 use goose_vector::SinkCommitInfo;
+use goose_vector::SinkMemoryReservation;
+use goose_vector::SinkMemoryReservations;
 use hive::format_hive_relative_path;
 use hive::scalar_to_partition_string;
 use hive::staged_files_to_iceberg;
@@ -69,6 +73,7 @@ use text::TextPartWriter;
 use crate::adaptive_encoder::AdaptiveEncoderConfig;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
 use crate::adaptive_encoder::ParquetEncodeReport;
+use crate::adaptive_encoder::ParquetMemory;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
@@ -900,11 +905,207 @@ enum PartWriterInner {
     Custom(Box<dyn crate::FormatSinkWriter>),
 }
 
+/// Query-pool charge of one open part, released when the part is closed and uploaded.
+enum PartMemory {
+    Parquet(ParquetMemory),
+    Goose(GooseMemory),
+}
+
 struct ActivePartWriter {
     writer: PartWriterInner,
-    memory: Option<crate::adaptive_encoder::ParquetMemory>,
+    memory: Option<PartMemory>,
     relative_path: String,
     partition_values: Vec<(String, Option<String>)>,
+}
+
+/// Bytes a `.goose` part's destination keeps in memory until the part is closed.
+trait RetainedOutput {
+    fn retained_bytes(&self) -> usize;
+}
+
+impl RetainedOutput for File {
+    fn retained_bytes(&self) -> usize {
+        0
+    }
+}
+
+impl RetainedOutput for Cursor<Vec<u8>> {
+    fn retained_bytes(&self) -> usize {
+        self.get_ref().capacity()
+    }
+}
+
+/// Copies of a stripe's rows alive while it is encoded: the buffered input slices, the
+/// concatenated stripe, and its encoded pages.
+const GOOSE_STRIPE_ENCODE_COPIES: usize = 3;
+
+/// Query-pool charge for one `.goose` part: its schema and column summaries, one catalog entry
+/// per flushed stripe, the rows buffered for the next stripe with the copies made while encoding
+/// them, and the encoded bytes of a part staged in memory for upload.
+struct GooseMemory {
+    resize: SinkMemoryReservation,
+    fixed: usize,
+    stripe_footer: usize,
+    target_work: usize,
+    held: usize,
+    /// Encoding grew the in-memory output past what the pool could still grant.
+    over_budget: bool,
+}
+
+impl GooseMemory {
+    fn new(make: &SinkMemoryReservations, schema: &Schema) -> exn::Result<Self, IoError> {
+        let mut resize = (make.create)();
+        // Schema, column summaries with their distinct-count sketches, and footer workspace.
+        let fixed = schema.fields.iter().fold(2 * 1024usize, |sum, f| {
+            sum.saturating_add(2 * 1024)
+                .saturating_add(f.name.len().saturating_mul(4))
+        });
+        resize(fixed)?;
+        Ok(Self {
+            resize,
+            fixed,
+            stripe_footer: 256usize.saturating_add(schema.len().saturating_mul(1024)),
+            target_work: make.target_work_bytes,
+            held: fixed,
+            over_budget: false,
+        })
+    }
+
+    /// Catalog entries and in-memory output, which grow with every flushed stripe.
+    fn encoded<W: RetainedOutput>(&self, fragment: &GooseFragment<W>) -> usize {
+        fragment
+            .stripe_count()
+            .saturating_mul(self.stripe_footer)
+            .saturating_add(fragment.output().retained_bytes())
+    }
+
+    fn retained<W: RetainedOutput>(&self, fragment: &GooseFragment<W>) -> usize {
+        self.fixed.saturating_add(self.encoded(fragment))
+    }
+
+    fn charge(&mut self, bytes: usize) -> exn::Result<(), IoError> {
+        (self.resize)(bytes)?;
+        self.held = bytes;
+        Ok(())
+    }
+
+    /// Records the part's memory after encoding, which can grow in-memory output past its
+    /// estimate. When the pool cannot cover the growth, a part that can roll asks to be
+    /// closed and one that cannot fails.
+    fn settle(&mut self, bytes: usize, allow_roll: bool) -> exn::Result<(), IoError> {
+        match self.charge(bytes) {
+            Err(error) if allow_roll && error.code == ErrorCode::MemoryLimitExceeded => {
+                self.over_budget = true;
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    /// Writes rows from the front of `batch` and returns how many it wrote. Under memory
+    /// pressure it encodes the buffered stripe early, then asks `relieve` to release another
+    /// part, then stops early so the caller rolls the part when `allow_roll`, and finally
+    /// narrows the rows written at once before failing with the pool's error. With
+    /// `allow_roll` it also stops once `should_roll` holds.
+    fn write<W: Seek + Write + RetainedOutput>(
+        &mut self,
+        fragment: &mut GooseFragment<W>,
+        batch: &RowVector,
+        allow_roll: bool,
+        relieve: &mut dyn FnMut() -> exn::Result<bool, IoError>,
+    ) -> exn::Result<usize, IoError> {
+        let mut offset = 0;
+        let mut rows = batch.num_rows;
+        while offset < batch.num_rows {
+            rows = rows.min(batch.num_rows - offset);
+            let pending = fragment.pending_bytes();
+            let incoming = batch.decoded_bytes_in_range(offset..offset + rows);
+            let work = pending
+                .saturating_add(incoming)
+                .saturating_mul(GOOSE_STRIPE_ENCODE_COPIES);
+            if work > self.target_work {
+                if pending > 0 {
+                    self.flush(fragment, allow_roll)?;
+                    if self.over_budget {
+                        break;
+                    }
+                    continue;
+                }
+                if rows > 1 {
+                    rows = rows.div_ceil(2);
+                    continue;
+                }
+            }
+            if let Err(error) = self.charge(self.retained(fragment).saturating_add(work)) {
+                if error.code != ErrorCode::MemoryLimitExceeded {
+                    return Err(error);
+                }
+                if pending > 0 {
+                    self.flush(fragment, allow_roll)?;
+                    if self.over_budget {
+                        break;
+                    }
+                    continue;
+                }
+                if relieve()? {
+                    continue;
+                }
+                if allow_roll && fragment.stripe_count() > 0 {
+                    return Ok(offset);
+                }
+                if rows > 1 {
+                    rows = rows.div_ceil(2);
+                    continue;
+                }
+                let detail = IoError::new(
+                    error.code,
+                    format!(
+                        "{} (Goose writer {} stripes, {} bytes retained, next row {} bytes)",
+                        error.message,
+                        fragment.stripe_count(),
+                        self.retained(fragment),
+                        work
+                    ),
+                );
+                return Err(error.raise(detail));
+            }
+            if rows == batch.num_rows {
+                fragment.write_batch(batch)?;
+            } else {
+                fragment.write_batch(&batch.slice(offset, rows))?;
+            }
+            // Keep room to encode the buffered stripe even if other operators consume the
+            // remaining pool.
+            let held = self.retained(fragment).saturating_add(
+                fragment
+                    .pending_bytes()
+                    .saturating_mul(GOOSE_STRIPE_ENCODE_COPIES),
+            );
+            offset += rows;
+            self.settle(held, allow_roll)?;
+            if allow_roll && self.should_roll(fragment) {
+                break;
+            }
+        }
+        Ok(offset)
+    }
+
+    fn flush<W: Seek + Write + RetainedOutput>(
+        &mut self,
+        fragment: &mut GooseFragment<W>,
+        allow_roll: bool,
+    ) -> exn::Result<(), IoError> {
+        fragment.flush_stripe()?;
+        let retained = self.retained(fragment);
+        self.settle(retained, allow_roll)
+    }
+
+    /// Close a directory shard before its catalog and in-memory output exceed the soft
+    /// working target, or once they outgrow the pool.
+    fn should_roll<W: RetainedOutput>(&self, fragment: &GooseFragment<W>) -> bool {
+        self.over_budget
+            || self.encoded(fragment) > self.target_work.max(self.stripe_footer.saturating_mul(4))
+    }
 }
 
 /// Lock-free per-morsel-driver streaming sink writer.
@@ -1169,56 +1370,21 @@ impl DriverSinkWriter {
                 tail = input.slice(offset, input.num_rows - offset);
                 &tail
             };
-            if !self.active_writers.contains_key(&key) {
-                let active = self.open_part_writer(&key)?;
-                self.active_writers.insert(key.clone(), active);
-            }
-
-            let mut consumed = batch.num_rows;
-            let should_roll = {
-                let active = self
-                    .active_writers
-                    .get_mut(&key)
-                    .expect("partition writer inserted");
-                let est_bytes = match &mut active.writer {
-                    PartWriterInner::Parquet(w) => {
-                        if let Some(memory) = &mut active.memory {
-                            consumed = memory.write(w, batch, !self.single_file_target)?;
-                        } else {
-                            w.write_batch(batch)?;
-                        }
-                        w.estimated_bytes_written()
-                    }
-                    PartWriterInner::Text(w) => {
-                        w.write_batch(batch)?;
-                        w.estimated_bytes_written()
-                    }
-                    PartWriterInner::Custom(w) => {
-                        w.write_batch(batch)?;
-                        w.estimated_bytes_written()
-                    }
-                    PartWriterInner::GooseFile(w, _) => {
-                        w.write_batch(batch)?;
-                        w.estimated_bytes_written()
-                    }
-                    PartWriterInner::GooseBytes(w) => {
-                        w.write_batch(batch)?;
-                        w.estimated_bytes_written()
-                    }
-                };
-                let footer_pressure = match (&active.memory, &active.writer) {
-                    (Some(memory), PartWriterInner::Parquet(writer)) => memory.should_roll(writer),
-                    _ => false,
-                };
-                consumed < batch.num_rows
-                    || (!self.single_file_target && footer_pressure)
-                    || (allow_roll && est_bytes >= self.config.max_file_size_bytes)
+            // The part leaves the map while it writes so that memory pressure can close the
+            // other open parts.
+            let mut active = match self.active_writers.remove(&key) {
+                Some(active) => active,
+                None => self.open_part_writer(&key)?,
             };
+            let (consumed, est_bytes, footer_pressure) = self.write_part(&mut active, batch)?;
+            let should_roll = consumed < batch.num_rows
+                || (!self.single_file_target && footer_pressure)
+                || (allow_roll && est_bytes >= self.config.max_file_size_bytes);
 
             if should_roll {
-                if let Some(active) = self.active_writers.remove(&key) {
-                    self.close_active_writer(active)?;
-                }
+                self.close_active_writer(active)?;
+            } else {
+                self.active_writers.insert(key.clone(), active);
             }
             if consumed == batch.num_rows {
                 return Ok(());
@@ -1226,6 +1392,88 @@ impl DriverSinkWriter {
             offset += consumed;
         }
         Ok(())
+    }
+
+    /// Writes rows from the front of `batch` into `active` and returns the rows written, the
+    /// part's estimated size, and whether its retained memory asks for a roll.
+    fn write_part(
+        &mut self,
+        active: &mut ActivePartWriter,
+        batch: &RowVector,
+    ) -> exn::Result<(usize, u64, bool), IoError> {
+        let allow_roll = !self.single_file_target;
+        let mut relieve = || self.relieve_memory_pressure();
+        let mut consumed = batch.num_rows;
+        let est_bytes = match (&mut active.writer, &mut active.memory) {
+            (PartWriterInner::Parquet(w), Some(PartMemory::Parquet(memory))) => {
+                consumed = memory.write(w, batch, allow_roll)?;
+                w.estimated_bytes_written()
+            }
+            (PartWriterInner::Parquet(w), _) => {
+                w.write_batch(batch)?;
+                w.estimated_bytes_written()
+            }
+            (PartWriterInner::GooseFile(w, _), Some(PartMemory::Goose(memory))) => {
+                consumed = memory.write(w, batch, allow_roll, &mut relieve)?;
+                w.estimated_bytes_written()
+            }
+            (PartWriterInner::GooseFile(w, _), _) => {
+                w.write_batch(batch)?;
+                w.estimated_bytes_written()
+            }
+            (PartWriterInner::GooseBytes(w), Some(PartMemory::Goose(memory))) => {
+                consumed = memory.write(w, batch, allow_roll, &mut relieve)?;
+                w.estimated_bytes_written()
+            }
+            (PartWriterInner::GooseBytes(w), _) => {
+                w.write_batch(batch)?;
+                w.estimated_bytes_written()
+            }
+            (PartWriterInner::Text(w), _) => {
+                w.write_batch(batch)?;
+                w.estimated_bytes_written()
+            }
+            (PartWriterInner::Custom(w), _) => {
+                w.write_batch(batch)?;
+                w.estimated_bytes_written()
+            }
+        };
+        let footer_pressure = match (&active.memory, &active.writer) {
+            (Some(PartMemory::Parquet(memory)), PartWriterInner::Parquet(w)) => {
+                memory.should_roll(w)
+            }
+            (Some(PartMemory::Goose(memory)), PartWriterInner::GooseFile(w, _)) => {
+                memory.should_roll(w)
+            }
+            (Some(PartMemory::Goose(memory)), PartWriterInner::GooseBytes(w)) => {
+                memory.should_roll(w)
+            }
+            _ => false,
+        };
+        Ok((consumed, est_bytes, footer_pressure))
+    }
+
+    /// Closes the open `.goose` part holding the largest charge, releasing its buffered stripe
+    /// and in-memory output. Returns `false` when no other `.goose` part is open.
+    fn relieve_memory_pressure(&mut self) -> exn::Result<bool, IoError> {
+        let largest = self
+            .active_writers
+            .iter()
+            .filter_map(|(key, active)| match &active.memory {
+                Some(PartMemory::Goose(memory)) => Some((memory.held, key)),
+                _ => None,
+            })
+            .max_by_key(|(held, _)| *held)
+            .map(|(_, key)| key.clone());
+        let Some(key) = largest else {
+            return Ok(false);
+        };
+        let active = self
+            .active_writers
+            .remove(&key)
+            .expect("largest part is open");
+        self.close_active_writer(active)?;
+        Ok(true)
     }
 
     fn open_part_writer(
@@ -1324,13 +1572,14 @@ impl DriverSinkWriter {
                 )?))
             }
         };
-        let memory = if matches!(&writer, PartWriterInner::Parquet(_)) {
-            self.memory_reservations
-                .as_ref()
-                .map(|make| crate::adaptive_encoder::ParquetMemory::new(make, &self.schema))
-                .transpose()?
-        } else {
-            None
+        let memory = match (&writer, &self.memory_reservations) {
+            (PartWriterInner::Parquet(_), Some(make)) => {
+                Some(PartMemory::Parquet(ParquetMemory::new(make, &self.schema)?))
+            }
+            (PartWriterInner::GooseFile(..) | PartWriterInner::GooseBytes(_), Some(make)) => {
+                Some(PartMemory::Goose(GooseMemory::new(make, &self.schema)?))
+            }
+            _ => None,
         };
         Ok(ActivePartWriter {
             writer,
@@ -2023,4 +2272,212 @@ fn commit_iceberg(
         format_version: Some(commit_res.format_version),
         encode_reports,
     })
+}
+
+#[cfg(test)]
+mod goose_memory_tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_vector::Vector;
+
+    use super::*;
+
+    /// One reservation of a test pool; dropping it returns its bytes.
+    struct Charge {
+        used: Arc<AtomicUsize>,
+        bytes: usize,
+        limit: usize,
+    }
+
+    impl Charge {
+        fn resize(&mut self, bytes: usize) -> exn::Result<(), IoError> {
+            let others = self.used.load(Ordering::Acquire) - self.bytes;
+            if others.saturating_add(bytes) > self.limit {
+                exn::bail!(IoError::new(
+                    ErrorCode::MemoryLimitExceeded,
+                    "test pool exhausted"
+                ));
+            }
+            self.used.store(others + bytes, Ordering::Release);
+            self.bytes = bytes;
+            Ok(())
+        }
+    }
+
+    impl Drop for Charge {
+        fn drop(&mut self) {
+            self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+
+    /// A pool of `limit` bytes and the bytes its reservations currently hold.
+    fn pool(limit: usize, target_work_bytes: usize) -> (SinkMemoryReservations, Arc<AtomicUsize>) {
+        let used = Arc::new(AtomicUsize::new(0));
+        let shared = Arc::clone(&used);
+        let create = Arc::new(move || -> SinkMemoryReservation {
+            let mut charge = Charge {
+                used: Arc::clone(&shared),
+                bytes: 0,
+                limit,
+            };
+            Box::new(move |bytes| charge.resize(bytes))
+        });
+        let reservations = SinkMemoryReservations {
+            create,
+            target_work_bytes,
+        };
+        (reservations, used)
+    }
+
+    fn schema() -> Schema {
+        Schema::new(vec![
+            Field::new("p", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ])
+    }
+
+    /// 8,192 rows of partition `p` whose values do not compress.
+    fn rows(p: i64, seed: u64) -> RowVector {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let values: Vec<i64> = (0..8_192)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as i64
+            })
+            .collect();
+        let columns = vec![
+            Arc::new(Vector::new_constant(ScalarValue::Int64(p), values.len())),
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &values
+                        .into_iter()
+                        .map(ScalarValue::Int64)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+        ];
+        RowVector::new(Arc::new(schema()), columns).unwrap()
+    }
+
+    fn in_memory_part(schema: &Schema) -> GooseFragment<Cursor<Vec<u8>>> {
+        GooseFragment::new(
+            Cursor::new(Vec::new()),
+            schema,
+            &GooseWriteOptions::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn goose_bytes_part_charges_buffered_stripe_and_output_then_releases() {
+        let schema = schema();
+        let (make, used) = pool(usize::MAX / 2, 64 << 20);
+        let mut part = in_memory_part(&schema);
+        let mut memory = GooseMemory::new(&make, &schema).unwrap();
+        assert_eq!(used.load(Ordering::Acquire), memory.retained(&part));
+
+        let batch = rows(1, 1);
+        let written = memory
+            .write(&mut part, &batch, true, &mut || Ok(false))
+            .unwrap();
+        assert_eq!(written, batch.num_rows);
+        // The buffered stripe is charged with the copies made while encoding it.
+        assert_eq!(part.pending_bytes(), 8_192 * 16);
+        assert_eq!(
+            used.load(Ordering::Acquire),
+            memory.retained(&part) + 8_192 * 16 * GOOSE_STRIPE_ENCODE_COPIES
+        );
+
+        memory.flush(&mut part, true).unwrap();
+        let output = part.output().retained_bytes();
+        assert!(output >= 8_192 * 8);
+        assert_eq!(used.load(Ordering::Acquire), memory.retained(&part));
+        assert!(memory.retained(&part) >= output);
+
+        drop(memory);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+        let (_, rows_written, _) = part.finish().unwrap();
+        assert_eq!(rows_written, 8_192);
+    }
+
+    #[test]
+    fn goose_bytes_part_rolls_or_fails_cleanly_when_the_pool_is_tight() {
+        let schema = schema();
+        let limit = 1 << 20;
+        let (make, used) = pool(limit, 64 << 20);
+        let mut part = in_memory_part(&schema);
+        let mut memory = GooseMemory::new(&make, &schema).unwrap();
+
+        // A shard writes until its encoded output fills the pool, then asks to roll.
+        let mut written = 0;
+        for seed in 1.. {
+            let batch = rows(0, seed);
+            let n = memory
+                .write(&mut part, &batch, true, &mut || Ok(false))
+                .unwrap();
+            written += n;
+            assert!(used.load(Ordering::Acquire) <= limit);
+            if n < batch.num_rows || memory.should_roll(&part) {
+                break;
+            }
+            assert!(seed < 64, "a full part never asked to roll");
+        }
+        assert!(part.stripe_count() > 0);
+
+        // A single-file target cannot roll, so it fails with the pool's error instead.
+        let error = (1..64)
+            .find_map(|seed| {
+                memory
+                    .write(&mut part, &rows(0, 100 + seed), false, &mut || Ok(false))
+                    .err()
+            })
+            .expect("the pool must run out");
+        assert_eq!(error.code, ErrorCode::MemoryLimitExceeded);
+        assert!(used.load(Ordering::Acquire) <= limit);
+        drop(memory);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+        assert!(written > 0);
+    }
+
+    #[test]
+    fn partitioned_goose_sink_closes_the_largest_part_under_pool_pressure() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("table");
+        let schema = schema();
+        let mut config = SinkConfig::new(&target);
+        config.format = SinkFormat::Iceberg;
+        config.partition_by = vec!["p".into()];
+        let config = config.with_iceberg_data_format(IcebergDataFormat::Goose);
+        // Eight partitions each buffer a 128 KiB stripe charged three times: 3 MiB in all.
+        let limit = 2 << 20;
+        let (make, used) = pool(limit, 64 << 20);
+        let stage = staging_dir_for(&target, &new_run_id());
+        let mut writer =
+            DriverSinkWriter::new(config.clone(), schema.clone(), stage, 0, 0).unwrap();
+        writer.set_memory_reservations(make);
+        for round in 0..4 {
+            for p in 0..8 {
+                writer
+                    .write_batch(&rows(p, round * 8 + p as u64 + 1))
+                    .unwrap();
+                assert!(used.load(Ordering::Acquire) <= limit);
+            }
+        }
+        let outcome = writer.finish().unwrap();
+        assert_eq!(used.load(Ordering::Acquire), 0);
+        assert_eq!(outcome.rows_written, 4 * 8 * 8_192);
+        assert!(
+            outcome.staged_files.len() > 8,
+            "pressure closes parts early"
+        );
+        let summary = commit_sink(&config, &schema, vec![outcome]).unwrap();
+        assert_eq!(summary.rows_written, 4 * 8 * 8_192);
+    }
 }

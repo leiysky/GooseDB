@@ -915,7 +915,8 @@ fn adaptive_stripes_use_payload_size_and_preserve_exact_row_counts() {
         let schema = Arc::new(Schema::new(vec![Field::new("v", ty, false)]));
         RowVector::new(schema, vec![Arc::new(Vector::new_constant(value, rows))]).unwrap()
     };
-    let narrow = make_const(DataType::Int32, ScalarValue::Int32(4), 262_144 + 9);
+    // Narrow rows stay far below the byte targets, so only the row ceiling closes a stripe.
+    let narrow = make_const(DataType::Int32, ScalarValue::Int32(4), 2 * 1_048_576 + 9);
     GooseDb::append_batches(
         &path,
         "narrow",
@@ -943,7 +944,7 @@ fn adaptive_stripes_use_payload_size_and_preserve_exact_row_counts() {
             .map(|i| tv.stripe(i).unwrap().num_rows())
             .collect::<Vec<_>>()
     };
-    assert_eq!(stripe_rows("narrow"), [131_072, 131_072, 9]);
+    assert_eq!(stripe_rows("narrow"), [1_048_576, 1_048_576, 9]);
     assert_eq!(stripe_rows("wide"), [2048, 2048, 1904]);
     assert_eq!(stripe_rows("huge"), [63, 7]);
     assert_eq!(stripe_rows("variant"), [2048, 2048, 1904]);
@@ -959,7 +960,7 @@ fn adaptive_stripes_use_payload_size_and_preserve_exact_row_counts() {
     .unwrap();
     fragment.write_batch(&narrow.slice(0, 150_000)).unwrap();
     fragment
-        .write_batch(&narrow.slice(150_000, narrow.num_rows - 150_000))
+        .write_batch(&narrow.slice(150_000, 112_153))
         .unwrap();
     let path = dir.path().join("exact.goose");
     std::fs::write(&path, fragment.finish().unwrap().0.into_inner()).unwrap();
@@ -5508,4 +5509,109 @@ fn corrupt_skip_indexes_fail_open_without_dropping_rows() {
         assert_eq!(rows, vec![ScalarValue::Int64(802)], "{label}");
         assert_eq!(stats.pruned_files, 0, "{label}");
     }
+}
+
+#[test]
+fn wide_decimal_tables_narrow_fitting_chunks_and_keep_exact_values() {
+    use super::catalog_generated::goose::format as fb;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ty = DataType::Decimal(38, 2);
+    let schema = Schema::new(vec![Field::new("amount", ty.clone(), true)]);
+    let dec = |v: i128| ScalarValue::Decimal128(v, 38, 2);
+    let fitting: Vec<ScalarValue> = (0..10_000i128)
+        .map(|r| {
+            if r % 89 == 0 {
+                ScalarValue::Null(ty.clone())
+            } else {
+                dec((r * 7_919) % 1_000_000)
+            }
+        })
+        .collect();
+    let mut overflowing = fitting.clone();
+    overflowing[1] = dec(-(10i128.pow(30)));
+    let column = Expr::Column {
+        id: Default::default(),
+        qualifier: None,
+        name: "amount".into(),
+        data_type: ty.clone(),
+    };
+    let cmp = |op, v| Expr::BinaryExpr {
+        left: Box::new(column.clone()),
+        op,
+        right: Box::new(Expr::Literal(dec(v))),
+        data_type: DataType::Boolean,
+    };
+    for (name, values, physical_type) in [
+        ("fitting", &fitting, fb::PhysicalType::Int64),
+        ("overflowing", &overflowing, fb::PhysicalType::Int128),
+    ] {
+        let path = dir.path().join(format!("{name}.goose"));
+        GooseDb::append_batches(
+            &path,
+            "data",
+            &schema,
+            &[batch(&schema, std::slice::from_ref(values))],
+        )
+        .unwrap();
+        let db = inspect(&path);
+        assert_eq!(
+            first_chunk(&db, 0).paged.physical_type,
+            physical_type,
+            "{name}"
+        );
+        let src = db.open_table("data", None).unwrap();
+        let rows: Vec<ScalarValue> = scanned_rows(&src)
+            .into_iter()
+            .map(|mut row| row.remove(0))
+            .collect();
+        assert_eq!(rows, *values, "{name}");
+        let matching = |keep: fn(i128) -> bool| -> Vec<ScalarValue> {
+            values
+                .iter()
+                .filter(|v| match v {
+                    ScalarValue::Decimal128(d, ..) => keep(d.to_owned()),
+                    _ => false,
+                })
+                .cloned()
+                .collect()
+        };
+        // Literals beyond `i64` must not be truncated against narrowed chunks.
+        const BIG: i128 = 10i128.pow(30);
+        type Keep = fn(i128) -> bool;
+        let cases: [(Expr, Keep); 4] = [
+            (cmp(goose_ir::BinaryOp::GtEq, 500_000), |v| v >= 500_000),
+            (cmp(goose_ir::BinaryOp::Lt, BIG), |v| v < BIG),
+            (cmp(goose_ir::BinaryOp::Gt, -BIG), |v| v > -BIG),
+            (cmp(goose_ir::BinaryOp::Gt, BIG), |_| false),
+        ];
+        for (filter, keep) in cases {
+            let (got, _) = scan_values(&src, std::slice::from_ref(&filter), 0);
+            assert_eq!(got, matching(keep), "{name}: {filter:?}");
+        }
+    }
+}
+
+#[test]
+fn goose_fragments_count_buffered_rows_toward_their_size() {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let mut fragment = GooseFragment::new(
+        Cursor::new(Vec::new()),
+        &schema,
+        &GooseWriteOptions::default(),
+    )
+    .unwrap();
+    let start = fragment.estimated_bytes_written();
+    fragment
+        .write_batch(&ints(&(0..10_000).collect::<Vec<_>>()))
+        .unwrap();
+    assert_eq!(fragment.stripe_count(), 0);
+    assert_eq!(fragment.pending_bytes(), 80_000);
+    assert_eq!(fragment.estimated_bytes_written(), start + 80_000);
+    fragment.flush_stripe().unwrap();
+    assert_eq!((fragment.stripe_count(), fragment.pending_bytes()), (1, 0));
+    assert_eq!(
+        fragment.estimated_bytes_written(),
+        fragment.output().get_ref().len() as u64
+    );
 }

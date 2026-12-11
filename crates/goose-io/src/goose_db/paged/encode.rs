@@ -729,12 +729,14 @@ pub(in crate::goose_db) fn write_paged_column(
             scale,
             ..
         } => {
+            // The chunk's values decide its physical type, whatever the declared precision:
+            // a `DECIMAL(38, s)` chunk whose non-null values fit in `i64` takes the integer
+            // encodings, and readers widen it back to `i128`.
             let slice = values.as_slice();
             let fits_i64 = slice.iter().enumerate().all(|(i, &v)| {
-                nulls.as_ref().is_some_and(|b| !b.is_set(i))
-                    || (v >= i128::from(i64::MIN) && v <= i128::from(i64::MAX))
+                nulls.as_ref().is_some_and(|b| !b.is_set(i)) || i64::try_from(v).is_ok()
             });
-            if *precision <= 18 && fits_i64 {
+            if fits_i64 {
                 let vals: Vec<i64> = slice.iter().map(|&v| v as i64).collect();
                 write_int_like_column(
                     out,

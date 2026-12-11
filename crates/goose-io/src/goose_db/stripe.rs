@@ -68,14 +68,16 @@ impl StripeSizing {
         Ok(self)
     }
 
+    /// Without `exact_rows`, a stripe closes when its estimated size reaches the stripe or
+    /// column chunk byte target, at a row count aligned to `STRIPE_ALIGNMENT`, or at
+    /// `MAX_STRIPE_ROWS`. Narrow columns therefore produce up to 1,048,576-row stripes.
     fn should_flush(self, rows: usize, total: usize, largest_column: usize) -> bool {
         const MIN_STRIPE_ROWS: usize = 2048;
-        const DEFAULT_MAX_STRIPE_ROWS: usize = 131_072;
 
         if let Some(exact) = self.exact_rows {
             return rows == exact;
         }
-        if rows == DEFAULT_MAX_STRIPE_ROWS {
+        if rows == MAX_STRIPE_ROWS {
             return true;
         }
         let byte_limit_hit =
@@ -290,6 +292,8 @@ pub(super) struct StripeWriter {
     schema: Arc<Schema>,
     pending: Vec<RowVector>,
     pending_rows: usize,
+    /// Estimated encoded-input size of the buffered rows, as compared with the size targets.
+    pending_bytes: usize,
     widths: Vec<ColumnSize>,
     options: StripeOptions,
 }
@@ -300,9 +304,15 @@ impl StripeWriter {
             schema: Arc::new(schema.clone()),
             pending: Vec::new(),
             pending_rows: 0,
+            pending_bytes: 0,
             widths: vec![ColumnSize::default(); schema.len()],
             options,
         }
+    }
+
+    /// Estimated size of the rows buffered for the next stripe.
+    pub(super) fn pending_bytes(&self) -> usize {
+        self.pending_bytes
     }
 
     pub(super) fn push_to_table(
@@ -402,6 +412,7 @@ impl StripeWriter {
             }
             std::mem::swap(&mut self.widths, &mut next_widths);
             self.pending_rows = rows;
+            self.pending_bytes = total;
             row += 1;
             if self
                 .options
@@ -431,6 +442,7 @@ impl StripeWriter {
             emit(stripe, &hlls)?;
             self.pending.clear();
             self.pending_rows = 0;
+            self.pending_bytes = 0;
             self.widths.fill(ColumnSize::default());
         }
         Ok(())

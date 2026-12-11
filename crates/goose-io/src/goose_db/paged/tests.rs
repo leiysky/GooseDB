@@ -880,3 +880,82 @@ fn greenfield_pfor_and_alp_keep_root_incompat_features_zero_and_round_trip() {
     }
     assert_eq!(selected.len(), 4);
 }
+
+#[test]
+fn wide_decimal_chunks_take_integer_encodings_when_values_fit_i64() {
+    let ty = DataType::Decimal(38, 2);
+    let field = Field::new("amount", ty.clone(), true);
+    let dec = |v: i128| ScalarValue::Decimal128(v, 38, 2);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let fitting: Vec<ScalarValue> = (0..8_192)
+        .map(|r| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            if r % 97 == 0 {
+                ScalarValue::Null(ty.clone())
+            } else {
+                dec(i128::from(state % 10_000_000))
+            }
+        })
+        .collect();
+    let mut overflowing = fitting.clone();
+    overflowing[5_000] = dec(i128::from(i64::MAX) + 1);
+    let bounds = vec![
+        dec(i128::from(i64::MIN)),
+        dec(i128::from(i64::MAX)),
+        ScalarValue::Null(ty.clone()),
+        dec(-1),
+    ];
+    let cases = [
+        ("fitting", &fitting, fb::PhysicalType::Int64),
+        ("overflowing", &overflowing, fb::PhysicalType::Int128),
+        ("bounds", &bounds, fb::PhysicalType::Int64),
+    ];
+    for (name, scalars, physical_type) in cases {
+        let vector = Arc::new(Vector::from_scalars(&ty, scalars).unwrap());
+        let mut out = std::io::Cursor::new(vec![0u8; 16]);
+        out.set_position(16);
+        let written = write_paged_column(
+            &mut out,
+            &field,
+            &vector,
+            EncodingChoice::Auto,
+            CodecChoice::default(),
+            EncoderProfile::default(),
+            V2_PAGE_ROWS,
+        )
+        .unwrap();
+        assert_eq!(written.meta.physical_type, physical_type, "{name}");
+        // Page-relative rows selected from every page.
+        let active = [0u32, 1, 3];
+        let (encodings, full, selected) =
+            decode_column(out.get_ref(), &written.meta, &field, &active);
+        assert_eq!(full, *scalars, "{name}");
+        let expected: Vec<_> = (0..scalars.len())
+            .step_by(V2_PAGE_ROWS)
+            .flat_map(|page| active.iter().map(move |&r| page + r as usize))
+            .map(|r| scalars[r].clone())
+            .collect();
+        assert_eq!(selected, expected, "{name}");
+        let values = || {
+            scalars.iter().filter_map(|v| match v {
+                ScalarValue::Decimal128(v, ..) => Some(*v),
+                _ => None,
+            })
+        };
+        assert_eq!(written.min, values().min().map(dec), "{name}");
+        assert_eq!(written.max, values().max().map(dec), "{name}");
+        if name == "fitting" {
+            assert!(
+                encodings.iter().all(|e| matches!(
+                    e,
+                    PageEncoding::ForBitPack | PageEncoding::PforFastLanes1024
+                )),
+                "{name}: {encodings:?}"
+            );
+            // 24-bit values bit-pack well below the 16 bytes of a wide lane.
+            assert!(written.meta.data_len < 8_192 * 4, "{name}");
+        }
+    }
+}

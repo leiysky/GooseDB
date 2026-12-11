@@ -29,6 +29,7 @@ use super::CompactionGroupOutcome;
 use super::CompactionGroupTask;
 use super::CompactionStagedOutput;
 use super::COMPACTION_STAGING;
+use super::DEFAULT_COMPACT_TARGET_FILE_BYTES;
 use super::RUN_LOCK;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
 use crate::child_uri;
@@ -457,6 +458,14 @@ impl<'a, 's> RollingPartWriter<'a, 's> {
         target_file_size_bytes: u64,
         sink: &'a mut PartOutputSink<'s>,
     ) -> Self {
+        // A remote part is buffered whole in memory until its upload, so it always rolls at a
+        // bounded size.
+        let target_file_size_bytes = match sink {
+            PartOutputSink::Remote { .. } if target_file_size_bytes == 0 => {
+                DEFAULT_COMPACT_TARGET_FILE_BYTES
+            }
+            _ => target_file_size_bytes,
+        };
         Self {
             schema,
             field_ids,
