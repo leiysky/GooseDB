@@ -213,6 +213,24 @@ struct V2ColMeta {
 enum PayloadSlotData {
     FullPage(Bytes),
     SubBlocks(Vec<(usize, Bytes)>),
+    /// A checksum-verified, decompressed page kept from the filter stage that read it.
+    Decompressed(Bytes),
+}
+
+/// Matches pages kept by a filter stage to the pages that survived every stage, in page order.
+fn take_retained_slots(
+    retained: Vec<(usize, PayloadSlotData)>,
+    active_pages: &[ActiveV2Page],
+) -> Option<Vec<PayloadSlotData>> {
+    let mut retained = retained.into_iter();
+    active_pages
+        .iter()
+        .map(|(p_idx, _, _)| {
+            retained
+                .find(|(kept, _)| kept == p_idx)
+                .map(|(_, data)| data)
+        })
+        .collect()
 }
 
 type ActiveV2Page = (usize, Option<SelectivityVector>, Vec<Option<Arc<Vector>>>);
@@ -360,6 +378,7 @@ pub(crate) fn open_goose_morsel_cursor(
         evaluated_col: vec![false; col_count],
         col_metas: (0..col_count).map(|_| None).collect(),
         payload_raw: (0..col_count).map(|_| None).collect(),
+        retained_pages: (0..col_count).map(|_| None).collect(),
         page_row_starts: Vec::new(),
         p_start: 0,
         p_end: 0,
@@ -525,6 +544,8 @@ struct GooseMorselCursor {
     evaluated_col: Vec<bool>,
     col_metas: Vec<Option<V2ColMeta>>,
     payload_raw: Vec<Option<Vec<PayloadSlotData>>>,
+    /// Surviving pages of a filter column whose values the payload phase still decodes.
+    retained_pages: Vec<Option<Vec<(usize, PayloadSlotData)>>>,
     page_row_starts: Vec<(usize, usize)>,
     p_start: usize,
     p_end: usize,
@@ -1165,6 +1186,31 @@ impl GooseMorselCursor {
             .as_ref()
             .expect("loaded payload slots")[slot]
         {
+            PayloadSlotData::Decompressed(raw) => {
+                let vec = match sparse_indices {
+                    Some(active_rows) => decode_v2_page_selected(
+                        raw,
+                        entry,
+                        &decode_field,
+                        narrow_flag,
+                        payload_dict,
+                        meta.shared.fsst.as_deref(),
+                        active_rows,
+                        scratch,
+                    )?,
+                    None => decode_v2_page(
+                        raw,
+                        entry,
+                        &decode_field,
+                        narrow_flag,
+                        payload_dict,
+                        meta.shared.fsst.as_deref(),
+                        scratch,
+                    )?,
+                };
+                reject_unexpected_nulls(&vec, orig_nullable)?;
+                vec
+            }
             PayloadSlotData::FullPage(bytes) => {
                 if crc32fast::hash(bytes) != entry.crc32 {
                     exn::bail!(IoError::data_corruption("Invalid Goose page checksum"));
@@ -1232,12 +1278,7 @@ impl GooseMorselCursor {
                         scratch,
                     )?
                 };
-                if !orig_nullable && vec.may_have_nulls() && (0..vec.len()).any(|r| vec.is_null(r))
-                {
-                    exn::bail!(IoError::data_corruption(
-                        "Invalid null in a nonnullable Goose column"
-                    ));
-                }
+                reject_unexpected_nulls(&vec, orig_nullable)?;
                 vec
             }
             PayloadSlotData::SubBlocks(sb_bytes) => {
@@ -1345,11 +1386,16 @@ impl GooseMorselCursor {
                 {
                     continue;
                 }
-                let Some(PayloadSlotData::FullPage(bytes)) = self.payload_raw[col_idx]
+                let bytes = match self.payload_raw[col_idx]
                     .as_ref()
                     .and_then(|slots| slots.get(slot))
-                else {
-                    continue;
+                {
+                    Some(PayloadSlotData::FullPage(bytes)) => bytes,
+                    Some(PayloadSlotData::Decompressed(_)) => {
+                        has_decomp[col_idx] = true;
+                        continue;
+                    }
+                    _ => continue,
                 };
                 if crc32fast::hash(bytes) != entry.crc32 {
                     self.morsel.source_ctx.scratch_pool.lock().push(pooled);
@@ -1387,16 +1433,16 @@ impl GooseMorselCursor {
                     }
                     let meta = self.col_metas[col_idx].as_ref().expect("col meta");
                     let entry = &meta.shared.index.pages[p_idx];
-                    let raw_slice: &[u8] = if entry.codec == PageCodec::None {
-                        let Some(PayloadSlotData::FullPage(bytes)) =
-                            self.payload_raw[col_idx].as_ref().and_then(|s| s.get(slot))
-                        else {
-                            unreachable!()
+                    let raw_slice: &[u8] =
+                        match self.payload_raw[col_idx].as_ref().and_then(|s| s.get(slot)) {
+                            Some(PayloadSlotData::Decompressed(raw)) => raw.as_ref(),
+                            Some(PayloadSlotData::FullPage(bytes))
+                                if entry.codec == PageCodec::None =>
+                            {
+                                bytes.as_ref()
+                            }
+                            _ => decomp_bufs[col_idx].as_slice(),
                         };
-                        bytes.as_ref()
-                    } else {
-                        decomp_bufs[col_idx].as_slice()
-                    };
                     packed_pages.push(Some(PackedColPage {
                         raw: raw_slice,
                         index: &meta.shared.index,
@@ -1509,6 +1555,15 @@ impl GooseMorselCursor {
         RowVector::new_with_rows(Arc::clone(&plan.partial_schema), out_cols, 1)
             .map_err(IoError::from_vector)
     }
+}
+
+fn reject_unexpected_nulls(vec: &Vector, nullable: bool) -> Result<(), IoError> {
+    if !nullable && vec.may_have_nulls() && (0..vec.len()).any(|r| vec.is_null(r)) {
+        exn::bail!(IoError::data_corruption(
+            "Invalid null in a nonnullable Goose column"
+        ));
+    }
+    Ok(())
 }
 
 #[inline]
@@ -2137,11 +2192,13 @@ impl MorselBatchCursor for GooseMorselCursor {
                                     .get(col_idx)
                                     .copied()
                                     .unwrap_or(false);
+                            // The payload phase decodes a narrow-decimal or pushed-aggregate
+                            // input on the final surviving rows only, from the pages kept here.
+                            let retain = self.output_needed_set[col_idx] && !need_out;
                             if !need_out {
-                                // Allow payload phase to decode narrow Int64 or pushed-agg slices
-                                // selectively on only the final surviving rows!
                                 self.evaluated_col[col_idx] = false;
                             }
+                            let mut retained = Vec::new();
                             let preds = self.stages[stage_pos].preds.clone();
                             let active = std::mem::take(&mut self.active_pages);
                             let mut next_active = Vec::with_capacity(active.len());
@@ -2191,6 +2248,12 @@ impl MorselBatchCursor for GooseMorselCursor {
                                         )?;
                                         let sel =
                                             eval_early_predicates(&preds, &vec, cur_sel.as_ref())?;
+                                        if retain && sel.active_count() > 0 {
+                                            retained.push((
+                                                p_idx,
+                                                PayloadSlotData::FullPage(bytes.clone()),
+                                            ));
+                                        }
                                         let keep = need_out && sel.active_count() > 0;
                                         (sel, keep.then_some(vec))
                                     } else {
@@ -2200,24 +2263,41 @@ impl MorselBatchCursor for GooseMorselCursor {
                                             entry.codec,
                                             &mut pooled.1,
                                         )?;
-                                        if let Some(packed_res) = try_eval_page_predicates_packed(
-                                            raw,
-                                            &meta.shared.index,
-                                            p_idx,
-                                            &field,
-                                            meta.shared.narrow_decimal_i64,
-                                            &preds,
-                                            cur_sel.as_ref(),
-                                            need_out,
-                                            &mut pooled.0,
-                                        )? {
-                                            packed_res
+                                        let eff_dict = meta
+                                            .shared
+                                            .dict
+                                            .as_ref()
+                                            .filter(|dv| dv.data_type() == field.data_type);
+                                        let (sel, opt_vec) = if let Some((sel, opt_vec)) =
+                                            try_eval_page_predicates_packed(
+                                                raw,
+                                                &meta.shared.index,
+                                                p_idx,
+                                                &field,
+                                                meta.shared.narrow_decimal_i64,
+                                                &preds,
+                                                cur_sel.as_ref(),
+                                                need_out,
+                                                &mut pooled.0,
+                                            )? {
+                                            // The packed selection is final: decode a projected
+                                            // column once without evaluating `preds` again.
+                                            let opt_vec = match opt_vec {
+                                                None if need_out && sel.active_count() > 0 => {
+                                                    Some(decode_v2_page(
+                                                        raw,
+                                                        entry,
+                                                        &field,
+                                                        meta.shared.narrow_decimal_i64,
+                                                        eff_dict,
+                                                        meta.shared.fsst.as_deref(),
+                                                        &mut pooled.0,
+                                                    )?)
+                                                }
+                                                opt_vec => opt_vec,
+                                            };
+                                            (sel, opt_vec)
                                         } else {
-                                            let eff_dict = meta
-                                                .shared
-                                                .dict
-                                                .as_ref()
-                                                .filter(|dv| dv.data_type() == field.data_type);
                                             eval_v2_page_predicates(
                                                 raw,
                                                 entry,
@@ -2231,7 +2311,17 @@ impl MorselBatchCursor for GooseMorselCursor {
                                                 need_out,
                                                 &mut pooled.0,
                                             )?
+                                        };
+                                        if retain && sel.active_count() > 0 {
+                                            let kept = if entry.codec == PageCodec::None {
+                                                bytes.clone()
+                                            } else {
+                                                Bytes::copy_from_slice(raw)
+                                            };
+                                            retained
+                                                .push((p_idx, PayloadSlotData::Decompressed(kept)));
                                         }
+                                        (sel, opt_vec)
                                     };
                                     let p_out = sel.active_count();
                                     rows_out += p_out as u64;
@@ -2258,6 +2348,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                                 }
                             }
                             self.morsel.source_ctx.scratch_pool.lock().push(pooled);
+                            self.retained_pages[col_idx] = retain.then_some(retained);
                             if let (Some(fb), Some(t0)) =
                                 (self.morsel.filter_feedback.as_deref(), stage_started)
                             {
@@ -2356,6 +2447,13 @@ impl MorselBatchCursor for GooseMorselCursor {
                     let ranges = if pending.is_none() {
                         let mut all_p_ranges: Vec<(u64, usize)> = Vec::new();
                         for &col_idx in &payload_cols {
+                            if let Some(slots) = self.retained_pages[col_idx]
+                                .take()
+                                .and_then(|kept| take_retained_slots(kept, &self.active_pages))
+                            {
+                                self.payload_raw[col_idx] = Some(slots);
+                                continue;
+                            }
                             if let Some(meta) = &self.col_metas[col_idx] {
                                 if let Some(pre) = &meta.prefetched_data {
                                     let slices: Vec<PayloadSlotData> = self
@@ -2859,5 +2957,156 @@ mod tests {
         }
         assert_eq!(agg_cnt as u64, expected_count);
         assert_eq!(agg_sum, expected_sum);
+    }
+
+    fn drain(cur: &mut Box<dyn MorselBatchCursor>) -> Vec<RowVector> {
+        let mut out = Vec::new();
+        loop {
+            match cur.poll_next_batch().unwrap() {
+                MorselPoll::Done => return out,
+                MorselPoll::PendingIo { .. } => panic!("local cursor must not pend"),
+                MorselPoll::Batch(b) => out.push(b.compact()),
+            }
+        }
+    }
+
+    fn decimal_at(v: &Vector, r: usize) -> i128 {
+        let ScalarValue::Decimal128(x, _, _) = v.get_scalar(r) else {
+            unreachable!()
+        };
+        x
+    }
+
+    #[test]
+    fn filter_column_feeding_projection_or_pushed_aggregate_is_read_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("q06.goose");
+        let schema = Schema::new(vec![
+            Field::new("price", DataType::Decimal(15, 2), false),
+            Field::new("discount", DataType::Decimal(15, 2), true),
+        ]);
+        let n = 3 * 4096 + 700;
+        let prices: Vec<i128> = (0..n as i128).map(|i| 90_000 + (i * 37) % 10_000).collect();
+        let discounts: Vec<i128> = (0..n as i128).map(|i| i % 11).collect();
+        let valid: Vec<bool> = (0..n).map(|i| i % 13 != 4).collect();
+        let decimal = |values: &[i128], nulls| {
+            Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                values: AlignedBuffer::from_slice(values),
+                precision: 15,
+                scale: 2,
+                nulls,
+            }))
+        };
+        let batch = RowVector::new(
+            Arc::new(schema.clone()),
+            vec![
+                decimal(&prices, None),
+                decimal(&discounts, Some(goose_vector::Bitmap::from_bools(&valid))),
+            ],
+        )
+        .unwrap();
+        GooseDb::append_batches(&path, "t", &schema, &[batch]).unwrap();
+        let db = GooseDb::open_or_create_local(&path).unwrap();
+
+        // `discount BETWEEN 0.05 AND 0.07` keeps part of every page, so no page is certified.
+        let filter = goose_ir::Expr::Between {
+            expr: Box::new(goose_ir::col("discount")),
+            negated: false,
+            low: Box::new(goose_ir::Expr::Literal(ScalarValue::Decimal128(5, 15, 2))),
+            high: Box::new(goose_ir::Expr::Literal(ScalarValue::Decimal128(7, 15, 2))),
+        };
+        let kept: Vec<usize> = (0..n)
+            .filter(|&i| valid[i] && (5..=7).contains(&discounts[i]))
+            .collect();
+        let wide = |scale| {
+            [
+                Field::new("cnt", DataType::Int64, false),
+                Field::new("lo", DataType::Decimal(38, scale), false),
+                Field::new("hi", DataType::Decimal(38, 0), false),
+            ]
+        };
+        let run_agg = |projection: &[usize], aggs: &[ScanAggSpec], scales: &[i8]| {
+            let src = db.open_table("t", None).unwrap();
+            let (morsels, _) = src
+                .plan_morsels(Some(projection), std::slice::from_ref(&filter), 4096)
+                .unwrap();
+            let partial = Arc::new(Schema::new(
+                scales.iter().flat_map(|&s| wide(s)).collect::<Vec<_>>(),
+            ));
+            let mut sums = vec![0i128; aggs.len()];
+            for m in &morsels {
+                let pm = m
+                    .with_pushed_aggregates(aggs, Arc::clone(&partial))
+                    .expect("pushed aggregate morsel");
+                let mut cur = src
+                    .open_morsel_cursor(&pm, 1024, usize::MAX)
+                    .unwrap()
+                    .unwrap();
+                for b in drain(&mut cur) {
+                    for (agg_i, sum) in sums.iter_mut().enumerate() {
+                        let lo = decimal_at(&b.columns[agg_i * 3 + 1], 0);
+                        let hi = decimal_at(&b.columns[agg_i * 3 + 2], 0);
+                        *sum += hi * WIDE_DECIMAL_RADIX + lo;
+                    }
+                }
+            }
+            (sums, src.scan_metrics().bytes_read)
+        };
+
+        // `SUM(price * discount)` and `SUM(discount)` reuse the pages the filter stage read.
+        let (sums, agg_bytes) = run_agg(
+            &[0, 1],
+            &[
+                ScanAggSpec {
+                    op: ScanAggOp::SumAdjustedProduct {
+                        left_slot: 0,
+                        right_slot: 1,
+                        right_adj: None,
+                    },
+                    state_kind: ScanAggStateKind::WideDecimalSum3 { scale: 4 },
+                },
+                ScanAggSpec {
+                    op: ScanAggOp::SumCol { output_slot: 1 },
+                    state_kind: ScanAggStateKind::WideDecimalSum3 { scale: 2 },
+                },
+            ],
+            &[4, 2],
+        );
+        let product: i128 = kept.iter().map(|&i| prices[i] * discounts[i]).sum();
+        let discount_sum: i128 = kept.iter().map(|&i| discounts[i]).sum();
+        assert_eq!(sums, [product, discount_sum]);
+
+        // The same scan with `discount` as a pure filter column reads its pages exactly once.
+        let (price_sum, filter_only_bytes) = run_agg(
+            &[0],
+            &[ScanAggSpec {
+                op: ScanAggOp::SumCol { output_slot: 0 },
+                state_kind: ScanAggStateKind::WideDecimalSum3 { scale: 2 },
+            }],
+            &[2],
+        );
+        assert_eq!(price_sum, [kept.iter().map(|&i| prices[i]).sum::<i128>()]);
+        assert_eq!(agg_bytes, filter_only_bytes);
+
+        // A projected filter column keeps the filter-stage selection and decodes each page once.
+        let src = db.open_table("t", None).unwrap();
+        let (morsels, _) = src
+            .plan_morsels(Some(&[0, 1]), std::slice::from_ref(&filter), 4096)
+            .unwrap();
+        let mut rows = Vec::new();
+        for m in &morsels {
+            let mut cur = src
+                .open_morsel_cursor(m, 1024, usize::MAX)
+                .unwrap()
+                .unwrap();
+            for b in drain(&mut cur) {
+                for r in 0..b.num_rows {
+                    rows.push((decimal_at(&b.columns[0], r), decimal_at(&b.columns[1], r)));
+                }
+            }
+        }
+        let expected: Vec<(i128, i128)> = kept.iter().map(|&i| (prices[i], discounts[i])).collect();
+        assert_eq!(rows, expected);
+        assert_eq!(src.scan_metrics().bytes_read, filter_only_bytes);
     }
 }
