@@ -28,7 +28,7 @@ use crate::stats::ColumnStats;
 use crate::table_source::AdaptiveFilterFeedback;
 
 #[test]
-fn stage_rows_with_missing_file_counts_have_no_proven_bound() {
+fn stage_rows_bound_unloaded_files_only_with_recorded_counts() {
     use goose_ir::stats::Estimate;
     use goose_ir::stats::Provenance;
 
@@ -37,9 +37,9 @@ fn stage_rows_with_missing_file_counts_have_no_proven_bound() {
     use crate::stage_scan::WireSchema;
     use crate::table_source::TableSource;
 
-    for (file_rows, source) in [
-        (Some(12), Provenance::StageMetadata),
-        (None, Provenance::StageFallback),
+    for (file_rows, source, bound) in [
+        (Some(12), Provenance::StageMetadata, Some(12)),
+        (None, Provenance::StageFallback, None),
     ] {
         let scan = ParquetStageScan {
             hidden_virtual_cols: 0,
@@ -63,8 +63,42 @@ fn stage_rows_with_missing_file_counts_have_no_proven_bound() {
             table.estimated_row_count(),
             Some(Estimate::Point { value: 12, source })
         );
-        assert_eq!(table.row_count_upper_bound(), None);
+        assert_eq!(table.row_count_upper_bound(), bound);
     }
+
+    // Every unloaded file needs its planning-time count for the sum to bound the scan.
+    let file = |key: &str, file_rows| ParquetStageFile {
+        key: key.into(),
+        hive_values: vec![],
+        file_size: Some(128),
+        file_rows,
+        footer_blob_idx: None,
+    };
+    let stage = |files| ParquetStageScan {
+        hidden_virtual_cols: 0,
+        physical_schema: WireSchema { fields: vec![] },
+        hive_fields: vec![],
+        // Skip the local descriptor cache so every file stays lazy.
+        pre_pruned_files: 1,
+        files,
+        fallback_rows_per_file: 7,
+        fallback_bytes_per_file: 128,
+    };
+    let counted = vec![
+        file("a.parquet", Some(5)),
+        file("b.parquet", Some(9)),
+        file("c.parquet", Some(4)),
+    ];
+    let table =
+        super::ParquetTableSource::from_stage_scan("t", stage(counted), &[], Default::default())
+            .unwrap();
+    assert!(table.lazy_files.iter().all(|f| f.loaded.get().is_none()));
+    assert_eq!(table.row_count_upper_bound(), Some(18));
+    let partial = vec![file("a.parquet", Some(5)), file("b.parquet", None)];
+    let table =
+        super::ParquetTableSource::from_stage_scan("t", stage(partial), &[], Default::default())
+            .unwrap();
+    assert_eq!(table.row_count_upper_bound(), None);
 }
 
 #[test]
@@ -2859,6 +2893,7 @@ mod object_store_scan {
                 path: cf.path,
                 key: cf.key,
                 known_size: Some(cf.file_size),
+                known_rows: None,
                 loaded: std::sync::OnceLock::new(),
             })
             .collect();

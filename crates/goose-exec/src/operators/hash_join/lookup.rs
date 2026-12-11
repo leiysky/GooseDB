@@ -618,8 +618,23 @@ fn build_direct<T: Copy + Sync + Into<i64>>(
 }
 
 /// Upper bound on build threads for a sharded bucket table. Each worker keeps
-/// one partition vector per shard, so the workspace grows with its square.
+/// one count and offset per shard, so the workspace grows with their product.
 const MAX_SHARD_WORKERS: usize = 64;
+/// Bucket heads owned by one shard: 256 KiB of `u32`, so a shard's slice stays
+/// resident in a core's L2 cache while its chains are linked.
+const TARGET_SHARD_SLOTS: usize = 65_536;
+/// Bounds the per-worker counts and offsets and the partition write streams.
+const MAX_BUILD_SHARDS: usize = 512;
+
+/// At least one shard per worker; more for a large table so each shard's heads
+/// stay cache-resident. Both inputs to `slots / shards` remain powers of two.
+fn build_shards(slots: usize, workers: usize) -> usize {
+    let desired = slots.div_ceil(TARGET_SHARD_SLOTS).next_power_of_two();
+    desired
+        .min(MAX_BUILD_SHARDS)
+        .max(workers.next_power_of_two())
+        .min(slots)
+}
 
 /// Partition build rows by bucket range. Each range has a single writer, including for skewed
 /// duplicate keys. Links are stored by original build row and shared with the normal probe path.
@@ -633,7 +648,7 @@ fn build_sharded(
     debug_assert!(slots.is_power_of_two() && u32::try_from(slots - 1).is_ok());
     let pool = MorselThreadPool::global();
     let chunk = rows.div_ceil(workers);
-    let shards = workers.next_power_of_two().min(slots);
+    let shards = build_shards(slots, workers);
     let width = slots / shards;
     let shard_shift = width.trailing_zeros();
     let local_mask = width - 1;
@@ -653,15 +668,25 @@ fn build_sharded(
                 counts[bucket >> shard_shift] += 1;
             }
         }
-        let mut parts: Vec<Vec<(u32, u32)>> = counts.into_iter().map(Vec::with_capacity).collect();
+        // One buffer per task, grouped by shard in row order, so each shard
+        // reads a contiguous run and links its chains in ascending row order.
+        let mut offsets = Vec::with_capacity(shards + 1);
+        offsets.push(0);
+        for &count in &counts {
+            offsets.push(offsets[offsets.len() - 1] + count);
+        }
+        let mut cursor = offsets[..shards].to_vec();
+        let mut entries = vec![(0u32, 0u32); offsets[shards]];
         for (offset, &bucket) in task_buckets.iter().enumerate() {
             let row = start + offset;
             if visit(row) {
                 let b = bucket as usize;
-                parts[b >> shard_shift].push((row as u32, (b & local_mask) as u32));
+                let pos = &mut cursor[b >> shard_shift];
+                entries[*pos] = (row as u32, (b & local_mask) as u32);
+                *pos += 1;
             }
         }
-        parts
+        (offsets, entries)
     });
     drop(partition_phase);
     let _phase = goose_ir::timeline::phase("link bucket chains");
@@ -680,8 +705,8 @@ fn build_sharded(
             let heads = unsafe {
                 std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u32>(), raw.len())
             };
-            for task in &partitioned {
-                for &(row, local_slot) in &task[shard] {
+            for (offsets, entries) in &partitioned {
+                for &(row, local_slot) in &entries[offsets[shard]..offsets[shard + 1]] {
                     let previous = std::mem::replace(&mut heads[local_slot as usize], row);
                     next_atomic[row as usize].store(previous, Ordering::Relaxed);
                 }
@@ -961,13 +986,14 @@ impl Lookup {
             && slots >= shard_workers
             && u32::try_from(slots - 1).is_ok()
         {
-            let shards = shard_workers.next_power_of_two().min(slots);
+            let shards = build_shards(slots, shard_workers);
+            // Per task: shard counts, offsets and cursors; per row: one entry and one bucket.
             let workspace = rows
                 .saturating_mul(size_of::<(u32, u32)>() + size_of::<u32>())
                 .saturating_add(
                     shard_workers
-                        .saturating_mul(shards)
-                        .saturating_mul(size_of::<Vec<(u32, u32)>>() + size_of::<usize>()),
+                        .saturating_mul(shards + 1)
+                        .saturating_mul(3 * size_of::<usize>()),
                 );
             match reserve(retained.saturating_add(workspace)) {
                 Ok(()) => true,
@@ -2036,5 +2062,87 @@ mod tests {
         };
         let dup_lookup = Lookup::build_with_budget(vec![dup_key], n, 4, 0).unwrap();
         assert_eq!(dup_lookup.unique_integer_type(), None);
+    }
+
+    #[test]
+    fn sharded_build_links_chains_in_row_order_across_cache_sized_shards() {
+        // 2^20 slots split into 16 shards of 2^16, more than the 3 workers.
+        let slots = 1 << 20;
+        assert_eq!(build_shards(slots, 3), 16);
+        assert_eq!(build_shards(1 << 30, 16), MAX_BUILD_SHARDS);
+        assert_eq!(build_shards(1 << 10, 64), 64);
+        assert_eq!(build_shards(16, 64), 16);
+        let rows = 150_000;
+        // Unique hashes plus a skewed duplicate and every 11th row invalid.
+        let hashes: Vec<u64> = (0..rows as u64)
+            .map(|i| {
+                if i % 13 == 0 {
+                    0x9e37_79b9
+                } else {
+                    i.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                }
+            })
+            .collect();
+        let mut bits = MutableBitmap::new_all_set(rows);
+        for row in (0..rows).step_by(11) {
+            bits.unset(row);
+        }
+        let valid = bits.freeze();
+        let storage = Storage::Generic(hashes);
+        for valid in [None, Some(&valid)] {
+            let mut heads = vec![EMPTY_BUCKET; slots];
+            let mut links = vec![EMPTY_BUCKET; rows];
+            for (row, link) in links.iter_mut().enumerate() {
+                if valid.is_none_or(|v| v.is_set(row)) {
+                    let bucket = storage.bucket(row, slots);
+                    *link = std::mem::replace(&mut heads[bucket], row as u32);
+                }
+            }
+            for workers in [1, 3, 4] {
+                let (buckets, next) = build_sharded(&storage, valid, rows, slots, workers);
+                assert!(buckets == heads, "workers={workers}");
+                assert!(next == links, "workers={workers}");
+            }
+        }
+    }
+
+    #[test]
+    fn sharded_lookup_matches_serial_probe_for_unique_and_duplicate_keys() {
+        let rows = 200_000;
+        let key = |values: Vec<i64>| FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&values),
+            nulls: None,
+        };
+        let unique: Vec<i64> = (0..rows as i64).map(|i| i * 1_000_003).collect();
+        let duplicate: Vec<i64> = (0..rows as i64).map(|i| (i % 40_000) * 1_000_003).collect();
+        let probe: Vec<i64> = (0..4_096_i64).map(|i| i * 61 * 1_000_003 + i % 2).collect();
+        let probe = [key(probe)];
+        for values in [unique, duplicate] {
+            // 2^19 slots give eight shards, more than either parallel worker count.
+            let hits = |workers| {
+                let lookup =
+                    Lookup::build_with_budget(vec![key(values.clone())], rows, workers, 0).unwrap();
+                assert!(!lookup.is_direct_int());
+                let (mut wide, mut wider) = (Vec::new(), Vec::new());
+                let matched = lookup.probe(&probe, 4_096, (&mut wide, &mut wider));
+                (0..4_096)
+                    .map(|row| {
+                        let mut found = Vec::new();
+                        matched.visit(row, |hit| {
+                            found.push(hit);
+                            true
+                        });
+                        found
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let expected = hits(1);
+            assert!(expected.iter().any(|found| !found.is_empty()));
+            assert!(expected.iter().any(Vec::is_empty));
+            assert_eq!(build_shards(hash_bucket_count(rows).unwrap(), 2), 8);
+            for workers in [2, 4] {
+                assert_eq!(hits(workers), expected, "workers={workers}");
+            }
+        }
     }
 }
