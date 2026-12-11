@@ -397,6 +397,19 @@ pub(super) fn drop_table_local_locked(path: &Path, name: &str) -> Result<(), IoE
     Ok(())
 }
 
+fn encode_put_table(read: &CatalogRead, table: OwnedTableEntry) -> Result<Vec<u8>, IoError> {
+    if !read.catalog.tables.is_empty() {
+        if let Some(delta) =
+            encode_delta_fb((read.root, read.chain), DeltaMutation::PutTable(&table))?
+        {
+            return Ok(delta);
+        }
+    }
+    let mut owned = read.catalog.materialize_owned()?;
+    owned.tables.insert(table.name.clone(), table);
+    encode_snapshot_fb(&owned)
+}
+
 pub(super) fn write_table_local_locked(
     path: &Path,
     name: &str,
@@ -476,15 +489,7 @@ pub(super) fn write_table_local_locked(
         let mut new_table = OwnedTableEntry::new(name, schema, table_opts);
         let mut target = WriteTarget::Owned(&mut new_table);
         write_fn(&mut file, &mut target)?;
-        let payload =
-            match encode_delta_fb((read.root, read.chain), DeltaMutation::PutTable(&new_table))? {
-                Some(delta) => delta,
-                None => {
-                    let mut owned = read.catalog.materialize_owned()?;
-                    owned.tables.insert(name.to_owned(), new_table);
-                    encode_snapshot_fb(&owned)?
-                }
-            };
+        let payload = encode_put_table(&read, new_table)?;
         publish_local(&mut file, generation, &payload)?;
         crate::caching::invalidate_process_cache_version(&path.to_string_lossy());
         return Ok(());
@@ -1186,17 +1191,7 @@ pub(crate) fn commit_goose_remote(
                 })?;
                 append_fragment(out, &mut target, schema, &reader, uri, None)?;
             }
-            let payload = match encode_delta_fb(
-                (read.root, read.chain),
-                DeltaMutation::PutTable(&new_table),
-            )? {
-                Some(delta) => delta,
-                None => {
-                    let mut owned = read.catalog.materialize_owned()?;
-                    owned.tables.insert(name.to_owned(), new_table);
-                    encode_snapshot_fb(&owned)?
-                }
-            };
+            let payload = encode_put_table(&read, new_table)?;
             Ok((payload, generation))
         } else {
             let mut catalog = OwnedCatalog::default();

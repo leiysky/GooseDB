@@ -1096,7 +1096,7 @@ fn catalog_deltas_bound_history_and_checkpoint_without_rewriting_data() {
         let current = inspect(&path);
         let stats = current.storage_stats();
         assert_eq!(stats.generation, (value + 3) as u64);
-        assert_eq!(stats.catalog_delta_depth, (value + 2) % (limit + 1));
+        assert_eq!(stats.catalog_delta_depth, (value + 1) % (limit + 1));
         assert_eq!(stats.file_bytes, stats.committed_bytes);
         assert_eq!(stats.stripes, value + 2);
         assert!(stats.live_data_bytes > 0);
@@ -2499,6 +2499,72 @@ fn fuzz_corrupted_flatbuffers_catalog_never_panics() {
 }
 
 #[test]
+fn long_scalar_bounds_enclose_the_original() {
+    use super::schema::decode_scalar_bound;
+    use super::schema::encode_scalar_bound;
+
+    let check = |value: ScalarValue, expected: Option<ScalarValue>| {
+        let bound = |upper| {
+            let encoded = encode_scalar_bound(&value, upper).unwrap();
+            assert!(encoded.len() <= 65);
+            decode_scalar_bound(&encoded, upper).unwrap()
+        };
+        assert!(bound(false).unwrap() <= value);
+        assert_eq!(bound(true), expected);
+        assert!(expected.is_none_or(|upper| upper > value));
+    };
+    for (prefix, end, successor) in [
+        (
+            "a".repeat(61),
+            "\u{d7ff}",
+            Some(format!("{}\u{e000}", "a".repeat(61))),
+        ),
+        ("a".repeat(63), "é", Some(format!("{}b", "a".repeat(62)))),
+        (
+            "a".repeat(63),
+            "\u{7f}",
+            Some(format!("{}b", "a".repeat(62))),
+        ),
+        (
+            "a".repeat(60),
+            "\u{10ffff}",
+            Some(format!("{}b", "a".repeat(59))),
+        ),
+        ("\u{10ffff}".repeat(16), "", None),
+    ] {
+        check(
+            ScalarValue::Utf8(format!("{prefix}{end}tail")),
+            successor.map(ScalarValue::Utf8),
+        );
+    }
+    let mut bytes = vec![0xff; 65];
+    check(ScalarValue::Binary(bytes.clone()), None);
+    bytes[60] = 7;
+    let mut upper = bytes[..61].to_vec();
+    upper[60] = 8;
+    check(ScalarValue::Binary(bytes), Some(ScalarValue::Binary(upper)));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("binary.goose");
+    let schema = Schema::new(vec![Field::new("b", DataType::Binary, false)]);
+    let value = ScalarValue::Binary(vec![7; 65]);
+    let data = batch(&schema, &[vec![value.clone()]]);
+    GooseDb::append_batches(&path, "t", &schema, &[data]).unwrap();
+    let src = inspect(&path).open_table("t", None).unwrap();
+    let eq = |v| goose_ir::col("b").eq(Expr::Literal(v));
+    assert_eq!(
+        scan_values(&src, &[eq(ScalarValue::Binary(vec![8]))], 0)
+            .1
+            .pruned_files,
+        1
+    );
+    assert_eq!(scan_values(&src, &[eq(value.clone())], 0).0, [value]);
+    // Legacy upper tags contain unincremented prefixes.
+    for tag in [19, 20] {
+        assert_eq!(decode_scalar_bound(&[tag, b'z'], true).unwrap(), None);
+    }
+}
+
+#[test]
 fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
     use super::schema::decode_scalar_bound;
     use super::schema::encode_scalar_bound;
@@ -2509,7 +2575,7 @@ fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
     assert_eq!(decode_scalar_bound(&[0xEE, 1, 2, 3], true).unwrap(), None);
 
     // 2. Strings > 64 bytes cap encoded bound length at <= 65 bytes (1 tag + 64B prefix), preserve
-    //    a sound lower bound on min, and omit upper bound on max.
+    //    a sound lower bound on min, and round max up.
     let long_a = "a".repeat(200);
     let long_z = "z".repeat(200);
     let enc_min = encode_scalar_bound(&ScalarValue::Utf8(long_a.clone()), false).unwrap();
@@ -2520,7 +2586,8 @@ fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
         decode_scalar_bound(&enc_min, false).unwrap(),
         Some(ScalarValue::Utf8("a".repeat(MAX_SCALAR_BYTES_LEN)))
     );
-    assert_eq!(decode_scalar_bound(&enc_max, true).unwrap(), None);
+    let expected_max = Some(ScalarValue::Utf8(format!("{}{{", "z".repeat(63))));
+    assert_eq!(decode_scalar_bound(&enc_max, true).unwrap(), expected_max);
 
     // 3. Multi-stripe delta append with long max followed by short max must NOT overwrite max!
     let dir = tempfile::tempdir().unwrap();
@@ -2545,13 +2612,11 @@ fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
     let db = inspect(&spath);
     let summary = &db.catalog.tables["t"].column_summaries[0];
     assert!(summary.min.is_some());
-    assert!(
-        summary.max.is_none(),
-        "truncated upper bound must stay None across subsequent delta appends"
-    );
+    assert_eq!(summary.max, expected_max);
     let src = db.open_table("t", None).unwrap();
-    let st = src.column_stats("s").unwrap();
-    assert!(st.max_value.is_none());
+    assert_eq!(src.column_stats("s").unwrap().max_value, expected_max);
+    let (_, stats) = scan_values(&src, &[goose_ir::col("s").eq(utf8_lit("zzzz~"))], 0);
+    assert_eq!(stats.pruned_files, 2);
 
     // 4. NaN stripe poisons table-level min/max so optimizer never prunes valid values on that
     //    stripe, and non-all-null NaN column must never report Exact(0) distinct count.
@@ -5118,12 +5183,25 @@ fn remote_open_reads_root_with_one_suffix_get() {
     assert!(std::fs::metadata(&small).unwrap().len() < REMOTE_TAIL_BYTES);
     // A file longer than the tail whose footer and catalog fit inside it.
     let large = dir.path().join("large.goose");
-    let large_rows = write_hex_table(&large, 4_096, None);
+    let large_rows = write_hex_table(&large, 24_576, Some(512));
+    assert_eq!(footer_root(&large).generation, 1);
+    assert_eq!(inspect(&large).chain.depth, 0);
     assert!(std::fs::metadata(&large).unwrap().len() > REMOTE_TAIL_BYTES);
     assert!(footer_root(&large).compressed_len + (ROOT_BYTES as u64) < REMOTE_TAIL_BYTES);
-    // A catalog larger than the tail needs one more range GET.
+    // The first table of a previously published empty file also opens from one tail.
     let wide = dir.path().join("wide_catalog.goose");
-    let wide_rows = write_hex_table(&wide, 4_000, Some(2));
+    GooseDb::open_or_create_local(&wide).unwrap();
+    let wide_rows = write_hex_table(&wide, 2_000, Some(2));
+    assert_eq!(footer_root(&wide).generation, 2);
+    assert_eq!(inspect(&wide).chain.depth, 0);
+    assert!(footer_root(&wide).compressed_len > 64 << 10);
+    assert_eq!(remote_open_requests(&wide, true, &wide_rows), (0, 1));
+    // Once the catalog exceeds the tail it needs one extra range GET.
+    let mut catalog = inspect(&wide).catalog.materialize_owned().unwrap();
+    catalog
+        .metadata
+        .insert("padding".into(), (0..10_000).map(hex_label).collect());
+    publish_next_generation(&wide, &encode_snapshot_fb(&catalog).unwrap());
     assert!(footer_root(&wide).compressed_len > REMOTE_TAIL_BYTES);
 
     for (path, rows, catalog_gets) in [
@@ -5413,6 +5491,56 @@ fn bloom_table(path: &Path) -> Schema {
 }
 
 #[test]
+fn full_size_unique_and_dictionary_stripe_blooms() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("full-stripe.goose");
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("cat", DataType::Utf8, false),
+    ]);
+    let rows = 131_072;
+    let data = batch(
+        &schema,
+        &[
+            (0..rows).map(|i| ScalarValue::Int64(i * 2)).collect(),
+            (0..rows)
+                .map(|i| ScalarValue::Utf8(format!("k{:02}", i % 32)))
+                .collect(),
+        ],
+    );
+    GooseDb::append_batches(&path, "t", &schema, &[data]).unwrap();
+    let db = inspect(&path);
+    let table = db.catalog.table("t").unwrap();
+    assert_eq!(table.num_stripes(), 1);
+    let stripe = table.stripe(0).unwrap();
+    assert!(
+        stripe
+            .column(0)
+            .unwrap()
+            .bloom_span()
+            .unwrap()
+            .compressed_len
+            > 32 << 10
+    );
+    let cat = stripe.column(1).unwrap();
+    assert!(cat.paged_meta().unwrap().dict.is_some());
+    assert_eq!(cat.bloom_span().unwrap().compressed_len, 8 + 2 * 32);
+    let src = db.open_table("t", None).unwrap();
+    for (name, present, absent) in [
+        ("id", ScalarValue::Int64(2), ScalarValue::Int64(1)),
+        (
+            "cat",
+            ScalarValue::Utf8("k01".into()),
+            ScalarValue::Utf8("k00x".into()),
+        ),
+    ] {
+        let eq = |v| goose_ir::col(name).eq(Expr::Literal(v));
+        assert_eq!(scan_values(&src, &[eq(absent)], 0).1.pruned_files, 1);
+        assert!(!scan_values(&src, &[eq(present)], 0).0.is_empty());
+    }
+}
+
+#[test]
 fn stripe_bloom_filters_skip_stripes_without_probed_values() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bloom.goose");
@@ -5524,6 +5652,51 @@ fn corrupt_bloom_bytes(path: &Path, corrupt: fn(&mut [u8]), reseal: bool) {
                 span.crc32 = crcs[&span.offset];
             }
         });
+    }
+}
+
+#[test]
+fn disordered_skip_index_spans_fail_open() {
+    use super::catalog_generated::goose::format as fb;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unordered.goose");
+    let (schema, data, _) = page_dict_batch();
+    for _ in 0..2 {
+        GooseDb::append_batches(&path, "t", &schema, std::slice::from_ref(&data)).unwrap();
+    }
+    let catalog = inspect(&path).catalog.materialize_owned().unwrap();
+    for bloom in [true, false] {
+        let mut payload = encode_snapshot_fb(&catalog).unwrap();
+        let seg = fb::root_as_catalog_segment(&payload).unwrap();
+        let batch = seg.tables().unwrap().get(0).stripes().unwrap();
+        let spans = if bloom {
+            batch.bloom_spans()
+        } else {
+            batch.page_dict_mask_spans()
+        }
+        .unwrap();
+        assert_eq!(spans.len(), 2);
+        let start = spans.bytes().as_ptr() as usize - payload.as_ptr() as usize;
+        let len = spans.bytes().len();
+        payload[start..start + len].rotate_left(len / 2);
+        publish_next_generation(&path, &payload);
+        let db = inspect(&path);
+        let table = db.catalog.table("t").unwrap();
+        for s in 0..2 {
+            let stripe = table.stripe(s).unwrap();
+            if bloom {
+                assert!(stripe.column(1).unwrap().bloom_span().is_none());
+            } else {
+                assert!(stripe.column(0).unwrap().page_dict_mask_span().is_none());
+            }
+        }
+        let eq = goose_ir::col("v").eq(Expr::Literal(ScalarValue::Int64(42)));
+        let src = db.open_table("t", None).unwrap();
+        assert_eq!(
+            scan_values(&src, &[eq], 1).0,
+            vec![ScalarValue::Int64(42); 2]
+        );
     }
 }
 
