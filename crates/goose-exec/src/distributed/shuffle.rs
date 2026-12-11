@@ -264,12 +264,18 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
         let attempt = exchange
             .attempt
             .ok_or_else(|| DistributedError::internal("Missing object shuffle attempt"))?;
-        Some(Mutex::new(super::packed::Publisher::open(
+        // Every target reads the single broadcast bucket, so one owner groups it.
+        let bucket_owners: &[u16] = if matches!(exchange.partitioning, Partitioning::Broadcast) {
+            &[0]
+        } else {
+            &exchange.bucket_owners
+        };
+        Some(Mutex::new(super::packed::Publisher::open_with_owners(
             store,
             job,
             attempt,
             producer_worker_id,
-            num_buckets,
+            bucket_owners,
             transport.pool,
         )?))
     } else {

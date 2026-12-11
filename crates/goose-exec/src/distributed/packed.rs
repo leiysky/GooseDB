@@ -16,6 +16,7 @@
 // consecutive
 //! offset/length pairs in the index; data frames retain their existing wire encoding.
 
+use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -35,6 +36,46 @@ const HEADER: usize = 24;
 const ENTRY: usize = 12;
 const INDEX_PREFIX_BYTES: usize = 64 << 10;
 pub(super) const WINDOW: usize = 8 << 20;
+/// Ceiling on a producer's owner-scaled staging buffer. Up to 32 consumers can each
+/// accumulate one full [`WINDOW`] before the buffer reaches it.
+const MAX_ADAPTIVE_STAGE_BYTES: usize = 256 << 20;
+
+/// Resolves the staging buffer of a producer that writes to `num_owners` consumers.
+///
+/// A store that requests no staging streams frames directly. Otherwise the buffer
+/// grows so that every consumer can accumulate a full [`WINDOW`], up to
+/// [`MAX_ADAPTIVE_STAGE_BYTES`]. A bounded pool further caps it at an eighth of its
+/// limit and a quarter of its current headroom. A buffer smaller than two upload
+/// blocks disables staging.
+fn adaptive_stage_limit(
+    requested: usize,
+    num_owners: usize,
+    block: usize,
+    pool: &MemoryPool,
+) -> usize {
+    if requested == 0 {
+        return 0;
+    }
+    let desired = requested
+        .max(num_owners.saturating_mul(WINDOW))
+        .min(MAX_ADAPTIVE_STAGE_BYTES);
+    if !pool.is_bounded() {
+        return desired;
+    }
+    let capped = desired
+        .min(pool.limit_bytes() / 8)
+        .min(pool.available_bytes() / 4);
+    if capped >= block.saturating_mul(2) {
+        capped
+    } else {
+        0
+    }
+}
+
+/// Bytes charged for one staged frame: its payload plus the staging entry.
+fn staged_charge(len: usize) -> usize {
+    len.saturating_add(size_of::<(u16, u64, Vec<u8>)>())
+}
 
 /// Multipart backends may hold `concurrency` in-flight parts plus the current block while an
 /// encoder copies a slice from a larger frame into the next owned write.
@@ -92,6 +133,14 @@ impl SealedSegment {
     }
 }
 
+/// Frames staged for one consumer until they are written as one contiguous run.
+#[derive(Default)]
+struct OwnerStage {
+    frames: Vec<(u16, u64, Vec<u8>)>,
+    /// Sum of [`staged_charge`] over `frames`.
+    bytes: usize,
+}
+
 pub(super) struct Publisher<'a> {
     store: &'a Arc<dyn ShuffleStore>,
     id: ShuffleSegmentId,
@@ -103,13 +152,18 @@ pub(super) struct Publisher<'a> {
     buckets: usize,
     bytes: u64,
     reservation: MemoryReservation,
-    staged: Vec<(u16, u64, Vec<u8>)>,
+    /// Consumer that reads each bucket. Empty when staging is disabled.
+    bucket_owners: Vec<u16>,
+    /// Staged frames of each consumer. Empty when staging is disabled.
+    owners: Vec<OwnerStage>,
     staged_bytes: usize,
     stage_limit: usize,
     stage_reservation: MemoryReservation,
 }
 
 impl<'a> Publisher<'a> {
+    /// Opens a segment whose buckets each belong to a distinct consumer.
+    #[cfg(test)]
     pub(super) fn open(
         store: &'a Arc<dyn ShuffleStore>,
         job: u64,
@@ -118,6 +172,29 @@ impl<'a> Publisher<'a> {
         buckets: usize,
         pool: &Arc<MemoryPool>,
     ) -> Result<Self, DistributedError> {
+        let bucket_owners: Vec<u16> = (0..buckets)
+            .map(|bucket| u16::try_from(bucket).unwrap_or(u16::MAX))
+            .collect();
+        Self::open_with_owners(store, job, attempt, fragment, &bucket_owners, pool)
+    }
+
+    /// Opens the segment of one producer attempt. Bucket `b` is read by consumer
+    /// `bucket_owners[b]`, and the segment has `bucket_owners.len()` buckets.
+    ///
+    /// Staged frames are grouped by consumer so that each flush writes one
+    /// consumer's buckets as a single contiguous run.
+    pub(super) fn open_with_owners(
+        store: &'a Arc<dyn ShuffleStore>,
+        job: u64,
+        attempt: u64,
+        fragment: usize,
+        bucket_owners: &[u16],
+        pool: &Arc<MemoryPool>,
+    ) -> Result<Self, DistributedError> {
+        let buckets = bucket_owners.len();
+        if buckets == 0 {
+            return Err(DistributedError::internal("Shuffle segment needs a bucket"));
+        }
         let mut reservation = MemoryReservation::new(Some(pool.clone()), "Packed shuffle writer");
         reservation
             .try_grow((buckets + 1) * 8 + HEADER)
@@ -155,20 +232,24 @@ impl<'a> Publisher<'a> {
         } else {
             concurrency = max_concurrency;
         }
-        let requested_stage = store.segment_stage_bytes();
-        let stage_limit = if requested_stage == 0 {
-            0
-        } else if pool.is_bounded() {
-            let capped = requested_stage
-                .min(pool.limit_bytes() / 8)
-                .min(pool.available_bytes() / 4);
-            if capped >= block.saturating_mul(2) {
-                capped
-            } else {
-                0
-            }
+        let num_owners = bucket_owners
+            .iter()
+            .copied()
+            .max()
+            .map_or(1, |max| usize::from(max) + 1);
+        let mut stage_limit =
+            adaptive_stage_limit(store.segment_stage_bytes(), num_owners, block, pool);
+        // Without headroom for the ownership tables, frames stream directly.
+        let tables = std::mem::size_of_val(bucket_owners) + num_owners * size_of::<OwnerStage>();
+        if stage_limit > 0 && reservation.try_grow(tables).is_err() {
+            stage_limit = 0;
+        }
+        let mut owners = Vec::new();
+        let bucket_owners = if stage_limit > 0 {
+            owners.resize_with(num_owners, OwnerStage::default);
+            bucket_owners.to_vec()
         } else {
-            requested_stage
+            Vec::new()
         };
         let fragment = u32::try_from(fragment)
             .map_err(|_| DistributedError::internal("Invalid shuffle fragment"))?;
@@ -187,7 +268,8 @@ impl<'a> Publisher<'a> {
             buckets,
             bytes: 0,
             reservation,
-            staged: Vec::new(),
+            bucket_owners,
+            owners,
             staged_bytes: 0,
             stage_limit,
             stage_reservation: MemoryReservation::new(Some(pool.clone()), "Packed shuffle staging"),
@@ -199,47 +281,89 @@ impl<'a> Publisher<'a> {
         seq: u64,
         bytes: Vec<u8>,
     ) -> Result<(), DistributedError> {
-        let len = u32::try_from(bytes.len())
-            .ok()
-            .filter(|&n| n != 0)
-            .ok_or_else(|| DistributedError::internal("Invalid shuffle frame length"))?;
-        let len_usize = len as usize;
-        let chunk_charge = len_usize.saturating_add(size_of::<(u16, u64, Vec<u8>)>());
-        if self.stage_limit == 0 || chunk_charge >= self.stage_limit {
-            self.flush_staged()?;
+        if bytes.is_empty() || u32::try_from(bytes.len()).is_err() {
+            return Err(DistributedError::internal("Invalid shuffle frame length"));
+        }
+        if self.stage_limit == 0 {
             return self.write_chunk(bucket, seq, bytes);
         }
-        if self.staged_bytes.saturating_add(chunk_charge) > self.stage_limit
-            && !self.staged.is_empty()
-        {
-            self.flush_staged()?;
+        let owner = self.owner_of(bucket);
+        let charge = staged_charge(bytes.len());
+        if charge >= self.stage_limit {
+            // Write the owner's staged frames first so that its run stays contiguous.
+            self.flush_owner(owner)?;
+            return self.write_chunk(bucket, seq, bytes);
+        }
+        while self.staged_bytes.saturating_add(charge) > self.stage_limit {
+            if !self.flush_largest_owner()? {
+                break;
+            }
         }
         let bytes = bytes.into_boxed_slice().into_vec();
-        if self.stage_reservation.try_grow(chunk_charge).is_err() {
-            self.flush_staged()?;
-            return self.write_chunk(bucket, seq, bytes);
+        // Under memory pressure, evict staged owners before bypassing the stage.
+        while self.stage_reservation.try_grow(charge).is_err() {
+            if !self.flush_largest_owner()? {
+                return self.write_chunk(bucket, seq, bytes);
+            }
         }
-        self.staged.push((bucket, seq, bytes));
-        self.staged_bytes = self.staged_bytes.saturating_add(chunk_charge);
+        let stage = &mut self.owners[owner];
+        stage.frames.push((bucket, seq, bytes));
+        stage.bytes += charge;
+        self.staged_bytes += charge;
         if self.staged_bytes >= self.stage_limit {
-            self.flush_staged()?;
+            self.flush_largest_owner()?;
         }
         Ok(())
     }
-    fn flush_staged(&mut self) -> Result<(), DistributedError> {
-        if self.staged.is_empty() {
+    fn owner_of(&self, bucket: u16) -> usize {
+        self.bucket_owners
+            .get(usize::from(bucket))
+            .map_or(0, |&owner| usize::from(owner))
+            .min(self.owners.len().saturating_sub(1))
+    }
+    /// Writes the owner holding the most staged bytes, preferring the lowest index on
+    /// a tie. The other owners keep accumulating toward a full [`WINDOW`]. Returns
+    /// `false` when nothing is staged.
+    fn flush_largest_owner(&mut self) -> Result<bool, DistributedError> {
+        let largest = self
+            .owners
+            .iter()
+            .enumerate()
+            .filter(|(_, stage)| stage.bytes > 0)
+            .max_by_key(|&(owner, stage)| (stage.bytes, Reverse(owner)))
+            .map(|(owner, _)| owner);
+        let Some(owner) = largest else {
+            return Ok(false);
+        };
+        self.flush_owner(owner)?;
+        Ok(true)
+    }
+    /// Writes one owner's staged frames as a single run ordered by `(bucket, seq)`.
+    fn flush_owner(&mut self, owner: usize) -> Result<(), DistributedError> {
+        let Some(stage) = self.owners.get_mut(owner).map(std::mem::take) else {
             return Ok(());
-        }
-        let mut batch = std::mem::take(&mut self.staged);
-        self.staged_bytes = 0;
-        batch.sort_unstable_by_key(|(b, s, _)| (*b, *s));
-        for (bucket, seq, bytes) in batch {
-            let chunk_charge = bytes.len().saturating_add(size_of::<(u16, u64, Vec<u8>)>());
-            self.stage_reservation.shrink(chunk_charge);
+        };
+        self.staged_bytes = self.staged_bytes.saturating_sub(stage.bytes);
+        let mut pending = stage.bytes;
+        let mut frames = stage.frames;
+        frames.sort_unstable_by_key(|&(bucket, seq, _)| (bucket, seq));
+        for (bucket, seq, bytes) in frames {
+            // Release the charge first: the writer may need that headroom for the frame.
+            let charge = staged_charge(bytes.len());
+            pending = pending.saturating_sub(charge);
+            self.stage_reservation.shrink(charge);
             if let Err(err) = self.write_chunk(bucket, seq, bytes) {
-                self.stage_reservation.clear();
+                // The remaining frames of this owner are dropped with the iterator.
+                self.stage_reservation.shrink(pending);
                 return Err(err);
             }
+        }
+        Ok(())
+    }
+    /// Writes every owner's staged frames in owner order.
+    fn flush_all_staged(&mut self) -> Result<(), DistributedError> {
+        for owner in 0..self.owners.len() {
+            self.flush_owner(owner)?;
         }
         self.stage_reservation.clear();
         Ok(())
@@ -300,7 +424,7 @@ impl<'a> Publisher<'a> {
         Ok(())
     }
     pub(super) fn finish(mut self) -> Result<SealedSegment, DistributedError> {
-        self.flush_staged()?;
+        self.flush_all_staged()?;
         drop(self.stage_reservation);
         self.records.sort_unstable_by_key(|&(b, s, _, _)| (b, s));
         let directory = (self.buckets + 1) * 8;
@@ -794,8 +918,8 @@ mod tests {
             )
             .unwrap(),
         );
-        // 8 KiB stage limit fits the entire interleaved segment (4 buckets x 4 seqs x 256 B = 4
-        // KiB).
+        // The stage scales to one window per bucket owner, so the entire interleaved segment
+        // (4 buckets x 4 seqs x 256 B = 4 KiB) stays staged until `finish`.
         let store: Arc<dyn ShuffleStore> = Arc::new(StagedShuffleStore {
             inner,
             block_bytes: 1024,
@@ -915,6 +1039,295 @@ mod tests {
         drop(seg);
         assert_eq!(pool.reserved_bytes(), 0);
         store.cleanup_job(53).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn staged_store(dir: &std::path::Path, stage_bytes: usize) -> Arc<dyn ShuffleStore> {
+        std::fs::create_dir_all(dir).unwrap();
+        let inner: Arc<dyn ShuffleStore> = Arc::new(
+            goose_io::shuffle_store::OpenDalShuffleStore::open(
+                dir.to_str().unwrap(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        Arc::new(StagedShuffleStore {
+            inner,
+            block_bytes: 1024,
+            stage_bytes,
+        })
+    }
+
+    fn run(attempt: u64, bucket: u16, count: u64) -> ChunkRun {
+        ChunkRun {
+            attempt,
+            fragment: 0,
+            bucket,
+            count,
+        }
+    }
+
+    /// Extents of every frame grouped by owner, in data-offset order.
+    fn owner_extents(
+        segment: &Segment,
+        attempt: u64,
+        bucket_owners: &[u16],
+        frames: u64,
+    ) -> Vec<Vec<Range<u64>>> {
+        let num_owners = usize::from(*bucket_owners.iter().max().unwrap()) + 1;
+        let mut extents = vec![Vec::new(); num_owners];
+        for (bucket, &owner) in bucket_owners.iter().enumerate() {
+            let chunk_run = run(attempt, bucket as u16, frames);
+            let slot = &mut extents[usize::from(owner)];
+            for seq in 0..frames {
+                slot.push(segment.extent(chunk_run, seq).unwrap());
+            }
+        }
+        for owner in &mut extents {
+            owner.sort_unstable_by_key(|r| r.start);
+        }
+        extents
+    }
+
+    /// Number of disjoint physical runs, and so of reads, that hold `extents`.
+    fn physical_runs(extents: &[Range<u64>]) -> usize {
+        1 + extents
+            .windows(2)
+            .filter(|pair| pair[0].end != pair[1].start)
+            .count()
+    }
+
+    #[test]
+    fn stage_limit_scales_with_consumer_owners_and_pool_headroom() {
+        const REQUESTED: usize = 32 << 20;
+        const BLOCK: usize = 1 << 20;
+        let unbounded = MemoryPool::unbounded();
+        for (owners, want) in [
+            (1, 32 << 20),
+            (4, 32 << 20),
+            (16, 128 << 20),
+            (32, 256 << 20),
+            (64, MAX_ADAPTIVE_STAGE_BYTES),
+        ] {
+            assert_eq!(
+                adaptive_stage_limit(REQUESTED, owners, BLOCK, &unbounded),
+                want,
+                "{owners} owners"
+            );
+        }
+        assert_eq!(adaptive_stage_limit(0, 16, BLOCK, &unbounded), 0);
+
+        // A bounded pool caps staging at an eighth of its limit...
+        let bounded = MemoryPool::new(64 << 20);
+        assert_eq!(
+            adaptive_stage_limit(REQUESTED, 16, BLOCK, &bounded),
+            bounded.limit_bytes() / 8
+        );
+        // ...and at a quarter of its current headroom.
+        let mut pressure = MemoryReservation::new(Some(bounded.clone()), "pressure");
+        let pin = bounded.available_bytes() - (16 << 20);
+        pressure.try_grow(pin).unwrap();
+        let quarter = adaptive_stage_limit(REQUESTED, 16, BLOCK, &bounded);
+        assert_eq!(quarter, 4 << 20);
+        drop(pressure);
+        // A buffer below two upload blocks streams frames directly.
+        assert_eq!(
+            adaptive_stage_limit(REQUESTED, 16, BLOCK, &MemoryPool::new(8 << 20)),
+            0
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("goose-packed-adaptive-{}", goose_io::new_run_id()));
+        let bucket_owners: Vec<u16> = (0..16).collect();
+        for (stage_bytes, want) in [(REQUESTED, 128 << 20), (0, 0)] {
+            let store = staged_store(&dir, stage_bytes);
+            let writer =
+                Publisher::open_with_owners(&store, 54, 1, 0, &bucket_owners, &unbounded).unwrap();
+            assert_eq!(writer.stage_limit, want, "stage={stage_bytes}");
+            assert_eq!(writer.owners.len(), if want == 0 { 0 } else { 16 });
+        }
+        assert_eq!(unbounded.reserved_bytes(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn largest_owner_eviction_keeps_other_consumers_staged() {
+        const BUCKETS: u16 = 32;
+        const ROUNDS: u64 = 24;
+        const LIMIT: usize = 32 << 10;
+        let dir =
+            std::env::temp_dir().join(format!("goose-packed-evict-{}", goose_io::new_run_id()));
+        let store = staged_store(&dir, 4096);
+        let pool = MemoryPool::unbounded();
+        let frame = |bucket: u16, seq: u64| vec![bucket as u8 ^ (seq as u8).wrapping_mul(7); 256];
+        // Sixteen consumers own two buckets each. A single owner degenerates to writing
+        // every staged frame at each watermark.
+        let grouped: Vec<u16> = (0..BUCKETS).map(|bucket| bucket / 2).collect();
+        let single = vec![0u16; usize::from(BUCKETS)];
+        let mut runs = Vec::new();
+        for (attempt, bucket_owners) in [(1u64, &grouped), (2, &single)] {
+            let mut writer =
+                Publisher::open_with_owners(&store, 55, attempt, 0, bucket_owners, &pool).unwrap();
+            // Shrink the 128 MiB budget of sixteen owners so the test evicts repeatedly.
+            writer.stage_limit = LIMIT;
+            let mut first_eviction = None;
+            for seq in 0..ROUNDS {
+                for bucket in 0..BUCKETS {
+                    writer.append(bucket, seq, frame(bucket, seq)).unwrap();
+                    assert_eq!(writer.staged_bytes, writer.stage_reservation.bytes());
+                    let owned_bytes: usize = writer.owners.iter().map(|stage| stage.bytes).sum();
+                    assert_eq!(writer.staged_bytes, owned_bytes);
+                    assert!(writer.staged_bytes < LIMIT);
+                    if first_eviction.is_none() && !writer.records.is_empty() {
+                        let owner = |r: &(u16, u64, u64, u32)| bucket_owners[usize::from(r.0)];
+                        let flushed = owner(&writer.records[0]);
+                        assert!(writer.records.iter().all(|r| owner(r) == flushed));
+                        let staged = writer.owners.iter().filter(|s| s.bytes > 0).count();
+                        first_eviction = Some((flushed, writer.records.len(), staged));
+                    }
+                }
+            }
+            if attempt == 1 {
+                // The watermark wrote only owner 0, which had received eight frames to the
+                // others' six, and the other fifteen owners stayed staged.
+                assert_eq!(first_eviction, Some((0, 8, 15)));
+            }
+            writer.finish().unwrap().publish(vec![1]).unwrap();
+
+            let segment = Segment::open(&store, 55, run(attempt, 0, ROUNDS), &pool).unwrap();
+            for bucket in 0..BUCKETS {
+                let ranges = (0..ROUNDS)
+                    .map(|seq| segment.extent(run(attempt, bucket, ROUNDS), seq).unwrap())
+                    .collect::<Vec<_>>();
+                let got = segment.read(&ranges, &pool).unwrap();
+                for (seq, payload) in (0..ROUNDS).zip(&got) {
+                    assert_eq!(&**payload, &frame(bucket, seq)[..]);
+                }
+            }
+            let owner_runs = owner_extents(&segment, attempt, &grouped, ROUNDS)
+                .iter()
+                .map(|extents| physical_runs(extents.as_slice()))
+                .collect::<Vec<_>>();
+            runs.push(owner_runs);
+        }
+        // Writing every owner at each watermark splits all sixteen consumers on every
+        // flush. Evicting only the largest owner lets each consumer's run keep growing.
+        let (evicted, dumped) = (&runs[0], &runs[1]);
+        assert!(
+            evicted.iter().zip(dumped).all(|(e, d)| e < d),
+            "{evicted:?} vs {dumped:?}"
+        );
+        assert!(
+            evicted.iter().sum::<usize>() * 3 < dumped.iter().sum::<usize>() * 2,
+            "{evicted:?} vs {dumped:?}"
+        );
+        assert_eq!(pool.reserved_bytes(), 0);
+        store.cleanup_job(55).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_contiguous_bucket_owners_stay_contiguous_per_consumer() {
+        const OWNERS: u16 = 4;
+        const BUCKETS: u16 = 12;
+        const FRAMES: u64 = 3;
+        let dir =
+            std::env::temp_dir().join(format!("goose-packed-owners-{}", goose_io::new_run_id()));
+        let store = staged_store(&dir, 8192);
+        let pool = MemoryPool::unbounded();
+        let frame = |bucket: u16, seq: u64| {
+            vec![(bucket as u8).wrapping_mul(16) + seq as u8; 64 + 8 * usize::from(bucket)]
+        };
+        let bucket_owners: Vec<u16> = (0..BUCKETS).map(|bucket| bucket % OWNERS).collect();
+        let mut writer =
+            Publisher::open_with_owners(&store, 56, 1, 0, &bucket_owners, &pool).unwrap();
+        assert_eq!(writer.stage_limit, usize::from(OWNERS) * WINDOW);
+        for seq in 0..FRAMES {
+            for bucket in (0..BUCKETS).rev() {
+                writer.append(bucket, seq, frame(bucket, seq)).unwrap();
+            }
+        }
+        writer.finish().unwrap().publish(vec![1]).unwrap();
+
+        let segment = Segment::open(&store, 56, run(1, 0, FRAMES), &pool).unwrap();
+        // Owners follow each other in index order. Within an owner, buckets 0, 4 and 8
+        // (for owner 0) are adjacent and in sequence order.
+        let mut offset = 0u64;
+        for owner in 0..OWNERS {
+            for bucket in (owner..BUCKETS).step_by(usize::from(OWNERS)) {
+                for seq in 0..FRAMES {
+                    let extent = segment.extent(run(1, bucket, FRAMES), seq).unwrap();
+                    let want = frame(bucket, seq);
+                    assert_eq!(extent, offset..offset + want.len() as u64);
+                    let got = segment.read(&[extent], &pool).unwrap();
+                    assert_eq!(&*got[0], &want[..]);
+                    offset += want.len() as u64;
+                }
+            }
+        }
+        let extents = owner_extents(&segment, 1, &bucket_owners, FRAMES);
+        assert!(extents.iter().all(|owner| physical_runs(owner) == 1));
+        drop(segment);
+        assert_eq!(pool.reserved_bytes(), 0);
+        store.cleanup_job(56).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn owner_staging_evicts_under_memory_pressure_without_failing() {
+        const BUCKETS: u16 = 16;
+        const FRAMES: u64 = 4;
+        const HEADROOM: usize = 8192;
+        let dir =
+            std::env::temp_dir().join(format!("goose-packed-pressure-{}", goose_io::new_run_id()));
+        let store = staged_store(&dir, 4096);
+        let pool = MemoryPool::new(256 << 10);
+        // One frame is larger than the headroom left once every owner is evicted.
+        let frame = |bucket: u16, seq: u64| {
+            let len = if (bucket, seq) == (5, 2) {
+                7000
+            } else {
+                128 + 96 * ((usize::from(bucket) * 5 + seq as usize * 3) % 13)
+            };
+            vec![(bucket as u8).wrapping_mul(17) ^ seq as u8; len]
+        };
+        let bucket_owners: Vec<u16> = (0..BUCKETS).collect();
+        let mut writer =
+            Publisher::open_with_owners(&store, 57, 1, 0, &bucket_owners, &pool).unwrap();
+        // An eighth of the pool, far below the 128 MiB that sixteen owners request.
+        assert_eq!(writer.stage_limit, 32 << 10);
+        let mut pressure = MemoryReservation::new(Some(pool.clone()), "pressure");
+        let pin = pool.available_bytes() - HEADROOM;
+        pressure.try_grow(pin).unwrap();
+        for seq in 0..FRAMES {
+            for bucket in 0..BUCKETS {
+                writer.append(bucket, seq, frame(bucket, seq)).unwrap();
+                assert_eq!(writer.staged_bytes, writer.stage_reservation.bytes());
+                assert!(writer.staged_bytes <= HEADROOM);
+            }
+        }
+        // Pressure rather than the 32 KiB watermark evicted owners mid-stream, and the
+        // oversized frame bypassed the drained stage.
+        assert!(writer.records.len() > 1);
+        assert!(writer.records.iter().any(|r| (r.0, r.1) == (5, 2)));
+        assert!(writer.staged_bytes > 0);
+        drop(pressure);
+        writer.finish().unwrap().publish(vec![1]).unwrap();
+
+        let read_pool = MemoryPool::unbounded();
+        let segment = Segment::open(&store, 57, run(1, 0, FRAMES), &read_pool).unwrap();
+        for bucket in 0..BUCKETS {
+            let ranges = (0..FRAMES)
+                .map(|seq| segment.extent(run(1, bucket, FRAMES), seq).unwrap())
+                .collect::<Vec<_>>();
+            let got = segment.read(&ranges, &read_pool).unwrap();
+            for (seq, payload) in (0..FRAMES).zip(&got) {
+                assert_eq!(&**payload, &frame(bucket, seq)[..]);
+            }
+        }
+        drop(segment);
+        assert_eq!(pool.reserved_bytes(), 0);
+        store.cleanup_job(57).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }
