@@ -252,6 +252,10 @@ pub(super) struct SharedColMeta {
     /// Optional whole-column data slice prefetched once on unfiltered sub-stripe scans so all
     /// morsels of a split stripe share a single coalesced I/O without per-morsel syscalls.
     pub(super) prefetched_data: Option<Bytes>,
+    /// The chunk's page-level dictionary bitmap, verified against its checksum. Loaded with the
+    /// rest of this metadata only for a column filtered by predicates that reject NULL (see
+    /// `prefetch::wanted_page_dict_mask`).
+    pub(super) page_dict_masks: Option<Bytes>,
 }
 
 pub(super) struct SharedStripeMeta {

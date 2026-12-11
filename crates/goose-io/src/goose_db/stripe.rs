@@ -166,15 +166,19 @@ pub(super) struct ColumnChunkMeta {
     pub(super) paged: PagedColumnMeta,
     /// Data-area span of the chunk's optional stripe Bloom filter (see `skip_index`).
     pub(super) bloom: Option<BlockSpan>,
+    /// Data-area span of the chunk's optional page-level dictionary bitmap (see `skip_index`).
+    pub(super) page_dict_mask: Option<BlockSpan>,
     pub(super) metadata: BTreeMap<String, String>,
 }
 
 impl ColumnChunkMeta {
-    /// Data-area bytes of the chunk, including its Bloom filter.
+    /// Data-area bytes of the chunk, including its skip indexes.
     pub(super) fn storage_bytes(&self) -> u64 {
+        let index_bytes = |s: Option<BlockSpan>| s.map_or(0, |b| u64::from(b.compressed_len));
         self.paged
             .storage_bytes()
-            .saturating_add(self.bloom.map_or(0, |b| u64::from(b.compressed_len)))
+            .saturating_add(index_bytes(self.bloom))
+            .saturating_add(index_bytes(self.page_dict_mask))
     }
 
     pub(super) fn effective_bytes(&self) -> u64 {
@@ -295,7 +299,7 @@ pub(super) fn write_stripe_with_threads(
                         let (bytes, (mut column, hll)) = res?;
                         let base = out.stream_position().map_err(io_error)?;
                         out.write_all(&bytes).map_err(io_error)?;
-                        relocate(&mut column.paged, base);
+                        relocate(&mut column, base);
                         columns.push(column);
                         hlls.push(hll);
                         written += 1;
@@ -329,7 +333,10 @@ pub(super) fn write_stripe_with_threads(
     ))
 }
 
-/// Encodes one column chunk at the current position of `out`. The chunk's Bloom filter stays in
+/// Encodes one column chunk at the current position of `out`. Any page-level dictionary bitmap
+/// is written immediately after the column's `page_index` (outside the `[data .. page_index]`
+/// unfiltered whole-column span, yet adjacent to `[dict .. page_index]` so filtered scans fetch
+/// them in one range read with zero gap bridging). The chunk's Bloom filter stays in
 /// `paged.bloom_filter` until the stripe writes its filter region.
 fn encode_column(
     out: &mut (impl Seek + Write),
@@ -357,6 +364,12 @@ fn encode_column(
         options.profile,
         options.page_rows,
     )?;
+    let mut paged = res.meta;
+    let page_dict_mask = paged
+        .page_dict_masks
+        .take()
+        .map(|bytes| write_span(out, &bytes))
+        .transpose()?;
     let column = ColumnChunkMeta {
         uncompressed_len: res.uncompressed_len,
         logical_bytes: res.logical_bytes,
@@ -364,20 +377,27 @@ fn encode_column(
         distinct_count: res.distinct_count,
         min: res.min,
         max: res.max,
-        paged: res.meta,
+        paged,
         bloom: None,
+        page_dict_mask,
         metadata: BTreeMap::new(),
     };
     Ok((column, res.hll))
 }
 
 /// Moves the spans of a chunk encoded at offset zero to start at `base`.
-fn relocate(meta: &mut PagedColumnMeta, base: u64) {
+fn relocate(col: &mut ColumnChunkMeta, base: u64) {
+    let meta = &mut col.paged;
     meta.data_offset += base;
     meta.page_index.offset += base;
-    for span in [&mut meta.dict, &mut meta.fsst, &mut meta.zstd_dict]
-        .into_iter()
-        .flatten()
+    for span in [
+        &mut meta.dict,
+        &mut meta.fsst,
+        &mut meta.zstd_dict,
+        &mut col.page_dict_mask,
+    ]
+    .into_iter()
+    .flatten()
     {
         span.offset += base;
     }
@@ -387,7 +407,7 @@ fn relocate(meta: &mut PagedColumnMeta, base: u64) {
 fn write_span(out: &mut (impl Seek + Write), bytes: &[u8]) -> Result<BlockSpan, IoError> {
     let offset = out.stream_position().map_err(io_error)?;
     let len = u32::try_from(bytes.len())
-        .map_err(|_| IoError::overflow("Goose Bloom filter exceeds 4 GiB"))?;
+        .map_err(|_| IoError::overflow("Goose skip index exceeds 4 GiB"))?;
     out.write_all(bytes).map_err(io_error)?;
     Ok(BlockSpan {
         offset,

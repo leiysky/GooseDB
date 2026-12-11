@@ -23,6 +23,9 @@ use goose_vector::ScanByteBudget;
 
 use super::prefetch::check_coalesce_whole_col;
 use super::prefetch::slice_coalesced_paged_col;
+use super::prefetch::verified_page_dict_mask;
+use super::prefetch::wanted_page_dict_mask;
+use super::prefetch::PAGE_DICT_MASK_SLOT;
 use super::GooseMorsel;
 use super::GooseTableSource;
 use super::SharedColMeta;
@@ -140,6 +143,7 @@ impl GooseTableSource {
         let mut raw_fsst: Vec<Option<Bytes>> = vec![None; col_count];
         let mut raw_zdict: Vec<Option<Bytes>> = vec![None; col_count];
         let mut raw_data: Vec<Option<Bytes>> = vec![None; col_count];
+        let mut raw_masks: Vec<Option<Bytes>> = vec![None; col_count];
         let mut page_row_starts: Vec<(usize, usize)> = Vec::new();
         let register_page_layout =
             |page_row_starts: &mut Vec<(usize, usize)>, index: &PageIndex| -> Result<(), IoError> {
@@ -184,6 +188,7 @@ impl GooseTableSource {
                 &morsel.needed_cols,
                 columns,
                 &morsel.schema,
+                &morsel.stages,
                 is_unfiltered,
                 prefetched_chunks.as_deref(),
             )? {
@@ -201,7 +206,8 @@ impl GooseTableSource {
             }
         } else {
             let mut meta_ranges: Vec<(u64, usize)> = Vec::new();
-            // kind: 0=page_index, 1=dict, 2=fsst, 3=zstd_dict, 4=whole_contiguous_column
+            // kind: 0=page_index, 1=dict, 2=fsst, 3=zstd_dict, 4=whole_contiguous_column,
+            // PAGE_DICT_MASK_SLOT=page-level dictionary bitmap
             let mut meta_slots: Vec<(usize, u8, Option<BlockSpan>)> = Vec::new();
             for (i, chunk) in columns.iter().enumerate() {
                 let p = &chunk.paged;
@@ -246,6 +252,13 @@ impl GooseTableSource {
                     meta_ranges.push((p.page_index.offset, p.page_index.compressed_len as usize));
                     meta_slots.push((i, 0, Some(p.page_index)));
                 }
+                // The bitmap immediately follows `page_index`, contiguous with `[dict ..
+                // page_index]` so a filtered scan fetches all three in one range
+                // read without bridging other columns.
+                if let Some(m) = wanted_page_dict_mask(chunk, i, &morsel.stages) {
+                    meta_ranges.push((m.offset, m.compressed_len as usize));
+                    meta_slots.push((i, PAGE_DICT_MASK_SLOT, Some(m)));
+                }
             }
             if !meta_ranges.is_empty() {
                 let (meta_bytes, meta_read_bytes) = self.reader.read_ranges_coalesced_with_gap(
@@ -258,7 +271,9 @@ impl GooseTableSource {
                     .fetch_add(meta_read_bytes, Ordering::Relaxed);
 
                 for ((col_i, kind, span), bytes) in meta_slots.into_iter().zip(meta_bytes) {
-                    if kind == 4 {
+                    if kind == PAGE_DICT_MASK_SLOT {
+                        raw_masks[col_i] = verified_page_dict_mask(span.as_ref(), bytes);
+                    } else if kind == 4 {
                         let p = &columns[col_i].paged;
                         let (data, idx, dict, fsst, zdict) = slice_coalesced_paged_col(p, &bytes)?;
                         raw_data[col_i] = Some(data);
@@ -308,6 +323,7 @@ impl GooseTableSource {
                             raw_zdict: raw_z,
                             narrow_decimal_i64: narrow_dec,
                             prefetched_data: None,
+                            page_dict_masks: raw_masks[i].take(),
                         }),
                         decomp,
                         prefetched_data: raw_data[i].take(),
@@ -332,8 +348,9 @@ impl GooseTableSource {
             .fetch_add(assigned_pages as u64, Ordering::Relaxed);
 
         // Exact per-code predicate results for dictionary columns, one per predicate entry. When
-        // the chunk carries a page-level dictionary bitmap and the predicates reject NULL,
-        // `DictBitPack` pages that hold no selected code are skipped before they are read.
+        // the column's metadata load brought its page-level dictionary bitmap and the predicates
+        // reject NULL, `DictBitPack` pages that hold no selected code are skipped before they are
+        // read.
         let mut pred_dict_masks: Vec<Option<Vec<bool>>> = Vec::with_capacity(morsel.stages.len());
         let mut pred_dict_pages: Vec<Option<Vec<bool>>> = Vec::with_capacity(morsel.stages.len());
         for stage in &morsel.stages {
@@ -347,7 +364,7 @@ impl GooseTableSource {
             let pages = match (
                 meta,
                 dict_mask.as_deref(),
-                columns[*col_idx].paged.page_dict_masks.as_deref(),
+                meta.and_then(|m| m.shared.page_dict_masks.as_deref()),
             ) {
                 (Some(meta), Some(mask), Some(bitmap)) if predicates_reject_nulls(preds) => {
                     pages_with_selected_codes(bitmap, mask, meta.shared.index.pages.len())
@@ -720,6 +737,7 @@ impl GooseTableSource {
                     &morsel.needed_cols,
                     columns,
                     &morsel.schema,
+                    &[],
                     false,
                     prefetched_chunks.as_deref(),
                 )? {
@@ -848,6 +866,7 @@ impl GooseTableSource {
                                 raw_zdict: raw_z,
                                 narrow_decimal_i64: narrow_dec,
                                 prefetched_data: None,
+                                page_dict_masks: None,
                             }),
                             decomp,
                             prefetched_data: raw_data[col_idx].take(),

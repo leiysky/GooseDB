@@ -765,13 +765,17 @@ fn all_false_dictionary_mask_skips_every_data_page() {
         .iter()
         .all(|p| p.encoding == PageEncoding::DictBitPack));
     let dict = flag.paged.dict.expect("dictionary sidecar");
+    let mask = flag.page_dict_mask.expect("page dict mask");
 
-    // No dictionary value matches, so only the dictionary and page index of `flag` are read.
+    // No dictionary value matches, so only the dictionary, page index, and page-dict bitmap of
+    // `flag` are read (zero data pages and zero bytes from adjacent unprojected columns).
     let (rows, _, fetched, pruned) = remote_dict_scan(&path, like("%X%"));
     assert_eq!((rows, pruned), (0, 4));
     assert_eq!(
         fetched,
-        u64::from(dict.compressed_len) + u64::from(flag.paged.page_index.compressed_len)
+        u64::from(dict.compressed_len)
+            + u64::from(flag.paged.page_index.compressed_len)
+            + u64::from(mask.compressed_len)
     );
 
     // Predicates that can select NULL rows never use the mask.
@@ -816,7 +820,8 @@ fn all_false_dictionary_mask_keeps_non_dictionary_pages() {
     let (rows, _, fetched, pruned) = remote_dict_scan(&path, like("%X%"));
     assert_eq!((rows, pruned), (0, 3));
     let meta = u64::from(flag.paged.dict.unwrap().compressed_len)
-        + u64::from(flag.paged.page_index.compressed_len);
+        + u64::from(flag.paged.page_index.compressed_len)
+        + u64::from(flag.page_dict_mask.unwrap().compressed_len);
     assert_eq!(fetched, meta + u64::from(index.pages[0].compressed_len));
 
     let (rows, _, _, _) = remote_dict_scan(&path, like("SH%"));
@@ -5198,9 +5203,9 @@ fn utf8_lit(s: &str) -> Expr {
     Expr::Literal(ScalarValue::Utf8(s.into()))
 }
 
-/// One stripe of 8 pages of 4,096 rows. `cat` cycles through 16 dictionary values in every page,
-/// except that rows `i % 64 == 5` of page 2 hold `c07x`, and rows `i % 97 == 3` are NULL.
-fn page_dict_table(path: &Path) -> (Schema, Vec<Option<String>>) {
+/// 8 pages of 4,096 rows. `cat` cycles through 16 dictionary values in every page, except that
+/// rows `i % 64 == 5` of page 2 hold `c07x`, and rows `i % 97 == 3` are NULL.
+fn page_dict_batch() -> (Schema, RowVector, Vec<Option<String>>) {
     let schema = Schema::new(vec![
         Field::new("cat", DataType::Utf8, true),
         Field::new("v", DataType::Int64, false),
@@ -5226,8 +5231,46 @@ fn page_dict_table(path: &Path) -> (Schema, Vec<Option<String>>) {
         .collect();
     let vs = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
     let data = batch(&schema, &[cat_values, vs]);
+    (schema, data, cats)
+}
+
+/// One stripe holding `page_dict_batch`.
+fn page_dict_table(path: &Path) -> (Schema, Vec<Option<String>>) {
+    let (schema, data, cats) = page_dict_batch();
     GooseDb::append_batches(path, "t", &schema, std::slice::from_ref(&data)).unwrap();
     (schema, cats)
+}
+
+/// Scans table `t` of `db` with `filters` through `read_morsel`, or through the morsel cursor
+/// when `cursor`, and returns the number of selected rows and the scan's metrics.
+fn dict_scan(
+    db: &GooseDb,
+    projection: Option<&[usize]>,
+    filters: &[Expr],
+    cursor: bool,
+) -> (usize, GooseScanMetrics) {
+    let src = db.open_table("t", None).unwrap();
+    let (morsels, _) = src.plan_morsels(projection, filters, 4096).unwrap();
+    let mut rows = 0;
+    for m in &morsels {
+        if !cursor {
+            let batches = src.read_morsel(m, 4096).unwrap();
+            rows += batches.iter().map(RowVector::active_rows).sum::<usize>();
+            continue;
+        }
+        let mut cur = src
+            .open_morsel_cursor(m, 4096, usize::MAX)
+            .unwrap()
+            .unwrap();
+        loop {
+            match cur.poll_next_batch().unwrap() {
+                goose_vector::MorselPoll::Batch(b) => rows += b.active_rows(),
+                goose_vector::MorselPoll::PendingIo { .. } => panic!("local cursor must not pend"),
+                goose_vector::MorselPoll::Done => break,
+            }
+        }
+    }
+    (rows, src.scan_metrics())
 }
 
 #[test]
@@ -5254,7 +5297,10 @@ fn page_dict_bitmap_reads_only_pages_holding_selected_codes() {
     assert!(paged.dict.is_some());
     assert_eq!(paged.page_count, 8);
     // 17 dictionary codes x one byte per code for 8 pages.
-    assert_eq!(col.page_dict_masks().map(<[u8]>::len), Some(17));
+    assert_eq!(
+        col.page_dict_mask_span().map(|s| s.compressed_len),
+        Some(17)
+    );
     assert!(col.bloom_span().is_none());
 
     // Every page's zone map spans `c07x`, so only the bitmap can skip pages 0, 1 and 3..=7.
@@ -5380,7 +5426,7 @@ fn stripe_bloom_filters_skip_stripes_without_probed_values() {
             let col = stripe.column(c).unwrap();
             assert!(col.paged_meta().unwrap().dict.is_none());
             assert!(col.bloom_span().is_some(), "stripe {s} column {c}");
-            assert!(col.page_dict_masks().is_none());
+            assert!(col.page_dict_mask_span().is_none());
         }
     }
 
@@ -5483,48 +5529,35 @@ fn corrupt_bloom_bytes(path: &Path, corrupt: fn(&mut [u8]), reseal: bool) {
 
 #[test]
 fn corrupt_skip_indexes_fail_open_without_dropping_rows() {
-    fn resize(b: &Option<Bytes>, len: impl Fn(usize) -> usize) -> Option<Bytes> {
-        b.as_ref().map(|b| {
-            let mut v = b.to_vec();
-            v.resize(len(v.len()), 0xFF);
-            v.into()
-        })
-    }
-    fn bloom(col: &mut ColumnChunkMeta, edit: impl Fn(&mut BlockSpan)) {
-        if let Some(span) = &mut col.bloom {
+    /// Applies `edit` to the chunk's Bloom filter and page-level dictionary bitmap spans.
+    fn spans(col: &mut ColumnChunkMeta, edit: impl Fn(&mut BlockSpan)) {
+        for span in [&mut col.bloom, &mut col.page_dict_mask]
+            .into_iter()
+            .flatten()
+        {
             edit(span);
         }
     }
     type Edit = fn(&mut ColumnChunkMeta);
-    // `true` marks edits that also corrupt or remove page-level dictionary bitmaps.
-    let edits: [(&str, bool, Edit); 7] = [
-        ("truncated", true, |c| {
-            c.paged.page_dict_masks = resize(&c.paged.page_dict_masks, |n| n - 1);
-            bloom(c, |s| {
+    let edits: [(&str, Edit); 7] = [
+        ("truncated", |c| {
+            spans(c, |s| {
                 s.compressed_len -= 1;
                 s.uncompressed_len -= 1;
-            });
+            })
         }),
-        ("extended", true, |c| {
-            c.paged.page_dict_masks = resize(&c.paged.page_dict_masks, |n| n + 1);
-            bloom(c, |s| {
+        ("extended", |c| {
+            spans(c, |s| {
                 s.compressed_len += 32;
                 s.uncompressed_len += 32;
-            });
+            })
         }),
-        ("shifted", true, |c| {
-            c.paged.page_dict_masks = resize(&c.paged.page_dict_masks, |_| 3);
-            bloom(c, |s| s.offset += 8);
-        }),
-        ("bad-checksum", false, |c| bloom(c, |s| s.crc32 ^= 1)),
-        ("past-committed-data", false, |c| {
-            bloom(c, |s| s.offset = 1 << 40)
-        }),
-        ("offset-overflow", false, |c| {
-            bloom(c, |s| s.offset = u64::MAX - 4)
-        }),
-        ("removed", true, |c| {
-            c.paged.page_dict_masks = None;
+        ("shifted", |c| spans(c, |s| s.offset += 8)),
+        ("bad-checksum", |c| spans(c, |s| s.crc32 ^= 1)),
+        ("past-committed-data", |c| spans(c, |s| s.offset = 1 << 40)),
+        ("offset-overflow", |c| spans(c, |s| s.offset = u64::MAX - 4)),
+        ("removed", |c| {
+            c.page_dict_mask = None;
             c.bloom = None;
         }),
     ];
@@ -5536,7 +5569,7 @@ fn corrupt_skip_indexes_fail_open_without_dropping_rows() {
         assert_eq!(rows, vec![ScalarValue::Int64(802)], "{label}");
         assert_eq!(stats.pruned_files, 0, "{label}");
     };
-    for (label, dict_edited, edit) in edits {
+    for (label, edit) in edits {
         let dir = tempfile::tempdir().unwrap();
         let dict_path = dir.path().join("dict_corrupt.goose");
         let (_, cats) = page_dict_table(&dict_path);
@@ -5545,14 +5578,43 @@ fn corrupt_skip_indexes_fail_open_without_dropping_rows() {
         rewrite_chunk_metas(&dict_path, edit);
         rewrite_chunk_metas(&bloom_path, edit);
 
+        // Every edit leaves the bitmap absent, so no page is skipped and no row is lost.
         let db = inspect(&dict_path);
-        let src = db.open_table("t", None).unwrap();
-        let (rows, _) = scan_values(&src, &[goose_ir::col("cat").eq(utf8_lit("c07x"))], 0);
         let needle_rows = cats.iter().filter(|c| c.as_deref() == Some("c07x")).count();
-        assert_eq!(rows.len(), needle_rows, "{label}");
-        let dict_pruned = if dict_edited { 0 } else { 7 };
-        assert_eq!(src.scan_metrics().pruned_pages, dict_pruned, "{label}");
+        let eq = goose_ir::col("cat").eq(utf8_lit("c07x"));
+        for cursor in [false, true] {
+            let (rows, metrics) = dict_scan(&db, None, std::slice::from_ref(&eq), cursor);
+            assert_eq!(rows, needle_rows, "{label} cursor={cursor}");
+            assert_eq!(metrics.pruned_pages, 0, "{label} cursor={cursor}");
+        }
         check_bloom(&bloom_path, label);
+    }
+
+    // Bitmap bytes that no longer match their checksum read as absent. Trusted, the cleared
+    // bitmap would skip every page and drop the matching rows.
+    let dir = tempfile::tempdir().unwrap();
+    let dict_path = dir.path().join("dict_bytes.goose");
+    let (_, cats) = page_dict_table(&dict_path);
+    let span = inspect(&dict_path)
+        .catalog
+        .table("t")
+        .unwrap()
+        .stripe(0)
+        .unwrap()
+        .column(0)
+        .unwrap()
+        .page_dict_mask_span()
+        .unwrap();
+    let mut image = std::fs::read(&dict_path).unwrap();
+    image[span.offset as usize..][..span.compressed_len as usize].fill(0);
+    std::fs::write(&dict_path, image).unwrap();
+    let db = inspect(&dict_path);
+    let needle_rows = cats.iter().filter(|c| c.as_deref() == Some("c07x")).count();
+    let eq = goose_ir::col("cat").eq(utf8_lit("c07x"));
+    for cursor in [false, true] {
+        let (rows, metrics) = dict_scan(&db, None, std::slice::from_ref(&eq), cursor);
+        assert_eq!(rows, needle_rows, "cleared-bitmap cursor={cursor}");
+        assert_eq!(metrics.pruned_pages, 0, "cleared-bitmap cursor={cursor}");
     }
 
     // Filter bytes that no longer match their checksum, and resealed bytes in an unknown format,
@@ -5787,6 +5849,192 @@ fn only_equality_and_in_predicates_read_bloom_filters() {
         .unwrap();
     assert_eq!(stats.pruned_files, 8);
     assert_eq!(src.scan_metrics().bytes_read, 0);
+}
+
+#[test]
+fn page_dict_masks_live_in_the_data_area_after_their_stripe() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("external_page_dict.goose");
+    page_dict_table(&path);
+    let db = inspect(&path);
+    let tv = db.catalog.table("t").unwrap();
+    let stripe = tv
+        .stripe(0)
+        .unwrap()
+        .to_owned_meta(&tv.loc.ir_schema)
+        .unwrap();
+    let (cat, v) = (&stripe.columns[0], &stripe.columns[1]);
+    let span = cat.page_dict_mask.expect("bitmap span");
+    assert!(v.page_dict_mask.is_none());
+    assert!(cat.paged.page_dict_masks.is_none());
+
+    // The bitmap immediately follows the column's page index (contiguous with `[dict ..
+    // page_index]` for single-GET filtered metadata reads, yet outside the `[data ..
+    // page_index]` window an unfiltered whole-column read covers) and matches its checksum.
+    assert_eq!(
+        span.offset,
+        cat.paged.page_index.offset + u64::from(cat.paged.page_index.compressed_len)
+    );
+    assert!(span.offset + u64::from(span.compressed_len) <= v.paged.data_offset);
+    assert!(span.offset + u64::from(span.compressed_len) <= db.root.catalog_offset);
+    assert_eq!(
+        check_coalesce_whole_col(&cat.paged),
+        usize::try_from(cat.paged.storage_bytes()).ok()
+    );
+    assert_eq!(
+        cat.storage_bytes(),
+        cat.paged.storage_bytes() + u64::from(span.compressed_len)
+    );
+    let image = std::fs::read(&path).unwrap();
+    let bitmap = &image[span.offset as usize..][..span.compressed_len as usize];
+    span.verify(bitmap).unwrap();
+
+    // The catalog carries the span but none of the bitmap bytes.
+    let catalog = encode_snapshot_fb(&db.catalog.materialize_owned().unwrap()).unwrap();
+    assert!(!catalog.windows(bitmap.len()).any(|w| w == bitmap));
+}
+
+#[test]
+fn only_null_rejecting_dictionary_filters_read_page_dict_masks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lazy_page_dict.goose");
+    let (_, cats) = page_dict_table(&path);
+    // The same data without bitmap spans: a scan that never reads the bitmap reads the same
+    // bytes from both files.
+    let bare = dir.path().join("bare_page_dict.goose");
+    std::fs::copy(&path, &bare).unwrap();
+    rewrite_chunk_metas(&bare, |c| c.page_dict_mask = None);
+    let (db, bare_db) = (inspect(&path), inspect(&bare));
+    assert!(db
+        .catalog
+        .table("t")
+        .unwrap()
+        .stripe(0)
+        .unwrap()
+        .column(0)
+        .unwrap()
+        .page_dict_mask_span()
+        .is_some());
+
+    let not_distinct = goose_ir::binary(
+        goose_ir::col("cat"),
+        goose_ir::BinaryOp::IsNotDistinctFrom,
+        utf8_lit("c07x"),
+    );
+    let or_null = goose_ir::binary(
+        goose_ir::col("cat").eq(utf8_lit("c07x")),
+        goose_ir::BinaryOp::Or,
+        goose_ir::is_null(goose_ir::col("cat")),
+    );
+    let v_range = goose_ir::binary(
+        goose_ir::col("v"),
+        goose_ir::BinaryOp::Lt,
+        Expr::Literal(ScalarValue::Int64(10_000)),
+    );
+    // `COUNT(*)`, unfiltered scans, NULL-selecting predicates and filters on columns without a
+    // dictionary never read the bitmap.
+    let cases: [(Option<&[usize]>, Vec<Expr>); 6] = [
+        (Some(&[][..]), vec![]),
+        (None, vec![]),
+        (None, vec![goose_ir::is_null(goose_ir::col("cat"))]),
+        (None, vec![not_distinct]),
+        (None, vec![or_null]),
+        (None, vec![v_range]),
+    ];
+    for (projection, filters) in &cases {
+        for cursor in [false, true] {
+            let (rows, metrics) = dict_scan(&db, *projection, filters, cursor);
+            let (bare_rows, bare_metrics) = dict_scan(&bare_db, *projection, filters, cursor);
+            let label = format!("{filters:?} cursor={cursor}");
+            assert_eq!(rows, bare_rows, "{label}");
+            assert_eq!(metrics.bytes_read, bare_metrics.bytes_read, "{label}");
+            assert_eq!(metrics.pruned_pages, bare_metrics.pruned_pages, "{label}");
+        }
+    }
+    // `COUNT(*)` reads no column data at all.
+    assert_eq!(dict_scan(&db, Some(&[][..]), &[], false).1.bytes_read, 0);
+
+    // A NULL-rejecting equality or `IN` on the dictionary column loads the bitmap with the
+    // column's metadata and skips the seven pages without a selected code.
+    let needle_rows = cats.iter().filter(|c| c.as_deref() == Some("c07x")).count();
+    let eq = goose_ir::col("cat").eq(utf8_lit("c07x"));
+    let in_list = Expr::InList {
+        expr: Box::new(goose_ir::col("cat")),
+        list: vec![utf8_lit("c07x"), utf8_lit("c99")],
+        negated: false,
+    };
+    for filter in [eq, in_list] {
+        for cursor in [false, true] {
+            let label = format!("{filter:?} cursor={cursor}");
+            let filters = std::slice::from_ref(&filter);
+            let (rows, metrics) = dict_scan(&db, None, filters, cursor);
+            assert_eq!(rows, needle_rows, "{label}");
+            assert_eq!(
+                (metrics.total_pages, metrics.pruned_pages),
+                (8, 7),
+                "{label}"
+            );
+            let (bare_rows, bare_metrics) = dict_scan(&bare_db, None, filters, cursor);
+            assert_eq!(bare_rows, needle_rows, "{label}");
+            assert_eq!(bare_metrics.pruned_pages, 0, "{label}");
+        }
+    }
+}
+
+#[test]
+fn fragment_commit_relocates_page_dict_masks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fragments.goose");
+    let (schema, data, cats) = page_dict_batch();
+    let mut config = SinkConfig::new(&path);
+    config.table_name = Some("t".into());
+    config.format = SinkFormat::Goose;
+    config.write_mode = SinkWriteMode::Append;
+    config.goose_options = Some(GooseWriteOptions::default());
+    let staging = staging_dir_for(&path, &new_run_id());
+    let mut outcomes = Vec::new();
+    for worker in 0..2 {
+        let mut writer =
+            DriverSinkWriter::new(config.clone(), schema.clone(), &staging, worker, 0).unwrap();
+        writer.write_batch(&data).unwrap();
+        outcomes.push(writer.finish().unwrap());
+    }
+    let summary = commit_sink(&config, &schema, outcomes).unwrap();
+    assert_eq!(summary.rows_written, 2 * cats.len() as u64);
+
+    // Each fragment stripe keeps a bitmap that matches its checksum at its new offset, right
+    // after its column's relocated page index.
+    let db = inspect(&path);
+    let image = std::fs::read(&path).unwrap();
+    let tv = db.catalog.table("t").unwrap();
+    assert!(tv.num_stripes() >= 2);
+    for s in 0..tv.num_stripes() {
+        let stripe = tv
+            .stripe(s)
+            .unwrap()
+            .to_owned_meta(&tv.loc.ir_schema)
+            .unwrap();
+        let span = stripe.columns[0]
+            .page_dict_mask
+            .unwrap_or_else(|| panic!("stripe {s}"));
+        assert!(stripe.columns[1].page_dict_mask.is_none());
+        let page_index = stripe.columns[0].paged.page_index;
+        assert_eq!(
+            span.offset,
+            page_index.offset + u64::from(page_index.compressed_len),
+            "stripe {s}"
+        );
+        span.verify(&image[span.offset as usize..][..span.compressed_len as usize])
+            .unwrap();
+    }
+
+    let needle_rows = cats.iter().filter(|c| c.as_deref() == Some("c07x")).count();
+    let eq = goose_ir::col("cat").eq(utf8_lit("c07x"));
+    for cursor in [false, true] {
+        let (rows, metrics) = dict_scan(&db, None, std::slice::from_ref(&eq), cursor);
+        assert_eq!(rows, 2 * needle_rows, "cursor={cursor}");
+        assert!(metrics.pruned_pages > 0, "cursor={cursor}");
+    }
 }
 
 #[test]

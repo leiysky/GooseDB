@@ -22,6 +22,7 @@ use goose_ir::Schema;
 
 use super::extract_ordered_i128_bounds;
 use super::scalar_to_ordered_i128;
+use super::GooseFilterStage;
 use super::GooseTableSource;
 use super::SharedColMeta;
 use super::SharedStripeMeta;
@@ -30,6 +31,7 @@ use crate::goose_db::fsst::FsstTable;
 use crate::goose_db::paged::decode_dict_vector;
 use crate::goose_db::paged::PageIndex;
 use crate::goose_db::paged::PagedColumnMeta;
+use crate::goose_db::skip_index::predicates_reject_nulls;
 use crate::goose_db::stripe;
 use crate::goose_db::stripe::BlockSpan;
 use crate::goose_db::stripe::ColumnChunkMeta;
@@ -67,6 +69,37 @@ pub(in crate::goose_db) fn check_coalesce_whole_col(p: &PagedColumnMeta) -> Opti
     } else {
         None
     }
+}
+
+/// Metadata read slot kind of a page-level dictionary bitmap. Kinds `0..=4` are the page index,
+/// dictionary, FSST table, Zstd dictionary and a whole contiguous column.
+pub(super) const PAGE_DICT_MASK_SLOT: u8 = 5;
+
+/// Data-area span of `chunk`'s page-level dictionary bitmap when a filter stage on `local_col`
+/// could skip pages with it: the chunk has a dictionary and more than one page, and the stage's
+/// predicates reject NULL. Scans load the bitmap in the same read as the column's dictionary and
+/// page index, so unfiltered scans, `COUNT(*)` and NULL-selecting predicates never read it.
+pub(super) fn wanted_page_dict_mask(
+    chunk: &ColumnChunkMeta,
+    local_col: usize,
+    stages: &[GooseFilterStage],
+) -> Option<BlockSpan> {
+    let p = &chunk.paged;
+    let filtered = || {
+        stages
+            .iter()
+            .any(|st| st.local_col == local_col && predicates_reject_nulls(&st.preds))
+    };
+    chunk
+        .page_dict_mask
+        .filter(|_| p.dict.is_some() && p.page_count > 1 && filtered())
+}
+
+/// Keeps a fetched page-level dictionary bitmap only when it matches its checksum: the bitmap is
+/// advisory, so a corrupt one reads as absent instead of failing the scan.
+pub(super) fn verified_page_dict_mask(span: Option<&BlockSpan>, bytes: Bytes) -> Option<Bytes> {
+    span.is_some_and(|s| s.verify(&bytes).is_ok())
+        .then_some(bytes)
 }
 
 type CoalescedColSlices = (Bytes, Bytes, Option<Bytes>, Option<Bytes>, Option<Bytes>);
@@ -205,6 +238,7 @@ impl GooseTableSource {
             &identity,
             columns,
             schema,
+            &[],
             prefetch_data,
             prefetched,
         )
@@ -212,6 +246,8 @@ impl GooseTableSource {
 
     /// Loads any uncached `Paged` column metadata for `col_indices` into `shared`, mapping
     /// `local_col -> needed_cols[local_col]` when consulting cross-stripe `prefetched` chunks.
+    /// A column that one of `stages` filters also loads its page-level dictionary bitmap when
+    /// `wanted_page_dict_mask` allows.
     #[expect(
         clippy::too_many_arguments,
         reason = "Maps local morsel column slots to physical stripe column indices for prefetched chunks"
@@ -223,6 +259,7 @@ impl GooseTableSource {
         needed_cols: &[usize],
         columns: &[ColumnChunkMeta],
         schema: &Schema,
+        stages: &[GooseFilterStage],
         prefetch_data: bool,
         prefetched: Option<&HashMap<usize, ColumnChunkSlice>>,
     ) -> Result<Vec<(usize, Arc<SharedColMeta>)>, IoError> {
@@ -241,6 +278,7 @@ impl GooseTableSource {
             let mut raw_fsst: Vec<Option<Bytes>> = vec![None; columns.len()];
             let mut raw_zdict: Vec<Option<Bytes>> = vec![None; columns.len()];
             let mut raw_data: Vec<Option<Bytes>> = vec![None; columns.len()];
+            let mut raw_masks: Vec<Option<Bytes>> = vec![None; columns.len()];
 
             for &i in &missing {
                 let p = &columns[i].paged;
@@ -280,6 +318,10 @@ impl GooseTableSource {
                     ranges.push((p.page_index.offset, p.page_index.compressed_len as usize));
                     slots.push((i, 0, Some(p.page_index)));
                 }
+                if let Some(m) = wanted_page_dict_mask(&columns[i], i, stages) {
+                    ranges.push((m.offset, m.compressed_len as usize));
+                    slots.push((i, PAGE_DICT_MASK_SLOT, Some(m)));
+                }
             }
             if !ranges.is_empty() {
                 let (raw_bytes, read_bytes) = self.reader.read_ranges_coalesced_with_gap(
@@ -291,7 +333,9 @@ impl GooseTableSource {
                     .bytes_read
                     .fetch_add(read_bytes, Ordering::Relaxed);
                 for ((col_i, kind, span), bytes) in slots.into_iter().zip(raw_bytes) {
-                    if kind == 4 {
+                    if kind == PAGE_DICT_MASK_SLOT {
+                        raw_masks[col_i] = verified_page_dict_mask(span.as_ref(), bytes);
+                    } else if kind == 4 {
                         let p = &columns[col_i].paged;
                         let (data, idx, dict, fsst, zdict) = slice_coalesced_paged_col(p, &bytes)?;
                         raw_data[col_i] = Some(data);
@@ -332,6 +376,7 @@ impl GooseTableSource {
                     raw_zdict: raw_zdict[i].take(),
                     narrow_decimal_i64: narrow_dec,
                     prefetched_data: raw_data[i].take(),
+                    page_dict_masks: raw_masks[i].take(),
                 }));
             }
         }

@@ -19,8 +19,10 @@
 //!   pages holding a matching code. A dictionary too large for one bitmap row per code maps each
 //!   code to row `code & (buckets - 1)` of a power-of-two bucket count instead; a bucket row is the
 //!   union of its codes' pages, so it can only over-select pages. A reader tells the two layouts
-//!   apart by the bitmap length alone. The bitmaps are a few KiB per chunk and live inline in the
-//!   catalog.
+//!   apart by the bitmap length alone. The bitmaps are at most a few KiB per chunk and live in the
+//!   data area after their stripe's Bloom filters; the catalog keeps only a checksummed span per
+//!   chunk, so opening a file, counting rows or scanning without a NULL-rejecting predicate on a
+//!   dictionary column reads none of their bytes.
 //! - Stripe-level Split-Block Bloom Filters over the non-null values of a high-cardinality,
 //!   non-dictionary column let planning skip a whole stripe when every probed literal misses. The
 //!   filters live in the data area after their stripe's column chunks, and the catalog keeps only a
@@ -44,16 +46,12 @@ use crate::parquet_decoder::EarlyPredicate;
 
 /// Largest dictionary that receives a page-level inverted bitmap.
 pub(super) const MAX_PAGE_DICT_MASK_CODES: usize = 4_096;
-/// Upper bound on one column chunk's page-level dictionary bitmap. The bitmap lives in the
-/// catalog, so it stays a few KiB next to the chunk's other metadata.
+/// Upper bound on one column chunk's page-level dictionary bitmap, which keeps the read that a
+/// filtered scan adds for it small. Readers treat a longer span as absent.
 pub(super) const MAX_PAGE_DICT_MASK_BYTES: usize = 4 << 10;
 /// Fewest bucket rows a bucketed page-level bitmap has. With fewer, each row unions so many codes
 /// that it rarely skips a page, so no bitmap is written.
 const MIN_PAGE_DICT_MASK_BUCKETS: usize = 64;
-/// Upper bound on the inline page-level dictionary bitmap bytes one encoded catalog segment
-/// carries. The catalog segment itself is capped at 64 MiB; later chunks omit their bitmaps once
-/// this share is spent. Bloom filters live in the data area and do not count against it.
-pub(super) const MAX_SKIP_INDEX_CATALOG_BYTES: usize = 8 << 20;
 
 const BLOOM_VERSION: u8 = 1;
 const BLOOM_HASH_XXH3_64: u8 = 1;
