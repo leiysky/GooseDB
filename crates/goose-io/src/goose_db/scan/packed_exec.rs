@@ -15,15 +15,20 @@
 //! Compressed-domain predicate certificates, packed-page predicate evaluation, and fixed-width
 //! packed-page `COUNT / SUM / MIN / MAX` (+ adjusted product) kernels for `.goose` scans.
 
+use std::sync::Arc;
+
 use exn::Result;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
+use goose_vector::runtime_filter::ExactBitset;
 use goose_vector::Bitmap;
+use goose_vector::BloomFilter;
 use goose_vector::ConstantVector;
 use goose_vector::FlatVector;
 use goose_vector::MutableBuffer;
+use goose_vector::RuntimeFilter;
 use goose_vector::ScanAggAdjOp;
 use goose_vector::ScanAggOp;
 use goose_vector::ScanAggSpec;
@@ -567,6 +572,13 @@ enum CompiledPredI64 {
     GtEq(i64),
     Between(i64, i64),
     InSet(Vec<i64>),
+    /// Integer join-key membership: the `[min, max]` bounds, then the exact bitset or Bloom probe.
+    Runtime {
+        min: i64,
+        max: i64,
+        exact_bitset: Option<Arc<ExactBitset>>,
+        bloom: Option<Arc<BloomFilter>>,
+    },
 }
 
 impl CompiledPredI64 {
@@ -583,6 +595,22 @@ impl CompiledPredI64 {
             Self::GtEq(x) => v >= *x,
             Self::Between(lo, hi) => v >= *lo && v <= *hi,
             Self::InSet(vals) => vals.contains(&v),
+            Self::Runtime {
+                min,
+                max,
+                exact_bitset,
+                bloom,
+            } => {
+                v >= *min
+                    && v <= *max
+                    && match (exact_bitset, bloom) {
+                        (Some(bits), _) => {
+                            bits.might_contain_offset((v as u64).wrapping_sub(*min as u64))
+                        }
+                        (None, Some(bloom)) => bloom.might_contain_i64(v),
+                        (None, None) => true,
+                    }
+            }
         }
     }
 
@@ -654,6 +682,57 @@ fn lit_to_logical_i64(lit: &ScalarValue, kind: PackedLaneKind) -> Option<i64> {
     }
 }
 
+/// Compiles a runtime filter only where the decoded evaluator (`RuntimeFilter::eval_on_vector`)
+/// probes the same logical integer, so packed and decoded selections agree bit for bit.
+fn compile_runtime_i64(rf: &RuntimeFilter, kind: PackedLaneKind) -> Option<CompiledPredI64> {
+    let (min, max, exact_bitset, bloom) = match &rf.kind {
+        RuntimeFilterKind::Empty => return Some(CompiledPredI64::AlwaysFalseOnNonNull),
+        RuntimeFilterKind::Range { min, max } => {
+            return Some(CompiledPredI64::Between(
+                lit_to_logical_i64(min, kind)?,
+                lit_to_logical_i64(max, kind)?,
+            ));
+        }
+        RuntimeFilterKind::Utf8 { .. } => return None,
+        RuntimeFilterKind::Int32 {
+            min,
+            max,
+            exact_bitset,
+            bloom,
+        } => {
+            let supported = matches!(
+                kind,
+                PackedLaneKind::Int32 | PackedLaneKind::Date32 | PackedLaneKind::Int64
+            );
+            supported.then_some((i64::from(*min), i64::from(*max), exact_bitset, bloom))?
+        }
+        RuntimeFilterKind::Int64 {
+            min,
+            max,
+            exact_bitset,
+            bloom,
+        } => {
+            let supported = match kind {
+                PackedLaneKind::Int32
+                | PackedLaneKind::Date32
+                | PackedLaneKind::Int64
+                | PackedLaneKind::TimestampNanos => true,
+                PackedLaneKind::NarrowDecimal { scale, .. } => {
+                    matches!(rf.logical_type(), Some(DataType::Decimal(_, s)) if *s == scale)
+                }
+                _ => false,
+            };
+            supported.then_some((*min, *max, exact_bitset, bloom))?
+        }
+    };
+    Some(CompiledPredI64::Runtime {
+        min,
+        max,
+        exact_bitset: exact_bitset.clone(),
+        bloom: bloom.clone(),
+    })
+}
+
 fn compile_preds_i64(
     preds: &[EarlyPredicate],
     kind: PackedLaneKind,
@@ -703,6 +782,7 @@ fn compile_preds_i64(
                     out.push(CompiledPredI64::InSet(set));
                 }
             }
+            EarlyPredicate::Runtime(rf) => out.push(compile_runtime_i64(rf, kind)?),
             _ => return None,
         }
     }
@@ -840,6 +920,23 @@ fn range_outcome_i64(preds: &[CompiledPredI64], lo: i64, hi: i64) -> Option<bool
                     all_true = false;
                 }
             }
+            CompiledPredI64::Runtime {
+                min,
+                max,
+                exact_bitset,
+                bloom,
+            } => {
+                if hi < *min || lo > *max {
+                    return Some(false);
+                }
+                if lo == hi {
+                    if !p.eval_non_null(lo) {
+                        return Some(false);
+                    }
+                } else if lo < *min || hi > *max || exact_bitset.is_some() || bloom.is_some() {
+                    all_true = false;
+                }
+            }
         }
     }
     all_true.then_some(true)
@@ -894,9 +991,9 @@ fn mask_all_null_with_active(
 /// Evaluates `preds` directly on decompressed `.goose` page bytes without allocating a `FlatVector`
 /// or widening `NarrowDecimal` to `i128`.
 ///
-/// When `need_output_vector == true`, returns `Ok(Some((sel, Some(Vector::Constant))))` on non-null
-/// `Constant` pages or `Ok(Some((empty, None)))` when 0 rows survive, and `Ok(None)` otherwise so
-/// the caller materializes the projected column vector in a single pass without re-reading I/O.
+/// `Ok(None)` means the page needs the decoded evaluator. Otherwise the selection is final. When
+/// `need_output_vector` is set, a non-null `Constant` page also returns its vector; for other
+/// surviving pages the caller decodes the projected column without evaluating `preds` again.
 #[expect(
     clippy::too_many_arguments,
     reason = "Direct page-byte predicate evaluation shares decode scratch and avoids wrapper allocations"
@@ -976,9 +1073,6 @@ pub(in crate::goose_db) fn try_eval_page_predicates_packed(
         } else {
             SelectivityVector::empty(num_rows)
         };
-        if need_output_vector && sel.active_count() > 0 {
-            return Ok(None);
-        }
         return Ok(Some((sel, None)));
     }
 
@@ -1006,15 +1100,12 @@ pub(in crate::goose_db) fn try_eval_page_predicates_packed(
             if sel.active_count() == 0 {
                 return Ok(Some((sel, None)));
             }
-            if need_output_vector {
-                if matches!(null_hdr, NullHeader::NoNulls) {
-                    let vec = Vector::Constant(ConstantVector {
-                        value: kind.constant_scalar(raw_bits),
-                        len: num_rows,
-                    });
-                    return Ok(Some((sel, Some(vec))));
-                }
-                return Ok(None);
+            if need_output_vector && matches!(null_hdr, NullHeader::NoNulls) {
+                let vec = Vector::Constant(ConstantVector {
+                    value: kind.constant_scalar(raw_bits),
+                    len: num_rows,
+                });
+                return Ok(Some((sel, Some(vec))));
             }
             Ok(Some((sel, None)))
         }
@@ -1054,9 +1145,6 @@ pub(in crate::goose_db) fn try_eval_page_predicates_packed(
                             } else {
                                 SelectivityVector::empty(num_rows)
                             };
-                            if need_output_vector && sel.active_count() > 0 {
-                                return Ok(None);
-                            }
                             return Ok(Some((sel, None)));
                         }
                     }
@@ -1092,9 +1180,6 @@ pub(in crate::goose_db) fn try_eval_page_predicates_packed(
                 *dst = out_w;
             }
             let sel = build_selection_from_words(words, num_rows);
-            if need_output_vector && sel.active_count() > 0 {
-                return Ok(None);
-            }
             Ok(Some((sel, None)))
         }
         PageEncoding::Rle => {
@@ -1158,9 +1243,6 @@ pub(in crate::goose_db) fn try_eval_page_predicates_packed(
                 *dst = (*dst & val_mask) | if null_passes { act & !val_mask } else { 0 };
             }
             let sel = build_selection_from_words(words, num_rows);
-            if need_output_vector && sel.active_count() > 0 {
-                return Ok(None);
-            }
             Ok(Some((sel, None)))
         }
         PageEncoding::PforFastLanes1024 => {
@@ -1197,9 +1279,6 @@ pub(in crate::goose_db) fn try_eval_page_predicates_packed(
                 *dst = out_w;
             }
             let sel = build_selection_from_words(words, num_rows);
-            if need_output_vector && sel.active_count() > 0 {
-                return Ok(None);
-            }
             Ok(Some((sel, None)))
         }
         PageEncoding::Plain => {
@@ -1234,9 +1313,6 @@ pub(in crate::goose_db) fn try_eval_page_predicates_packed(
                 *dst = out_w;
             }
             let sel = build_selection_from_words(words, num_rows);
-            if need_output_vector && sel.active_count() > 0 {
-                return Ok(None);
-            }
             Ok(Some((sel, None)))
         }
         _ => Ok(None),
@@ -1260,9 +1336,6 @@ fn eval_packed_u64(
         } else {
             SelectivityVector::empty(num_rows)
         };
-        if need_output_vector && sel.active_count() > 0 {
-            return Ok(None);
-        }
         return Ok(Some((sel, None)));
     }
     let eval_lane = |v: u64| cpreds.iter().all(|p| p.eval_non_null(v));
@@ -1285,17 +1358,14 @@ fn eval_packed_u64(
             if sel.active_count() == 0 {
                 return Ok(Some((sel, None)));
             }
-            if need_output_vector {
-                if matches!(null_hdr, NullHeader::NoNulls) {
-                    return Ok(Some((
-                        sel,
-                        Some(Vector::Constant(ConstantVector {
-                            value: ScalarValue::UInt64(v),
-                            len: num_rows,
-                        })),
-                    )));
-                }
-                return Ok(None);
+            if need_output_vector && matches!(null_hdr, NullHeader::NoNulls) {
+                return Ok(Some((
+                    sel,
+                    Some(Vector::Constant(ConstantVector {
+                        value: ScalarValue::UInt64(v),
+                        len: num_rows,
+                    })),
+                )));
             }
             Ok(Some((sel, None)))
         }
@@ -1348,9 +1418,6 @@ fn eval_packed_u64(
                 *dst = out_w;
             }
             let sel = build_selection_from_words(words, num_rows);
-            if need_output_vector && sel.active_count() > 0 {
-                return Ok(None);
-            }
             Ok(Some((sel, None)))
         }
         PageEncoding::Plain => {
@@ -1384,9 +1451,6 @@ fn eval_packed_u64(
                 *dst = out_w;
             }
             let sel = build_selection_from_words(words, num_rows);
-            if need_output_vector && sel.active_count() > 0 {
-                return Ok(None);
-            }
             Ok(Some((sel, None)))
         }
         _ => Ok(None),
@@ -2096,10 +2160,12 @@ mod tests {
     use crate::goose_db::codec::ColumnCodec;
     use crate::goose_db::encoding::EncodingChoice;
     use crate::goose_db::paged::decode_dict_vector;
+    use crate::goose_db::paged::decode_v2_page;
     use crate::goose_db::paged::eval_v2_page_predicates;
     use crate::goose_db::paged::write_paged_column;
     use crate::goose_db::paged::V2PageDecompressor;
     use crate::goose_db::paged::V2StripeDecomp;
+    use crate::parquet_decoder::eval_early_predicates;
 
     #[test]
     fn stripe_always_true_certificates_are_sound_across_bounds_nulls_like_and_runtime_filters() {
@@ -2369,5 +2435,157 @@ mod tests {
                 assert_eq!(acc, expected_acc);
             }
         }
+    }
+
+    #[test]
+    fn integer_runtime_filters_evaluate_on_packed_pages_like_decoded_vectors() {
+        let n = 3_000usize;
+        let values: Vec<i64> = (0..n as i64)
+            .map(|i| (i * 17) % 2_400 - 500 + if i % 683 == 5 { 9_000_000 } else { 0 })
+            .collect();
+        let valid: Vec<bool> = (0..n).map(|i| i % 11 != 3).collect();
+        let nulls = Some(Bitmap::from_bools(&valid));
+        let active_mask: Vec<bool> = (0..n).map(|i| i % 5 != 1).collect();
+        let active = SelectivityVector::from_bitmap(Bitmap::from_bools(&active_mask));
+        // Dense keys skip the PFOR exception values; sparse keys add one plus far-apart keys.
+        let dense_keys: Vec<i64> = values
+            .iter()
+            .copied()
+            .step_by(7)
+            .filter(|&v| v < 1_000_000)
+            .collect();
+        let sparse_keys: Vec<i64> = dense_keys
+            .iter()
+            .copied()
+            .chain([9_000_005, -40_000_000, 90_000_000])
+            .collect();
+
+        for data_type in [DataType::Int32, DataType::Int64] {
+            let field = Field::new("k", data_type.clone(), true);
+            let vec = Arc::new(Vector::Flat(if data_type == DataType::Int32 {
+                let narrow: Vec<i32> = values.iter().map(|&v| v as i32).collect();
+                FlatVector::Int32 {
+                    values: AlignedBuffer::from_slice(&narrow),
+                    nulls: nulls.clone(),
+                }
+            } else {
+                FlatVector::Int64 {
+                    values: AlignedBuffer::from_slice(&values),
+                    nulls: nulls.clone(),
+                }
+            }));
+            let narrow_keys = |keys: &[i64]| keys.iter().map(|&k| k as i32).collect::<Vec<_>>();
+            let filters = [
+                RuntimeFilter::from_i64_range("k", -100, 1_200, 0.5),
+                RuntimeFilter::from_i32_range("k", 0, 9_000_005, 0.5),
+                RuntimeFilter::from_i64_keys("k", &dense_keys),
+                RuntimeFilter::from_i64_keys("k", &sparse_keys),
+                RuntimeFilter::from_i32_keys("k", &narrow_keys(&dense_keys)),
+                RuntimeFilter::from_i32_keys("k", &narrow_keys(&sparse_keys)),
+                RuntimeFilter::from_i32_keys("k", &[1_000_000]),
+                RuntimeFilter::empty("k"),
+            ];
+            assert!(matches!(
+                &filters[2].kind,
+                RuntimeFilterKind::Int64 {
+                    exact_bitset: Some(_),
+                    ..
+                }
+            ));
+            assert!(matches!(
+                &filters[3].kind,
+                RuntimeFilterKind::Int64 { bloom: Some(_), .. }
+            ));
+
+            for (enc_choice, encoding) in [
+                (EncodingChoice::ForBitPack, PageEncoding::ForBitPack),
+                (EncodingChoice::Auto, PageEncoding::PforFastLanes1024),
+            ] {
+                let mut buf = Cursor::new(Vec::new());
+                let written = write_paged_column(
+                    &mut buf,
+                    &field,
+                    &vec,
+                    enc_choice,
+                    CodecChoice::Explicit(ColumnCodec::Uncompressed),
+                    EncoderProfile::default(),
+                    4096,
+                )
+                .unwrap();
+                let file_bytes = buf.into_inner();
+                let p = &written.meta;
+                let idx_start = p.page_index.offset as usize;
+                let idx_end = idx_start + p.page_index.compressed_len as usize;
+                let index =
+                    PageIndex::decode(&file_bytes[idx_start..idx_end], p.page_count, p.data_len)
+                        .unwrap();
+                let entry = &index.pages[0];
+                assert_eq!(entry.encoding, encoding, "{data_type:?}");
+                let p_start = (p.data_offset + u64::from(entry.rel_offset)) as usize;
+                let raw = &file_bytes[p_start..p_start + entry.compressed_len as usize];
+                let mut scratch = PageDecodeScratch::new();
+                let decoded =
+                    decode_v2_page(raw, entry, &field, false, None, None, &mut scratch).unwrap();
+
+                for rf in &filters {
+                    for extra in [None, Some(ScalarValue::Int64(5_000))] {
+                        let mut preds = vec![EarlyPredicate::Runtime(rf.clone())];
+                        if let Some(lit) = extra {
+                            let lit = if data_type == DataType::Int32 {
+                                ScalarValue::Int32(5_000)
+                            } else {
+                                lit
+                            };
+                            preds.push(EarlyPredicate::Cmp {
+                                op: BinaryOp::Lt,
+                                lit,
+                            });
+                        }
+                        for initial in [None, Some(&active)] {
+                            let expected = eval_early_predicates(&preds, &decoded, initial)
+                                .unwrap()
+                                .iter_selected()
+                                .collect::<Vec<_>>();
+                            for need_output_vector in [false, true] {
+                                let (sel, _) = try_eval_page_predicates_packed(
+                                    raw,
+                                    &index,
+                                    0,
+                                    &field,
+                                    false,
+                                    &preds,
+                                    initial,
+                                    need_output_vector,
+                                    &mut scratch,
+                                )
+                                .unwrap()
+                                .expect("runtime filter evaluates on the packed page");
+                                assert_eq!(
+                                    sel.iter_selected().collect::<Vec<_>>(),
+                                    expected,
+                                    "{data_type:?} {encoding:?} {:?}",
+                                    rf.kind
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // String filters and mismatched logical types stay on the decoded path.
+        let kind = PackedLaneKind::Int64;
+        let utf8 = RuntimeFilter::from_str_keys("k", ["a"].into_iter());
+        assert!(compile_runtime_i64(&utf8, kind).is_none());
+        let decimal = PackedLaneKind::NarrowDecimal {
+            precision: 15,
+            scale: 2,
+        };
+        let other_scale =
+            RuntimeFilter::from_i64_keys("k", &[1]).with_logical_type(DataType::Decimal(15, 3));
+        assert!(compile_runtime_i64(&other_scale, decimal).is_none());
+        let same_scale =
+            RuntimeFilter::from_i64_keys("k", &[1]).with_logical_type(DataType::Decimal(15, 2));
+        assert!(compile_runtime_i64(&same_scale, decimal).is_some());
     }
 }
