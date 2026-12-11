@@ -546,6 +546,49 @@ fn float_hash_keys(
     ) {
         return None;
     }
+    // Physical batches from unattributed sources carry no table qualifier, so the
+    // residual expression uses `col_ref` (`qualifier: None`) and must resolve to
+    // the exact side slot even when qualifiers are stripped.
+    let stripped = Schema::new(
+        left_schema
+            .fields
+            .iter()
+            .chain(&right_schema.fields)
+            .map(|f| {
+                let mut f = f.clone();
+                f.qualifier = None;
+                f
+            })
+            .collect(),
+    );
+    let bind_in_combined = |expr: &Expr, side: &Schema, offset: usize| -> Option<Expr> {
+        let mut unambiguous = true;
+        let rebound = goose_ir::transform_expr_up(expr.clone(), &mut |node| {
+            let Expr::Column {
+                id,
+                ref qualifier,
+                ref name,
+                ..
+            } = node
+            else {
+                return Ok(goose_ir::Transformed::no(node));
+            };
+            let Some(slot) = side.resolve_column(id, qualifier.as_deref(), name) else {
+                unambiguous = false;
+                return Ok(goose_ir::Transformed::no(node));
+            };
+            let field = side.field(slot);
+            if stripped.resolve_column(field.column_id(), None, &field.name) != Some(offset + slot)
+            {
+                unambiguous = false;
+                return Ok(goose_ir::Transformed::no(node));
+            }
+            Ok(goose_ir::Transformed::yes(goose_ir::col_ref(field)))
+        })
+        .ok()?
+        .data;
+        unambiguous.then_some(rebound)
+    };
     let wide_integer = |t: &DataType| matches!(t, DataType::Int64 | DataType::UInt64);
     let mut hashed = Vec::with_capacity(keys.len());
     let mut exact = Vec::new();
@@ -556,11 +599,9 @@ fn float_hash_keys(
             if null_equals_null.get(i).copied().unwrap_or(false) {
                 return None;
             }
-            exact.push(goose_ir::binary(
-                l.clone(),
-                goose_ir::BinaryOp::Eq,
-                r.clone(),
-            ));
+            let l_exact = bind_in_combined(l, left_schema, 0)?;
+            let r_exact = bind_in_combined(r, right_schema, left_schema.len())?;
+            exact.push(goose_ir::binary(l_exact, goose_ir::BinaryOp::Eq, r_exact));
             hashed.push((
                 goose_ir::cast(l.clone(), DataType::Float64),
                 goose_ir::cast(r.clone(), DataType::Float64),

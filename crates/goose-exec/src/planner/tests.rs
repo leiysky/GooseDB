@@ -3492,6 +3492,92 @@ fn int64_float_join_repartitions_on_double_casts_without_false_matches() {
             }
         }
     }
+
+    // Colliding unqualified column names without ColumnIds must never resolve both sides
+    // of the residual filter to slot 0 (`left.k = left.k`), while distinct ColumnIds
+    // disambiguate same-named columns and still hash-repartition cleanly.
+    let raw_l_schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
+    let raw_r_schema = Schema::new(vec![Field::new("k", DataType::Float64, true)]);
+    let id_l_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true).with_id(goose_ir::next_column_id())
+    ]);
+    let id_r_schema = Schema::new(vec![
+        Field::new("k", DataType::Float64, true).with_id(goose_ir::next_column_id())
+    ]);
+    let l_vals = ints(&[TWO_53, TWO_53 + 1, i64::MAX]);
+    let r_vals: Vec<_> = [TWO_53 as f64, i64::MAX as f64]
+        .into_iter()
+        .map(ScalarValue::Float64)
+        .collect();
+    let same_name_catalog = HashMap::from([
+        (
+            "raw_l".to_owned(),
+            memory_table("raw_l", &raw_l_schema, vec![l_vals.clone()]),
+        ),
+        (
+            "raw_r".to_owned(),
+            memory_table("raw_r", &raw_r_schema, vec![r_vals.clone()]),
+        ),
+        (
+            "id_l".to_owned(),
+            memory_table("id_l", &id_l_schema, vec![l_vals]),
+        ),
+        (
+            "id_r".to_owned(),
+            memory_table("id_r", &id_r_schema, vec![r_vals]),
+        ),
+    ]);
+    let raw_join = logical_join(
+        scan("raw_l", &raw_l_schema),
+        scan("raw_r", &raw_r_schema),
+        JoinType::Inner,
+        vec![(col("k"), col("k"))],
+        None,
+    );
+    let raw_local = PhysicalPlanner::new(&local, &same_name_catalog)
+        .plan(&raw_join)
+        .unwrap();
+    let raw_dist = PhysicalPlanner::new(&distributed, &same_name_catalog)
+        .plan(&raw_join)
+        .unwrap();
+    assert_eq!(
+        sorted_rows(&raw_dist, &distributed, &same_name_catalog),
+        vec![vec![
+            ScalarValue::Int64(TWO_53),
+            ScalarValue::Float64(TWO_53 as f64),
+        ]],
+    );
+    assert_eq!(
+        sorted_rows(&raw_dist, &distributed, &same_name_catalog),
+        sorted_rows(&raw_local, &local, &same_name_catalog),
+    );
+
+    let id_join = logical_join(
+        scan("id_l", &id_l_schema),
+        scan("id_r", &id_r_schema),
+        JoinType::Inner,
+        vec![(col("k"), col("k"))],
+        None,
+    );
+    let id_dist = PhysicalPlanner::new(&distributed, &same_name_catalog)
+        .plan(&id_join)
+        .unwrap();
+    assert_eq!(
+        id_dist
+            .display_tree()
+            .matches("ShuffleExchangeExec: Hash")
+            .count(),
+        2,
+        "{}",
+        id_dist.display_tree()
+    );
+    assert_eq!(
+        sorted_rows(&id_dist, &distributed, &same_name_catalog),
+        vec![vec![
+            ScalarValue::Int64(TWO_53),
+            ScalarValue::Float64(TWO_53 as f64),
+        ]],
+    );
 }
 
 #[test]
