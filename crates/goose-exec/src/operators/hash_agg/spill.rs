@@ -201,6 +201,7 @@ impl AggSpillCoordinator {
         }
         let t0 = Instant::now();
         let mut hash_buf = Vec::new();
+        let forced = work.is_some();
         state.for_each_batch(
             &self.exec,
             &self.partial_schema,
@@ -209,9 +210,23 @@ impl AggSpillCoordinator {
             charge,
             |batch, _| self.write_radix_partial(batch, &mut hash_buf, work.as_deref_mut()),
         )?;
+        if forced {
+            // The arbiter asked for memory back: hand over staged slices too.
+            self.flush_staged()?;
+        }
         self.exec
             .metrics
             .add_wall_ns(t0.elapsed().as_nanos() as u64);
+        Ok(())
+    }
+
+    /// Writes every partition's staged slices and releases their charge, so
+    /// the query pool holds nothing for this aggregate but its live state.
+    pub(crate) fn flush_staged(&self) -> exn::Result<(), ExecError> {
+        for (part, slot) in self.writers.iter().enumerate() {
+            slot.lock()
+                .flush(&mut |writer, frame| self.write_frame(writer, 0, part, frame, None))?;
+        }
         Ok(())
     }
 
