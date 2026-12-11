@@ -348,6 +348,166 @@ fn dict_mask_ignores_predicates_that_can_select_nulls() {
     }
 }
 
+/// Writes a `DictBitPack` page of `codes` packed at exactly `bw` bits.
+fn dict_bitpack_page(codes: &[u64], bw: u8, nulls: Option<&Bitmap>) -> (PageEntry, Vec<u8>) {
+    let mut raw = Vec::new();
+    let null_count = encode_null_header(codes.len(), nulls, 0, &mut raw);
+    raw.push(bw);
+    pack_u64_lanes(codes, bw, &mut raw);
+    let entry = PageEntry {
+        rel_offset: 0,
+        compressed_len: raw.len() as u32,
+        uncompressed_len: raw.len() as u32,
+        crc32: crc32fast::hash(&raw),
+        num_rows: codes.len() as u32,
+        null_count,
+        encoding: PageEncoding::DictBitPack,
+        codec: PageCodec::None,
+        min_max: PageMinMax::None,
+        sub_blocks: Vec::new(),
+    };
+    (entry, raw)
+}
+
+#[test]
+fn dict_mask_selection_matches_rows_for_every_code_width() {
+    let field = Field::new("k", DataType::Int64, true);
+    let mut scratch = PageDecodeScratch::new();
+    let mut state = 0x0dd5_eed5_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let pred = [EarlyPredicate::IsNotNull];
+    for bw in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16] {
+        let span = 1usize << bw;
+        // A dictionary that every `bw`-bit code indexes, one that only some do, and (for narrow
+        // codes) one larger than 64 entries.
+        let mut dict_lens = vec![span, span - span / 3, 300.max(span)];
+        dict_lens.sort_unstable();
+        dict_lens.dedup();
+        for dict_len in dict_lens {
+            let dict = Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..dict_len as i64)
+                        .map(ScalarValue::Int64)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            );
+            let mask: Vec<bool> = (0..dict_len).map(|_| next() % 3 == 0).collect();
+            for num_rows in [V2_PAGE_ROWS, 1_000] {
+                let valid_codes = dict_len.min(span) as u64;
+                let codes: Vec<u64> = (0..num_rows).map(|_| next() % valid_codes).collect();
+                let validity: Vec<bool> = (0..num_rows).map(|i| i % 7 != 3).collect();
+                let null_bitmap = Bitmap::from_bools(&validity);
+                let dense = SelectivityVector::from_bitmap(Bitmap::from_bools(
+                    &(0..num_rows).map(|i| i % 3 != 0).collect::<Vec<_>>(),
+                ));
+                let sparse = SelectivityVector::from_bitmap(Bitmap::from_bools(
+                    &(0..num_rows).map(|i| i % 11 == 0).collect::<Vec<_>>(),
+                ));
+                for nulls in [None, Some(&null_bitmap)] {
+                    let (entry, raw) = dict_bitpack_page(&codes, bw, nulls);
+                    for active in [None, Some(&dense), Some(&sparse)] {
+                        for need_output in [false, true] {
+                            let (sel, vec) = eval_v2_page_predicates(
+                                &raw,
+                                &entry,
+                                &field,
+                                false,
+                                Some(&dict),
+                                Some(&mask),
+                                None,
+                                &pred,
+                                active,
+                                need_output,
+                                &mut scratch,
+                            )
+                            .unwrap();
+                            let expected: Vec<bool> = (0..num_rows)
+                                .map(|i| {
+                                    active.is_none_or(|a| a.is_selected(i))
+                                        && nulls.is_none_or(|n| n.is_set(i))
+                                        && mask[codes[i] as usize]
+                                })
+                                .collect();
+                            let got: Vec<bool> =
+                                (0..num_rows).map(|i| sel.is_selected(i)).collect();
+                            let case = format!(
+                                "bw {bw} dict {dict_len} rows {num_rows} nulls {} active {} \
+                                 output {need_output}",
+                                nulls.is_some(),
+                                active.map_or(0, SelectivityVector::active_count),
+                            );
+                            assert_eq!(got, expected, "{case}");
+                            assert_eq!(vec.is_some(), need_output && got.contains(&true), "{case}");
+                            if let Some(vec) = vec {
+                                for i in (0..num_rows).filter(|&i| expected[i]) {
+                                    assert_eq!(
+                                        vec.get_scalar(i),
+                                        ScalarValue::Int64(codes[i] as i64),
+                                        "{case}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // A code past the dictionary is corruption, whether or not the mask selects it.
+                if dict_len < span {
+                    let mut bad = codes.clone();
+                    bad[num_rows - 2] = dict_len as u64;
+                    let (entry, raw) = dict_bitpack_page(&bad, bw, None);
+                    for need_output in [false, true] {
+                        let err = eval_v2_page_predicates(
+                            &raw,
+                            &entry,
+                            &field,
+                            false,
+                            Some(&dict),
+                            Some(&mask),
+                            None,
+                            &pred,
+                            None,
+                            need_output,
+                            &mut scratch,
+                        )
+                        .err()
+                        .unwrap();
+                        assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+                    }
+                }
+            }
+        }
+    }
+
+    // Constant code pages select every active valid row when code 0 matches, and none otherwise.
+    let dict = Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap());
+    let (entry, raw) = dict_bitpack_page(&[0; 100], 0, None);
+    for (mask, expected) in [(vec![true], 100), (vec![false], 0)] {
+        let (sel, _) = eval_v2_page_predicates(
+            &raw,
+            &entry,
+            &field,
+            false,
+            Some(&dict),
+            Some(&mask),
+            None,
+            &pred,
+            None,
+            false,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(sel.active_count(), expected);
+    }
+}
+
 #[test]
 fn snappy_pages_require_the_exact_decoded_length() {
     let raw: Vec<u8> = (0..4096u32).map(|i| (i % 7) as u8).collect();

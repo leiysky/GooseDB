@@ -71,6 +71,13 @@ pub(super) const V2_PAGE_ROWS: usize = 4_096;
 /// Maximum uncompressed byte target per physical sub-block inside a large variable-width page.
 pub(super) const MAX_PAGE_SUB_BLOCK_BYTES: usize = 1 << 20;
 const MAX_DICT_CARD: usize = 65_536;
+/// Set in the leading entry count of a dictionary sidecar whose entries follow as
+/// `[raw_len: u32][Zstd frame]` instead of inline. `MAX_DICT_CARD` leaves the bit free, and readers
+/// that predate it reject such a sidecar for exceeding the cardinality limit.
+const DICT_ENTRIES_ZSTD: u32 = 1 << 31;
+/// Largest raw entry payload a dictionary sidecar is compressed from, and so the largest a reader
+/// inflates one to.
+const MAX_ZSTD_DICT_ENTRY_BYTES: usize = 64 << 20;
 pub(super) const PAGE_INDEX_MAGIC: &[u8; 4] = b"PGI1";
 pub(super) const PAGE_INDEX_VERSION: u16 = 1;
 const PAGE_INDEX_HEADER_BYTES: usize = 16;

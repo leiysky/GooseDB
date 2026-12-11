@@ -24,17 +24,26 @@ use goose_vector::Bitmap;
 use goose_vector::ConstantVector;
 use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
+use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
+use goose_vector::SelectivityVector;
 use goose_vector::StringBuffer;
 use goose_vector::StringView;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 
 use super::bitpack::decode_null_header;
+use super::bitpack::low_bits_mask;
+use super::bitpack::read_packed_bits;
+use super::bitpack::unpack_bits_with;
 use super::bitpack::unpack_u64_lanes;
+use super::bitpack::unpack_u64_selected;
 use super::decode::PageDecodeScratch;
 use super::encode::IntLikeKind;
+use super::DICT_ENTRIES_ZSTD;
 use super::MAX_DICT_CARD;
+use super::MAX_ZSTD_DICT_ENTRY_BYTES;
+use super::MAX_ZSTD_WINDOW_LOG;
 use crate::IoError;
 
 pub(in crate::goose_db) fn decode_dict_vector(
@@ -42,16 +51,23 @@ pub(in crate::goose_db) fn decode_dict_vector(
     data_type: &DataType,
     narrow_decimal_i64: bool,
 ) -> Result<Arc<Vector>, IoError> {
-    if bytes.len() < 4 {
+    let Some((header, body)) = bytes.split_first_chunk::<4>() else {
         exn::bail!(IoError::data_corruption("Truncated Goose v2 dictionary"));
-    }
-    let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    };
+    let header = u32::from_le_bytes(*header);
+    let count = (header & !DICT_ENTRIES_ZSTD) as usize;
     if count > MAX_DICT_CARD {
         exn::bail!(IoError::data_corruption(
             "Goose v2 dictionary exceeds max cardinality"
         ));
     }
-    let body = &bytes[4..];
+    let inflated;
+    let body = if header & DICT_ENTRIES_ZSTD == 0 {
+        body
+    } else {
+        inflated = inflate_dict_entries(body)?;
+        inflated.as_slice()
+    };
     match data_type {
         DataType::Utf8 => {
             let mut pos = 0usize;
@@ -134,6 +150,38 @@ pub(in crate::goose_db) fn decode_dict_vector(
     }
 }
 
+/// Decompresses the entries of a dictionary sidecar stored as `[raw_len: u32][Zstd frame]`. The
+/// declared length is capped at `MAX_ZSTD_DICT_ENTRY_BYTES` and bounds the output buffer, so a
+/// corrupt frame cannot expand past it, and the frame must decode to exactly that length.
+fn inflate_dict_entries(src: &[u8]) -> Result<Vec<u8>, IoError> {
+    let Some((raw_len, frame)) = src.split_first_chunk::<4>() else {
+        exn::bail!(IoError::data_corruption(
+            "Truncated Goose v2 compressed dictionary"
+        ));
+    };
+    let raw_len = u32::from_le_bytes(*raw_len) as usize;
+    if raw_len > MAX_ZSTD_DICT_ENTRY_BYTES {
+        exn::bail!(IoError::data_corruption(
+            "Goose v2 compressed dictionary exceeds the size limit"
+        ));
+    }
+    let mut dec = zstd::bulk::Decompressor::new()
+        .map_err(|e| IoError::internal(format!("Failed to init Zstd decompressor: {e}")))?;
+    let _ = dec.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
+        MAX_ZSTD_WINDOW_LOG,
+    ));
+    let mut out = Vec::with_capacity(raw_len);
+    let n = dec.decompress_to_buffer(frame, &mut out).map_err(|e| {
+        IoError::data_corruption(format!("Invalid Goose v2 compressed dictionary: {e}"))
+    })?;
+    if n != raw_len {
+        exn::bail!(IoError::data_corruption(
+            "Goose v2 compressed dictionary decoded length mismatch"
+        ));
+    }
+    Ok(out)
+}
+
 // =============================================================================
 // Direct vectorized page decoding into `goose_vector::Vector`
 // =============================================================================
@@ -192,6 +240,173 @@ fn check_dict_codes(codes: &[u32], bw: u8, dict_len: usize) -> Result<(), IoErro
         exn::bail!(IoError::data_corruption("DictBitPack code out of bounds"));
     }
     Ok(())
+}
+
+/// Selects the rows of a `DictBitPack` page (`body` holding `num_rows` codes) whose code `mask`
+/// selects, restricted to the non-null rows that `initial_active` selects. Codes at or above
+/// `dict_len` are rejected as corruption; codes that `mask` does not cover are not selected.
+///
+/// A sparse `initial_active` (under a quarter of the rows) unpacks and checks only its rows.
+/// Otherwise the selection is built one 64-row word at a time and masked with the active and
+/// validity words. Codes of at most six bits index a 64-bit match mask and are checked against
+/// the dictionary once per page through the union of the codes seen; wider codes look up `mask`
+/// directly, and are checked through their maximum unless `bw` bits cannot exceed `dict_len`.
+pub(super) fn select_dict_codes(
+    body: &[u8],
+    num_rows: usize,
+    dict_len: usize,
+    mask: &[bool],
+    nulls: Option<&Bitmap>,
+    initial_active: Option<&SelectivityVector>,
+    tmp: &mut Vec<u64>,
+) -> Result<SelectivityVector, IoError> {
+    let (bw, packed) = dict_codes_body(body, num_rows)?;
+    let out_of_bounds = || IoError::data_corruption("DictBitPack code out of bounds");
+    let hit = |c: u64| mask.get(c as usize).is_some_and(|&m| m);
+    if let Some(active) = initial_active.filter(|s| s.active_count().saturating_mul(4) < num_rows) {
+        let rows = active.to_indices();
+        unpack_u64_selected(packed, &rows, bw, tmp);
+        let mut bits = MutableBitmap::new_all_unset(num_rows);
+        for (&r, &code) in rows.iter().zip(tmp.iter()) {
+            if code >= dict_len as u64 {
+                exn::bail!(out_of_bounds());
+            }
+            let row = r as usize;
+            if hit(code) && nulls.is_none_or(|n| n.is_set(row)) {
+                bits.set(row);
+            }
+        }
+        return Ok(SelectivityVector::from_bitmap(bits.freeze()));
+    }
+
+    let active_bits = initial_active.and_then(SelectivityVector::bitmap);
+    let gate = |w: usize| {
+        active_bits.map_or(u64::MAX, |b| b.get_word(w)) & nulls.map_or(u64::MAX, |n| n.get_word(w))
+    };
+    match bw {
+        0 => {
+            if dict_len == 0 {
+                exn::bail!(out_of_bounds());
+            }
+            Ok(if !hit(0) {
+                SelectivityVector::empty(num_rows)
+            } else if active_bits.is_none() && nulls.is_none() {
+                SelectivityVector::all(num_rows)
+            } else {
+                collect_selection_words(num_rows, |w, _| gate(w))
+            })
+        }
+        1..=6 => {
+            let covered = dict_len.min(64);
+            let match_mask = (0..covered).fold(0u64, |m, c| m | u64::from(hit(c as u64)) << c);
+            let (sel, seen) = match bw {
+                1 => select_narrow_codes::<1>(packed, num_rows, match_mask, gate),
+                2 => select_narrow_codes::<2>(packed, num_rows, match_mask, gate),
+                3 => select_narrow_codes::<3>(packed, num_rows, match_mask, gate),
+                4 => select_narrow_codes::<4>(packed, num_rows, match_mask, gate),
+                5 => select_narrow_codes::<5>(packed, num_rows, match_mask, gate),
+                _ => select_narrow_codes::<6>(packed, num_rows, match_mask, gate),
+            };
+            if seen & !low_bits_mask(covered as u8) != 0 {
+                exn::bail!(out_of_bounds());
+            }
+            Ok(sel)
+        }
+        _ => {
+            let (sel, max_code) = select_wide_codes(packed, num_rows, bw, mask, gate);
+            if (dict_len as u64) >> bw == 0 && max_code >= dict_len as u64 {
+                exn::bail!(out_of_bounds());
+            }
+            Ok(sel)
+        }
+    }
+}
+
+/// Builds a `num_rows`-row selection from `word(w, count)`, the selected bits of the `count`
+/// (`1..=64`) rows starting at row `64 * w`.
+fn collect_selection_words(
+    num_rows: usize,
+    mut word: impl FnMut(usize, usize) -> u64,
+) -> SelectivityVector {
+    let mut bits = MutableBitmap::with_capacity(num_rows);
+    for w in 0..num_rows.div_ceil(64) {
+        let count = (num_rows - w * 64).min(64);
+        bits.append_bits(word(w, count), count);
+    }
+    SelectivityVector::from_bitmap(bits.freeze())
+}
+
+/// Selects the rows of `bw`-bit (`7..=32`) codes that `mask` selects, masked with `gate(w)` for
+/// each 64-row word `w`, building each word without branching on the codes. Also returns the
+/// largest code.
+///
+/// Sixty-four codes fill exactly `8 * bw` bytes, so each word of rows unpacks from its own
+/// byte-aligned slice into a fixed buffer before the mask lookups.
+fn select_wide_codes(
+    packed: &[u8],
+    num_rows: usize,
+    bw: u8,
+    mask: &[bool],
+    gate: impl Fn(usize) -> u64,
+) -> (SelectivityVector, u64) {
+    let word_bytes = 8 * usize::from(bw);
+    let mut codes = [0u64; 64];
+    let mut max_code = 0u64;
+    let sel = collect_selection_words(num_rows, |w, count| {
+        let src = packed.get(w * word_bytes..).unwrap_or_default();
+        unpack_bits_with(src, count, bw, |i, c| codes[i] = c);
+        let (mut hits, mut word_max) = (0u64, 0u64);
+        for (r, &c) in codes[..count].iter().enumerate() {
+            word_max = word_max.max(c);
+            hits |= u64::from(mask.get(c as usize).is_some_and(|&m| m)) << r;
+        }
+        max_code = max_code.max(word_max);
+        hits & gate(w)
+    });
+    (sel, max_code)
+}
+
+/// Selects the rows of `BW`-bit (`1..=6`) codes whose bit is set in `match_mask`, masked with
+/// `gate(w)` for each 64-row word `w`. Also returns the union of `1 << code` over every row.
+///
+/// Eight `BW`-bit codes fill exactly `BW` bytes, so every group of eight rows starts on a byte
+/// and is decoded from one little-endian load with constant shifts. The final partial word reads
+/// row by row.
+fn select_narrow_codes<const BW: usize>(
+    packed: &[u8],
+    num_rows: usize,
+    match_mask: u64,
+    gate: impl Fn(usize) -> u64,
+) -> (SelectivityVector, u64) {
+    let code_mask = (1u64 << BW) - 1;
+    let mut seen = 0u64;
+    let sel = collect_selection_words(num_rows, |w, count| {
+        let (mut hits, mut word_seen) = (0u64, 0u64);
+        let full = packed
+            .get(w * 8 * BW..(w + 1) * 8 * BW)
+            .filter(|_| count == 64);
+        if let Some(chunk) = full {
+            for (g, group) in chunk.as_chunks::<BW>().0.iter().enumerate() {
+                let mut bytes = [0u8; 8];
+                bytes[..BW].copy_from_slice(group);
+                let codes = u64::from_le_bytes(bytes);
+                for k in 0..8 {
+                    let c = (codes >> (k * BW)) & code_mask;
+                    hits |= ((match_mask >> c) & 1) << (g * 8 + k);
+                    word_seen |= 1u64 << c;
+                }
+            }
+        } else {
+            for r in 0..count {
+                let c = read_packed_bits(packed, (w * 64 + r) * BW, code_mask);
+                hits |= ((match_mask >> c) & 1) << r;
+                word_seen |= 1u64 << c;
+            }
+        }
+        seen |= word_seen;
+        hits & gate(w)
+    });
+    (sel, seen)
 }
 
 /// Unpacks every code of a `DictBitPack` page straight into the output index buffer. Byte-aligned
