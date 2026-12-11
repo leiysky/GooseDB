@@ -604,11 +604,11 @@ impl Segment {
         }
         let data_bytes = word(&prefix[8..]);
         let num_buckets = usize::try_from(word(&prefix[16..])).map_err(|_| corrupt())?;
+        if !(1..=65536).contains(&num_buckets) {
+            return Err(corrupt());
+        }
         let entries_at = HEADER + (num_buckets + 1) * 8;
-        if !(1..=65536).contains(&num_buckets)
-            || size < entries_at
-            || !(size - entries_at).is_multiple_of(ENTRY)
-        {
+        if size < entries_at || !(size - entries_at).is_multiple_of(ENTRY) {
             return Err(corrupt());
         }
         let total_entries = ((size - entries_at) / ENTRY) as u64;
@@ -1133,6 +1133,21 @@ mod tests {
         assert_eq!(reads(), 0);
         drop(segment);
         assert_eq!(pool.reserved_bytes(), 0);
+
+        // A corrupt header with `u64::MAX` buckets must fail cleanly without overflow.
+        let mut corrupt_prefix = vec![0u8; HEADER];
+        corrupt_prefix[..8].copy_from_slice(MAGIC);
+        corrupt_prefix[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(Segment::open_with_prefix_for_buckets(
+            &store,
+            58,
+            run(1, 0, FRAMES),
+            &pool,
+            (HEADER as u64, corrupt_prefix),
+            Some(&buckets),
+        )
+        .is_err());
+
         drop(full);
         assert_eq!(unbounded.reserved_bytes(), 0);
         store.cleanup_job(58).unwrap();
