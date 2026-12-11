@@ -47,6 +47,7 @@ pub(crate) use self::publish::write_metadata_and_hint;
 pub(crate) use self::publish::write_remote_metadata_and_hint;
 pub(crate) use self::publish::CommitArtifacts;
 pub(crate) use self::schema::iceberg_schema_for_write;
+pub use self::schema::resolve_existing_iceberg_write_format;
 pub(crate) use self::schema::resolve_iceberg_write_field_ids_location;
 pub(crate) use self::schema::resolve_iceberg_write_layout_location;
 pub(crate) use self::snapshot::compute_partition_summaries;

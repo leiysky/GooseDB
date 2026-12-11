@@ -304,15 +304,29 @@ pub(crate) fn goose_file_stats(
         if let Some(nulls) = column.null_count.and_then(|n| i64::try_from(n).ok()) {
             stats.null_value_counts.insert(id, nulls);
         }
-        let encode = |v: &Option<ScalarValue>| {
+        let encode = |v: &Option<ScalarValue>, is_upper: bool| {
             v.as_ref()
                 .filter(|v| !is_nan_scalar(v))
-                .and_then(encode_iceberg_bound)
+                .and_then(|v| match (v, is_upper) {
+                    (ScalarValue::Float32(f), false) if *f == 0.0 => {
+                        encode_iceberg_bound(&ScalarValue::Float32(-0.0))
+                    }
+                    (ScalarValue::Float32(f), true) if *f == 0.0 => {
+                        encode_iceberg_bound(&ScalarValue::Float32(0.0))
+                    }
+                    (ScalarValue::Float64(f), false) if *f == 0.0 => {
+                        encode_iceberg_bound(&ScalarValue::Float64(-0.0))
+                    }
+                    (ScalarValue::Float64(f), true) if *f == 0.0 => {
+                        encode_iceberg_bound(&ScalarValue::Float64(0.0))
+                    }
+                    _ => encode_iceberg_bound(v),
+                })
         };
-        if let Some(bound) = encode(&column.min) {
+        if let Some(bound) = encode(&column.min, false) {
             stats.lower_bounds.insert(id, bound);
         }
-        if let Some(bound) = encode(&column.max) {
+        if let Some(bound) = encode(&column.max, true) {
             stats.upper_bounds.insert(id, bound);
         }
     }

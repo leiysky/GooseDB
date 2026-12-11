@@ -195,13 +195,52 @@ impl SessionContext {
         schema: &Schema,
     ) -> exn::Result<(), DataFrameError> {
         self.validate_sink_location(spec)?;
-        Self::validate_storage_options(&spec.format, &spec.options, schema)
+        let fallback_iceberg_goose = self.is_existing_goose_iceberg_sink(spec, schema)?;
+        Self::validate_storage_options(&spec.format, &spec.options, schema, fallback_iceberg_goose)
+    }
+
+    fn is_existing_goose_iceberg_sink(
+        &self,
+        spec: &SinkSpec,
+        schema: &Schema,
+    ) -> exn::Result<bool, DataFrameError> {
+        if spec.format != SinkFormat::Iceberg
+            || spec
+                .options
+                .format_options
+                .contains_key("write.format.default")
+        {
+            return Ok(false);
+        }
+        let only_goose_valid = !goose_io::is_remote_uri(&spec.target_path)
+            || (goose_io::AdaptiveEncoderConfig::from_sink_options(&spec.options)
+                .validate_for_schema(schema)
+                .is_err()
+                && goose_io::GooseWriteOptions::from_sink_options(&spec.options)
+                    .validate_for_schema(schema)
+                    .is_ok());
+        if !only_goose_valid {
+            return Ok(false);
+        }
+        let creds = self
+            .credentials_for_sink(&spec.target_path, spec.table_name.as_deref())
+            .map_err(DataFrameError::from_io)?;
+        Ok(
+            goose_io::iceberg::writer::resolve_existing_iceberg_write_format(
+                &spec.target_path,
+                &creds,
+                spec.options.iceberg_catalog.as_ref(),
+            )
+            .map_err(DataFrameError::from_io)?
+                == Some(goose_io::iceberg::metadata::IcebergDataFormat::Goose),
+        )
     }
 
     fn validate_storage_options(
         format: &SinkFormat,
         options: &goose_ir::SinkOptions,
         schema: &Schema,
+        fallback_iceberg_goose: bool,
     ) -> exn::Result<(), DataFrameError> {
         match format {
             SinkFormat::Goose => goose_io::GooseWriteOptions::from_sink_options(options)
@@ -211,7 +250,7 @@ impl SessionContext {
                 if options
                     .format_options
                     .get("write.format.default")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("goose")) =>
+                    .map_or(fallback_iceberg_goose, |v| v.eq_ignore_ascii_case("goose")) =>
             {
                 goose_io::GooseWriteOptions::from_sink_options(options)
                     .validate_for_schema(schema)
@@ -355,7 +394,7 @@ impl SessionContext {
                 options
                     .validate_format_options(format)
                     .map_err(DataFrameError::from)?;
-                Self::validate_storage_options(format, options, schema)?;
+                Self::validate_storage_options(format, options, schema, false)?;
             }
             SqlStatement::Query(LogicalPlan::Sink { spec, input })
             | SqlStatement::Explain {
@@ -365,7 +404,14 @@ impl SessionContext {
                 spec.options
                     .validate_format_options(&spec.format)
                     .map_err(DataFrameError::from)?;
-                Self::validate_storage_options(&spec.format, &spec.options, &input.schema())?;
+                let schema = input.schema();
+                let fallback_iceberg_goose = self.is_existing_goose_iceberg_sink(spec, &schema)?;
+                Self::validate_storage_options(
+                    &spec.format,
+                    &spec.options,
+                    &schema,
+                    fallback_iceberg_goose,
+                )?;
             }
             _ => {}
         }

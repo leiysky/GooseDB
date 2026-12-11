@@ -230,21 +230,19 @@ impl ControlCatalog {
                 for df in &data_files {
                     let size_bytes = df.file_size_in_bytes.max(0) as u64;
                     let num_rows = df.record_count.max(0) as u64;
-                    let (_, pq_meta) =
-                        ice.load_cached_parquet_metadata(&df.file_path)
-                            .map_err(|e| {
-                                let code = e.code;
-                                let msg = format!(
-                                    "Failed to inspect Iceberg data file '{}': {e}",
-                                    df.file_path
-                                );
-                                e.raise(ControlError::new(code, msg))
-                            })?;
+                    let num_row_groups = ice.data_file_row_group_count(df).map_err(|e| {
+                        let code = e.code;
+                        let msg = format!(
+                            "Failed to inspect Iceberg data file '{}': {e}",
+                            df.file_path
+                        );
+                        e.raise(ControlError::new(code, msg))
+                    })?;
                     files.push(FileDiagnosticDto {
                         path: crate::catalog::public_location(&df.file_path),
                         size_bytes,
                         num_rows,
-                        num_row_groups: pq_meta.num_row_groups(),
+                        num_row_groups,
                         is_small_file: size_bytes < SMALL_FILE_THRESHOLD_BYTES,
                     });
                 }
@@ -409,5 +407,46 @@ mod maintenance_tests {
         assert_eq!(report.total_row_groups, 1);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn maintenance_report_inspects_iceberg_goose_data_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "goose_maint_ice_goose_{}_{}",
+            std::process::id(),
+            goose_io::sink::new_run_id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+        let batch = RowVector::new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &[ScalarValue::Int64(1), ScalarValue::Int64(2)],
+                )
+                .unwrap(),
+            )],
+        )
+        .unwrap();
+        let mut cfg = goose_io::sink::SinkConfig::new(&dir)
+            .with_iceberg_data_format(goose_io::iceberg::metadata::IcebergDataFormat::Goose);
+        cfg.format = goose_io::sink::SinkFormat::Iceberg;
+        cfg.write_mode = goose_io::sink::SinkWriteMode::ErrorIfExists;
+        let stage = goose_io::sink::staging_dir_for(&dir, &goose_io::sink::new_run_id());
+        let mut writer =
+            goose_io::sink::DriverSinkWriter::new(cfg.clone(), schema.clone(), &stage, 0, 0)
+                .unwrap();
+        writer.write_batch(&batch).unwrap();
+        goose_io::sink::commit_sink(&cfg, &schema, vec![writer.finish().unwrap()]).unwrap();
+
+        let catalog = ControlCatalog::new(ExecutionConfig::default());
+        catalog.register_iceberg("ice_goose", &dir, None).unwrap();
+        let report = catalog.maintenance_report("ice_goose").unwrap();
+        assert_eq!(report.file_count, 1);
+        assert_eq!(report.total_rows, 2);
+        assert_eq!(report.total_row_groups, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

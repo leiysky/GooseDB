@@ -223,12 +223,56 @@ impl SinkConfig {
     fn validate_write_options(&self, schema: &Schema) -> exn::Result<(), IoError> {
         match self.format {
             SinkFormat::Goose => self.goose_write_options().validate_for_schema(schema),
-            SinkFormat::Iceberg
-                if self.requested_iceberg_data_format()? == Some(IcebergDataFormat::Goose) =>
-            {
-                self.goose_write_options().validate_for_schema(schema)
-            }
-            SinkFormat::Parquet | SinkFormat::Iceberg => self.encoder.validate_for_schema(schema),
+            SinkFormat::Iceberg => match self.requested_iceberg_data_format()? {
+                Some(IcebergDataFormat::Goose) => {
+                    self.goose_write_options().validate_for_schema(schema)
+                }
+                Some(IcebergDataFormat::Parquet) => self.encoder.validate_for_schema(schema),
+                None => {
+                    let loc = self.target_location();
+                    if !is_remote_uri(&loc) {
+                        let effective =
+                            crate::iceberg::writer::resolve_existing_iceberg_write_format(
+                                &loc,
+                                &self.credentials,
+                                self.iceberg_catalog.as_ref().map(|v| &v.0),
+                            )?
+                            .unwrap_or(IcebergDataFormat::Parquet);
+                        return match effective {
+                            IcebergDataFormat::Goose => {
+                                self.goose_write_options().validate_for_schema(schema)
+                            }
+                            IcebergDataFormat::Parquet => self.encoder.validate_for_schema(schema),
+                        };
+                    }
+                    // For remote URIs, avoid network I/O when options are valid for Parquet or
+                    // invalid for both formats (e.g. unknown column names before connecting).
+                    match self.encoder.validate_for_schema(schema) {
+                        Ok(()) => Ok(()),
+                        Err(pq_err) => {
+                            if self
+                                .goose_write_options()
+                                .validate_for_schema(schema)
+                                .is_err()
+                            {
+                                return Err(pq_err);
+                            }
+                            let effective =
+                                crate::iceberg::writer::resolve_existing_iceberg_write_format(
+                                    &loc,
+                                    &self.credentials,
+                                    self.iceberg_catalog.as_ref().map(|v| &v.0),
+                                )?
+                                .unwrap_or(IcebergDataFormat::Parquet);
+                            match effective {
+                                IcebergDataFormat::Goose => Ok(()),
+                                IcebergDataFormat::Parquet => Err(pq_err),
+                            }
+                        }
+                    }
+                }
+            },
+            SinkFormat::Parquet => self.encoder.validate_for_schema(schema),
             _ => Ok(()),
         }
     }

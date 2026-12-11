@@ -118,10 +118,43 @@ impl IcebergTableWriter {
         }
 
         validate_format_version(requested_format_version)?;
-        let fallback_fmt = staged_files
+        let staged_fallback_fmt = staged_files
             .first()
             .map(|f| crate::iceberg::metadata::IcebergDataFormat::of_path(&f.relative_name));
-        crate::iceberg::metadata::validate_iceberg_write_options(options, schema, fallback_fmt)?;
+        let deferred_remote_format_check = if options
+            .format_options
+            .contains_key(crate::iceberg::metadata::WRITE_FORMAT_DEFAULT)
+            || staged_fallback_fmt.is_some()
+        {
+            crate::iceberg::metadata::validate_iceberg_write_options(
+                options,
+                schema,
+                staged_fallback_fmt,
+            )?;
+            None
+        } else {
+            // Validate before touching the remote store: only defer when Parquet rejects an option
+            // that `.goose` accepts (e.g. a `.goose`-only encoding on an existing `.goose` table).
+            match crate::iceberg::metadata::validate_iceberg_write_options(
+                options,
+                schema,
+                Some(crate::iceberg::metadata::IcebergDataFormat::Parquet),
+            ) {
+                Ok(()) => None,
+                Err(pq_err) => {
+                    if crate::iceberg::metadata::validate_iceberg_write_options(
+                        options,
+                        schema,
+                        Some(crate::iceberg::metadata::IcebergDataFormat::Goose),
+                    )
+                    .is_err()
+                    {
+                        return Err(pq_err);
+                    }
+                    Some(pq_err)
+                }
+            }
+        };
         validate_distinct_staged_files(staged_files)?;
 
         if staged_files
@@ -156,6 +189,20 @@ impl IcebergTableWriter {
                 )
             })
             .transpose()?;
+        if let Some(pq_err) = deferred_remote_format_check {
+            let existing_fmt = match &catalog {
+                Some(cat) => cat
+                    .existing()?
+                    .map(|(_, _, meta)| meta.write_data_format())
+                    .transpose()?,
+                None => find_latest_metadata_location_in_store(&store, &base_uri)?
+                    .map(|(_, _, meta)| meta.write_data_format())
+                    .transpose()?,
+            };
+            if existing_fmt != Some(crate::iceberg::metadata::IcebergDataFormat::Goose) {
+                return Err(pq_err);
+            }
+        }
         if catalog.is_none()
             && error_if_exists
             && find_latest_metadata_location_in_store(&store, &base_uri)?.is_some()

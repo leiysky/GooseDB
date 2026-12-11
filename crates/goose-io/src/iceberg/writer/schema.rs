@@ -145,6 +145,18 @@ pub(crate) fn resolve_iceberg_write_field_ids_location(
     field_ids_for_write(meta.as_ref(), schema, write_mode)
 }
 
+/// Resolves an existing Iceberg table's `write.format.default`, or `None` when the target
+/// does not exist yet.
+pub fn resolve_existing_iceberg_write_format(
+    location: &str,
+    credentials: &StorageCredentials,
+    catalog: Option<&goose_ir::plan::IcebergCatalogWrite>,
+) -> exn::Result<Option<IcebergDataFormat>, IoError> {
+    load_write_metadata(location, credentials, catalog)?
+        .map(|meta| meta.write_data_format())
+        .transpose()
+}
+
 /// Field IDs and data file format of the files a write stages for `location`. An explicit
 /// `requested` format wins; otherwise the table's `write.format.default` applies, and a new
 /// table writes Parquet.
