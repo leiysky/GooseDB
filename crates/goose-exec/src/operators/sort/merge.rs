@@ -19,9 +19,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use fastant::Instant;
-#[cfg(test)]
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_vector::ColumnBuilder;
@@ -43,10 +43,14 @@ use crate::memory_pool::estimate_batches_bytes;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
+use crate::pool::MorselThreadPool;
+use crate::spill_buffer::spill_decode_scratch;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
-const MAX_SORT_MERGE_FAN_IN: usize = 32;
+const MAX_SORT_MERGE_FAN_IN: usize = 128;
+// The disk spill runtime caches two full-width groups per query directory.
+const MERGE_READ_FD_BUDGET: usize = 2 * MAX_SORT_MERGE_FAN_IN;
 
 fn sort_overhead_bytes(num_rows: usize, num_sort_exprs: usize) -> usize {
     num_rows.saturating_mul(num_sort_exprs.saturating_mul(8).saturating_add(8))
@@ -453,7 +457,12 @@ fn merge_layout(
         .saturating_mul(width)
         .saturating_add(schema.len().saturating_mul(128))
         .max(1);
-    let fan_in = (bytes / cursor_bytes / 2).clamp(2, MAX_SORT_MERGE_FAN_IN);
+    let max_fan = if bytes < 16 << 20 {
+        32
+    } else {
+        MAX_SORT_MERGE_FAN_IN
+    };
+    let fan_in = (bytes / cursor_bytes / 2).clamp(2, max_fan);
     (rows, fan_in)
 }
 
@@ -868,6 +877,8 @@ struct MergeCursor {
     visited: usize,
     reload: Option<usize>,
     variable_width: bool,
+    #[cfg(test)]
+    copied_ranges: usize,
 }
 
 impl MergeCursor {
@@ -902,6 +913,8 @@ impl MergeCursor {
             fetch: spec.fetch.unwrap_or(usize::MAX),
             visited: 0,
             reload: None,
+            #[cfg(test)]
+            copied_ranges: 0,
             variable_width: spec
                 .schema
                 .fields
@@ -948,26 +961,14 @@ impl MergeCursor {
                 self.batch_size - builder.len
             };
             let cap = capacity.min(self.fetch - self.visited);
-            let cursor = self.cursors[idx]
-                .as_ref()
-                .expect("heap contains live cursors");
-            let copy_one = self.variable_width
-                && skip == 0
-                && (builder.len != 0 || cursor.row_idx != 0 || cap < cursor.num_rows);
-            let mut count = if copy_one {
-                1
-            } else {
-                self.heap.winning_range(&self.cursors, &self.keys, cap)
-            };
+            let count = self.heap.winning_range(&self.cursors, &self.keys, cap);
             let cursor = self.cursors[idx].as_mut().unwrap();
             let direct = skip == 0 && builder.len == 0 && count == cursor.num_rows;
-            if self.variable_width && !direct && skip == 0 {
-                count = 1;
-            }
             let batch = if direct {
                 let cols = cursor
                     .flat_cols
                     .iter()
+                    .take(self.schema.len())
                     .cloned()
                     .map(|c| Arc::new(Vector::Flat(c)))
                     .collect();
@@ -977,6 +978,10 @@ impl MergeCursor {
                 )
             } else {
                 if skip == 0 {
+                    #[cfg(test)]
+                    {
+                        self.copied_ranges += 1;
+                    }
                     builder.push_range(&cursor.flat_cols, cursor.row_idx, count)?;
                 }
                 None
@@ -1189,6 +1194,143 @@ pub(crate) fn finish_sort_states_for_output(
     finish_kway_merge(runs, params, t0, output)
 }
 
+struct RankedReader {
+    reader: Box<dyn SpillFileReader>,
+    rank: usize,
+    schema: Arc<Schema>,
+}
+
+impl SpillFileReader for RankedReader {
+    fn num_batches(&self) -> usize {
+        self.reader.num_batches()
+    }
+
+    fn batch_rows(&self, idx: usize) -> Option<usize> {
+        self.reader.batch_rows(idx)
+    }
+
+    fn decoded_batch_bytes(&self, idx: usize) -> Option<usize> {
+        Some(
+            self.reader
+                .decoded_batch_bytes(idx)?
+                .saturating_add(self.batch_rows(idx)?.saturating_mul(8)),
+        )
+    }
+
+    fn read_batch(&self, idx: usize) -> exn::Result<RowVector, goose_vector::IoError> {
+        let mut batch = self.reader.read_batch(idx)?;
+        batch.schema = self.schema.clone();
+        batch.columns.push(Arc::new(Vector::new_constant(
+            ScalarValue::UInt64(self.rank as u64),
+            batch.num_rows,
+        )));
+        Ok(batch)
+    }
+}
+
+fn merge_passes(
+    runs: Vec<Box<dyn SpillFileReader>>,
+    fan: usize,
+    drivers: usize,
+    spec: &MergeGroupSpec<'_>,
+    rt: &dyn SpillRuntime,
+    metrics: &OperatorMetrics,
+) -> exn::Result<Vec<Box<dyn SpillFileReader>>, ExecError> {
+    let weight = |r: &dyn SpillFileReader| {
+        (0..r.num_batches())
+            .try_fold(0usize, |n, i| {
+                Some(n.saturating_add(r.decoded_batch_bytes(i)?))
+            })
+            .unwrap_or(
+                r.num_batches()
+                    .saturating_mul(spec.out_batch_size)
+                    .saturating_mul(spec.schema.nominal_row_bytes()),
+            )
+    };
+    let mut pending = runs
+        .into_iter()
+        .map(|r| (weight(r.as_ref()), r))
+        .collect::<Vec<_>>();
+    while pending.len() > fan {
+        pending.sort_unstable_by_key(|(weight, _)| std::cmp::Reverse(*weight));
+        let mut groups = Vec::new();
+        let mut lightest_output = usize::MAX;
+        while pending.len() + groups.len() > fan {
+            let count = (pending.len() + groups.len() - fan + 1).min(fan);
+            if count > pending.len() || pending[pending.len() - count].0 > lightest_output {
+                break;
+            }
+            let entries = pending.split_off(pending.len() - count);
+            lightest_output = lightest_output.min(
+                entries
+                    .iter()
+                    .fold(0usize, |sum, (n, _)| sum.saturating_add(*n)),
+            );
+            let group = entries.into_iter().map(|(_, r)| r).collect::<Vec<_>>();
+            groups.push(group);
+        }
+        let largest = groups
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .try_fold(0usize, |sum, r| {
+                        Some(sum.saturating_add(spill_decode_scratch(r.as_ref())?))
+                    })
+                    .unwrap_or(usize::MAX)
+            })
+            .max()
+            .unwrap_or(1);
+        let available = spec
+            .pool
+            .as_ref()
+            .map_or(usize::MAX, |p| p.available_bytes());
+        let widest_group = groups.iter().map(Vec::len).max().expect("pending merge");
+        let workers = (available / largest.saturating_mul(2).max(1))
+            .min(MERGE_READ_FD_BUDGET / widest_group)
+            .clamp(1, drivers.max(1));
+        let merge = |group| -> exn::Result<_, ExecError> {
+            let mut writer = rt
+                .create_spill_file("sort_merge")
+                .map_err(ExecError::from_io)?;
+            merge_run_group_into_sink(group, spec, |batch| {
+                metrics.add_spilled_bytes(writer.write_batch(&batch).map_err(ExecError::from_io)?);
+                Ok(())
+            })?;
+            let run = writer.finish().map_err(ExecError::from_io)?;
+            metrics.add_spill_files(1);
+            Ok((weight(run.as_ref()), run))
+        };
+        if workers == 1 || groups.len() == 1 {
+            for group in groups {
+                pending.push(merge(group)?);
+            }
+        } else {
+            let groups: Vec<Vec<_>> = groups
+                .into_iter()
+                .map(|group| group.into_iter().map(ranges::RangeReader::full).collect())
+                .collect();
+            let attempt = |i: usize| {
+                merge(
+                    groups[i]
+                        .iter()
+                        .cloned()
+                        .map(|r| Box::new(r) as Box<dyn SpillFileReader>)
+                        .collect(),
+                )
+            };
+            let results = MorselThreadPool::global().map(groups.len(), workers, attempt);
+            for (i, result) in results.into_iter().enumerate() {
+                pending.push(match result {
+                    Err(err) if err.code == ErrorCode::MemoryLimitExceeded => attempt(i)?,
+                    other => other?,
+                });
+            }
+        }
+    }
+    Ok(pending.into_iter().map(|(_, r)| r).collect())
+}
+
 fn finish_kway_merge(
     mut runs: Vec<Box<dyn SpillFileReader>>,
     params: FinishSortParams<'_>,
@@ -1211,54 +1353,54 @@ fn finish_kway_merge(
     let discarded = ranges::prune_run_prefixes(&mut runs, skip);
     let skip = skip.saturating_sub(discarded);
     let fetch = fetch.map(|n| n.saturating_sub(discarded));
-    let (spill_bs, fan_in) = merge_layout(&schema, batch_size, memory_pool.as_ref());
-    // Multi-pass merge if run count exceeds MAX_SORT_MERGE_FAN_IN so RAM stays O(MAX_FAN_IN).
-    while runs.len() > fan_in {
+    let (mut spill_bs, mut fan_in) = merge_layout(&schema, batch_size, memory_pool.as_ref());
+    let mut merge_keys = sort_exprs.to_vec();
+    if runs.len() > fan_in {
         let rt = spill_runtime.as_deref().ok_or_else(|| {
             ExecError::internal("Multi-pass external sort merge requires SpillRuntime")
         })?;
-        let mut next_runs = Vec::with_capacity(runs.len().div_ceil(fan_in));
-        let mut iter = runs.into_iter();
-        loop {
-            let group: Vec<_> = iter.by_ref().take(fan_in).collect();
-            if group.is_empty() {
-                break;
-            }
-            if group.len() == 1 {
-                next_runs.extend(group);
-                break;
-            }
-            let mut writer = rt
-                .create_spill_file("sort_merge")
-                .map_err(ExecError::from_io)?;
-            let mut spilled_bytes = 0u64;
-            let merge_spec = MergeGroupSpec {
-                pool: memory_pool.clone(),
-                schema: Arc::clone(&schema),
-                sort_exprs,
-                out_batch_size: spill_bs,
-                fetch,
-                skip: 0,
-                cancelled,
-                parent_cancelled,
-            };
-            merge_run_group_into_sink(group, &merge_spec, |batch| {
-                let b = writer.write_batch(&batch).map_err(ExecError::from_io)?;
-                spilled_bytes = spilled_bytes.saturating_add(b);
-                Ok(())
-            })?;
-            let reader = writer.finish().map_err(ExecError::from_io)?;
-            metrics.add_spilled_bytes(spilled_bytes);
-            metrics.add_spill_files(1);
-            next_runs.push(reader);
+        // Size-based grouping can mix nonadjacent runs. Carry their original rank
+        // as the last sort key until the final merge projects the public schema.
+        let mut intermediate = schema.as_ref().clone();
+        let mut name = "__sort_run".to_owned();
+        while intermediate.index_of(&name).is_some() {
+            name.push('_');
         }
-        runs = next_runs;
+        intermediate
+            .fields
+            .push(goose_ir::Field::new(&name, DataType::UInt64, false));
+        merge_keys.push(SortExpr::new(goose_ir::col(&name), true, false));
+        // The ordinal occupies cursor and builder space throughout every pass.
+        (spill_bs, fan_in) = merge_layout(&intermediate, batch_size, memory_pool.as_ref());
+        let intermediate = Arc::new(intermediate);
+        runs = runs
+            .into_iter()
+            .enumerate()
+            .map(|(rank, reader)| {
+                Box::new(RankedReader {
+                    reader,
+                    rank,
+                    schema: intermediate.clone(),
+                }) as Box<dyn SpillFileReader>
+            })
+            .collect();
+        let spec = MergeGroupSpec {
+            pool: memory_pool.clone(),
+            schema: intermediate,
+            sort_exprs: &merge_keys,
+            out_batch_size: spill_bs,
+            fetch,
+            skip: 0,
+            cancelled,
+            parent_cancelled,
+        };
+        runs = merge_passes(runs, fan_in, params.drivers, &spec, rt, metrics)?;
     }
 
     let final_spec = MergeGroupSpec {
         pool: memory_pool.clone(),
         schema,
-        sort_exprs,
+        sort_exprs: &merge_keys,
         out_batch_size: spill_bs,
         fetch,
         skip,
@@ -1322,13 +1464,140 @@ mod merge_budget_tests {
     use super::*;
 
     #[test]
+    fn copies_utf8_winning_ranges_within_output_batch() {
+        let pool = MemoryPool::new(64 << 10);
+        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+            "s",
+            DataType::Utf8,
+            false,
+        )]));
+        let runtime = goose_io::DiskSpillRuntime::new(std::env::temp_dir());
+        let values: Vec<_> = (0..64)
+            .map(|i| ScalarValue::Utf8(format!("long string key {i:03}")))
+            .collect();
+        let mut runs = Vec::new();
+        for start in [0, 8] {
+            let mut writer = runtime.create_spill_file("utf8").unwrap();
+            let input: Vec<_> = values
+                .chunks(16)
+                .flat_map(|v| v[start..start + 8].iter().cloned())
+                .collect();
+            let col = Vector::from_scalars(&DataType::Utf8, &input).unwrap();
+            writer
+                .write_batch(&RowVector::new(schema.clone(), vec![Arc::new(col)]).unwrap())
+                .unwrap();
+            runs.push(writer.finish().unwrap());
+        }
+        let spec = MergeGroupSpec {
+            pool: Some(pool.clone()),
+            schema,
+            sort_exprs: &[SortExpr::new(goose_ir::col("s"), true, false)],
+            out_batch_size: 16,
+            skip: 0,
+            fetch: None,
+            cancelled: None,
+            parent_cancelled: None,
+        };
+        let mut cursor = MergeCursor::open(runs, &spec).unwrap();
+        let mut actual = Vec::new();
+        while let Some(batch) = cursor.next(&|| Ok(())).unwrap() {
+            actual.extend((0..batch.num_rows).map(|i| batch.column(0).get_scalar(i)));
+        }
+        assert_eq!(actual, values);
+        assert_eq!(cursor.copied_ranges, 8);
+        drop(cursor);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn thirty_three_runs_rewrite_only_the_two_smallest() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering::Relaxed;
+        struct CountReads(Box<dyn SpillFileReader>, Arc<AtomicUsize>);
+        impl SpillFileReader for CountReads {
+            fn num_batches(&self) -> usize {
+                self.0.num_batches()
+            }
+            fn decoded_batch_bytes(&self, idx: usize) -> Option<usize> {
+                self.0.decoded_batch_bytes(idx)
+            }
+            fn batch_rows(&self, idx: usize) -> Option<usize> {
+                self.0.batch_rows(idx)
+            }
+            fn read_batch(&self, idx: usize) -> exn::Result<RowVector, goose_vector::IoError> {
+                self.1.fetch_add(1, Relaxed);
+                self.0.read_batch(idx)
+            }
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut expected = Vec::new();
+        let pool = MemoryPool::new(1 << 20);
+        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+            "k",
+            DataType::UInt64,
+            false,
+        )]));
+        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        let mut runs = Vec::new();
+        for i in 0..33 {
+            let mut writer = runtime.create_spill_file("smallest").unwrap();
+            let batch = RowVector::new(
+                schema.clone(),
+                vec![Arc::new(Vector::new_constant(ScalarValue::UInt64(i), 1))],
+            )
+            .unwrap();
+            for _ in 0..if i == 3 || i == 27 { 1 } else { 8 } {
+                writer.write_batch(&batch).unwrap();
+                expected.push(ScalarValue::UInt64(i));
+            }
+            runs.push(
+                Box::new(CountReads(writer.finish().unwrap(), reads.clone()))
+                    as Box<dyn SpillFileReader>,
+            );
+        }
+        let stream = finish_kway_merge(
+            runs,
+            FinishSortParams {
+                memory_pool: Some(pool.clone()),
+                schema,
+                sort_exprs: &[SortExpr::new(goose_ir::lit(0i64), true, false)],
+                batch_size: 32,
+                drivers: 4,
+                fetch: None,
+                skip: 0,
+                cancelled: None,
+                parent_cancelled: None,
+                spill_runtime: Some(runtime.clone()),
+                metrics: &OperatorMetrics::new_arc(),
+            },
+            Instant::now(),
+            SortOutput::Pull,
+        )
+        .unwrap();
+        // Only the two single-frame runs were rewritten. The other 31
+        // original readers have fetched just their first frame for the heap.
+        assert_eq!(runtime.files_created(), 34);
+        assert_eq!(reads.load(Relaxed), 33);
+        let mut actual = Vec::new();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            actual.extend((0..batch.num_rows).map(|i| batch.column(0).get_scalar(i)));
+        }
+        assert_eq!(actual, expected);
+        drop(stream);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
     fn finite_pool_reduces_cursor_rows_and_fan_in() {
         let schema = Schema::new(vec![goose_ir::Field::new("text", DataType::Utf8, false)]);
         let tight = MemoryPool::new(48 * 1024);
         let (rows, fan) = merge_layout(&schema, 2048, Some(&tight));
         assert!((1..2048).contains(&rows));
         assert!((2..32).contains(&fan));
-        assert_eq!(merge_layout(&schema, 2048, None), (2048, 32));
+        assert_eq!(
+            merge_layout(&schema, 2048, None),
+            (2048, MAX_SORT_MERGE_FAN_IN)
+        );
     }
 
     #[test]

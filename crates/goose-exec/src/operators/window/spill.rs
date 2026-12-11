@@ -30,6 +30,7 @@ use goose_vector::MutableBuffer;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
 use goose_vector::SpillRuntime;
+use parking_lot::Mutex;
 
 use self::frames::FrameState;
 use super::*;
@@ -45,8 +46,6 @@ use crate::spill_buffer::PartitionResult;
 use crate::spill_buffer::SpillableBatchBuffer;
 
 const MAX_SPILL_DEPTH: usize = 6;
-const PARTITION_BITS: usize = 3;
-const PARTITIONS: usize = 1 << PARTITION_BITS;
 
 fn batch_unique_bytes(batch: &RowVector, seen: &mut TableSet<usize>) -> usize {
     let mut total = size_of::<RowVector>().saturating_add(
@@ -893,7 +892,7 @@ impl<'a> RunWriter<'a> {
 
 struct WindowPartitionWriters<'a> {
     stage: &'a WindowStage<'a>,
-    writers: [Option<RunWriter<'a>>; PARTITIONS],
+    writers: Vec<Mutex<Option<RunWriter<'a>>>>,
     first_hash: Option<u64>,
     mixed_hashes: bool,
 }
@@ -902,7 +901,9 @@ impl<'a> WindowPartitionWriters<'a> {
     fn new(stage: &'a WindowStage<'a>) -> Self {
         Self {
             stage,
-            writers: std::array::from_fn(|_| None),
+            writers: (0..stage.config.num_drivers.clamp(8, 64).next_power_of_two())
+                .map(|_| Mutex::new(None))
+                .collect(),
             first_hash: None,
             mixed_hashes: false,
         }
@@ -936,9 +937,9 @@ impl<'a> WindowPartitionWriters<'a> {
                 let mut scratch = stage.charge();
                 scratch.try_grow(bytes)?;
                 if slice.selection.is_some() {
-                    self.ingest_slice(&materialize_slice(&slice)?, keys, depth, &mut scratch)
+                    self.ingest_slice(&materialize_slice(&slice)?, keys, depth)
                 } else {
-                    self.ingest_slice(&slice, keys, depth, &mut scratch)
+                    self.ingest_slice(&slice, keys, depth)
                 }
             },
         )
@@ -949,33 +950,67 @@ impl<'a> WindowPartitionWriters<'a> {
         batch: &RowVector,
         keys: &[Expr],
         depth: usize,
-        scratch: &mut MemoryReservation,
     ) -> exn::Result<(), ExecError> {
-        let rows = batch.num_rows;
-        let mut hashes = vec![0; rows];
-        for (index, key) in keys.iter().enumerate() {
-            let vector = eval_expr(key, batch)?;
-            let key_bytes = vector_bytes(&vector, &mut input_allocations(batch));
-            scratch.try_grow(key_bytes)?;
-            goose_vector::hash_key_column(&vector, &mut hashes, index, keys.len());
-            drop(vector);
-            scratch.shrink(key_bytes);
-        }
-        let mut indices: [Vec<u32>; PARTITIONS] = std::array::from_fn(|_| Vec::new());
-        for (index, hash) in hashes.into_iter().enumerate() {
-            self.mixed_hashes |= hash != *self.first_hash.get_or_insert(hash);
-            let bucket = ((hash >> (depth * PARTITION_BITS)) as usize) & (PARTITIONS - 1);
-            indices[bucket].push(index as u32);
-        }
-        for (writer, indices) in self.writers.iter_mut().zip(indices) {
-            if indices.is_empty() {
-                continue;
+        let parts = self.writers.len();
+        let shift = depth * parts.ilog2() as usize;
+        let workers = batch
+            .num_rows
+            .div_ceil(256)
+            .clamp(1, self.stage.config.num_drivers.clamp(1, 64));
+        let chunk = batch.num_rows.div_ceil(workers);
+        let route = |lane: usize| -> exn::Result<_, ExecError> {
+            let start = lane * chunk;
+            let slice = batch.slice(start, chunk.min(batch.num_rows - start));
+            let mut hashes = vec![0; slice.num_rows];
+            for (index, key) in keys.iter().enumerate() {
+                let vector = eval_expr(key, &slice)?;
+                let mut charge = self.stage.charge();
+                charge.try_grow(vector_bytes(&vector, &mut input_allocations(&slice)))?;
+                goose_vector::hash_key_column(&vector, &mut hashes, index, keys.len());
             }
-            if writer.is_none() {
-                *writer = Some(RunWriter::new(self.stage, "window_partition")?);
+            let first = hashes[0];
+            let mut mixed = false;
+            let mut buckets = vec![Vec::new(); parts];
+            for (row, hash) in hashes.into_iter().enumerate() {
+                mixed |= hash != first;
+                buckets[((hash >> shift) as usize) & (parts - 1)].push((start + row) as u32);
             }
-            let writer = writer.as_mut().expect("partition opened");
-            writer.write(&materialize_rows(batch, &indices)?)?;
+            Ok((first, mixed, buckets))
+        };
+        let lanes = if workers == 1 {
+            vec![route(0)?]
+        } else {
+            MorselThreadPool::global()
+                .map(workers, workers, route)
+                .into_iter()
+                .collect::<exn::Result<Vec<_>, _>>()?
+        };
+        for (first, mixed, _) in &lanes {
+            self.mixed_hashes |= *mixed || self.first_hash.get_or_insert(*first) != first;
+        }
+        // Each partition consumes its lanes in input order, including ORDER BY peers.
+        let write = |part: usize| -> exn::Result<(), ExecError> {
+            let rows: Vec<_> = lanes
+                .iter()
+                .flat_map(|(_, _, buckets)| buckets[part].iter().copied())
+                .collect();
+            if !rows.is_empty() {
+                let frame = materialize_rows(batch, &rows)?;
+                let mut slot = self.writers[part].lock();
+                if slot.is_none() {
+                    *slot = Some(RunWriter::new(self.stage, "window_partition")?);
+                }
+                slot.as_mut().expect("open partition").write(&frame)?;
+            }
+            Ok(())
+        };
+        if workers == 1 {
+            (0..parts).try_for_each(write)?;
+        } else {
+            MorselThreadPool::global()
+                .map(parts, workers, write)
+                .into_iter()
+                .collect::<exn::Result<(), _>>()?;
         }
         Ok(())
     }
@@ -984,7 +1019,7 @@ impl<'a> WindowPartitionWriters<'a> {
         let parts = self
             .writers
             .into_iter()
-            .flatten()
+            .filter_map(Mutex::into_inner)
             .map(RunWriter::finish)
             .collect::<exn::Result<Vec<_>, _>>()?;
         Ok((parts, self.mixed_hashes))
@@ -1112,7 +1147,7 @@ fn sort_spill_reader_streaming(
                 schema,
                 sort_exprs: &order,
                 batch_size: chunk_rows,
-                drivers: 1,
+                drivers: stage.config.num_drivers,
                 fetch: None,
                 skip: 0,
                 memory_pool: stage.pool.clone(),
@@ -1836,6 +1871,72 @@ mod tests {
         assert!(pool.peak_bytes() <= pool.limit_bytes());
         drop(actual);
         drop(charge);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn parallel_spill_partitions_preserve_peer_input_order() {
+        let (input, chunks) = batches();
+        let batch = RowVector::concat(input.clone(), &chunks).unwrap();
+        let exprs = [window(
+            WindowFunc::RowNumber,
+            vec![],
+            None,
+            None,
+            DataType::Int64,
+        )];
+        let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+        let config = ExecutionConfig {
+            batch_size: batch.num_rows,
+            num_drivers: 4,
+            ..Default::default()
+        };
+        let expected = execute_batches(&chunks, &input, &exprs, None, &schema, &config).unwrap();
+        let pool = MemoryPool::new(16 << 20);
+        let _workers = MorselThreadPool::enter_worker(Some(Arc::new(MorselThreadPool::new(4))));
+        let entries = Mutex::new(0);
+        let ready = parking_lot::Condvar::new();
+        // Hold the first partition writer until another driver enters a different writer.
+        let check = || {
+            if crate::pool::current_pipeline_driver().is_some() {
+                let mut entries = entries.lock();
+                *entries += 1;
+                if *entries == 1 {
+                    ready.wait_for(&mut entries, std::time::Duration::from_secs(5));
+                    assert!(*entries > 1, "partition writers must overlap");
+                } else if *entries == 2 {
+                    ready.notify_one();
+                }
+            }
+            Ok(())
+        };
+        let stage = WindowStage {
+            input_schema: input,
+            exprs: &exprs,
+            limit: None,
+            schema,
+            config: &config,
+            pool: Some(pool.clone()),
+            runtime: Some(Arc::new(goose_io::DiskSpillRuntime::new(
+                std::env::temp_dir(),
+            ))),
+            metrics: OperatorMetrics::new_arc(),
+            post_filter: None,
+            cancelled: None,
+            parent_cancelled: None,
+            check_cancelled: &check,
+        };
+        let mut writers = WindowPartitionWriters::new(&stage);
+        writers.ingest(batch, &exprs[0].partition_by, 0).unwrap();
+        assert!(*entries.lock() >= 2);
+        let (parts, mixed) = writers.finish().unwrap();
+        assert!(mixed && parts.len() > 1);
+        let actual = stage
+            .evaluate_partitions(parts, 1)
+            .unwrap()
+            .into_batches()
+            .unwrap();
+        assert_eq!(rows(&actual), rows(&expected));
         assert_eq!(pool.reserved_bytes(), 0);
     }
 

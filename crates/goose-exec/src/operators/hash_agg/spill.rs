@@ -196,23 +196,21 @@ impl AggSpillCoordinator {
         charge: &mut MemoryReservation,
         mut work: Option<&mut SpillWork>,
     ) -> exn::Result<(), ExecError> {
-        if !state.has_groups() {
-            return Ok(());
-        }
         let t0 = Instant::now();
-        let mut hash_buf = Vec::new();
-        let forced = work.is_some();
-        state.for_each_batch(
-            &self.exec,
-            &self.partial_schema,
-            &HashAggMode::Partial,
-            self.batch_size,
-            charge,
-            |batch, _| self.write_radix_partial(batch, &mut hash_buf, work.as_deref_mut()),
-        )?;
-        if forced {
+        if state.has_groups() {
+            let mut hash_buf = Vec::new();
+            state.for_each_batch(
+                &self.exec,
+                &self.partial_schema,
+                &HashAggMode::Partial,
+                self.batch_size,
+                charge,
+                |batch, _| self.write_radix_partial(batch, &mut hash_buf, work.as_deref_mut()),
+            )?;
+        }
+        if work.is_some() {
             // The arbiter asked for memory back: hand over staged slices too.
-            self.flush_staged()?;
+            self.flush_staged_with(work)?;
         }
         self.exec
             .metrics
@@ -223,9 +221,14 @@ impl AggSpillCoordinator {
     /// Writes every partition's staged slices and releases their charge, so
     /// the query pool holds nothing for this aggregate but its live state.
     pub(crate) fn flush_staged(&self) -> exn::Result<(), ExecError> {
+        self.flush_staged_with(None)
+    }
+
+    fn flush_staged_with(&self, mut work: Option<&mut SpillWork>) -> exn::Result<(), ExecError> {
         for (part, slot) in self.writers.iter().enumerate() {
-            slot.lock()
-                .flush(&mut |writer, frame| self.write_frame(writer, 0, part, frame, None))?;
+            slot.lock().flush(&mut |writer, frame| {
+                self.write_frame(writer, 0, part, frame, work.as_deref_mut())
+            })?;
         }
         Ok(())
     }
@@ -1229,6 +1232,29 @@ mod tests {
 
     use super::*;
     use crate::OperatorMetrics;
+
+    #[test]
+    fn pressured_partition_writes_each_frame_immediately() {
+        let pool = MemoryPool::new(1 << 20);
+        let mut peer = MemoryReservation::new(Some(pool.clone()), "Peer");
+        peer.try_grow(pool.limit_bytes() / 4 + 1).unwrap();
+        let mut partition = StagedSpillPartition::new(Some(pool.clone()), 1, "Staging");
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let mut frames = 0;
+        for k in 1..=3 {
+            let col = Vector::new_constant(ScalarValue::Int64(k), 1);
+            let batch = RowVector::new(schema.clone(), vec![Arc::new(col)]).unwrap();
+            partition
+                .push(batch, false, &mut |_, frame| {
+                    assert_eq!(frame.num_rows, 1);
+                    frames += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(frames, k);
+            assert_eq!(pool.reserved_bytes(), peer.bytes());
+        }
+    }
 
     #[test]
     fn distinct_evaluate_into_deduplicates_shared_string_slabs() {
