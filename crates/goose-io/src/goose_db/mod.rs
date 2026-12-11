@@ -77,6 +77,9 @@ use root::RootDecode;
 use root::FOOTER;
 #[cfg(test)]
 use root::HEADER;
+pub(crate) use scan::open_goose_morsel_cursor_with_driver;
+pub(crate) use scan::prefetch_goose_morsel;
+pub(crate) use scan::read_goose_morsel_streaming_with_driver;
 use scan::GooseScanCounters;
 pub use scan::GooseScanMetrics;
 pub(crate) use scan::GooseStageScan;

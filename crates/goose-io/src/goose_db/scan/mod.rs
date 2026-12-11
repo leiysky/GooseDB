@@ -39,6 +39,9 @@ use goose_vector::RowVector;
 use serde::Deserialize;
 use serde::Serialize;
 
+pub(crate) use self::local_uring::open_goose_morsel_cursor_with_driver;
+pub(crate) use self::local_uring::prefetch_goose_morsel;
+pub(crate) use self::local_uring::read_goose_morsel_streaming_with_driver;
 #[cfg(test)]
 pub(super) use self::prefetch::check_coalesce_whole_col;
 #[cfg(test)]

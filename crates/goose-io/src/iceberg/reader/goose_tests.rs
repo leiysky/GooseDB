@@ -49,6 +49,7 @@ use crate::iceberg::metadata::WRITE_FORMAT_DEFAULT;
 use crate::iceberg::writer::IcebergTableWriter;
 use crate::iceberg::writer::PartitionConfig;
 use crate::iceberg::writer::PartitionTransform;
+use crate::parquet_reader::ParquetTableSource;
 use crate::sink::commit_sink;
 use crate::sink::staging_dir_for;
 use crate::sink::DriverSinkWriter;
@@ -56,6 +57,7 @@ use crate::sink::SinkConfig;
 use crate::sink::SinkFormat;
 use crate::sink::SinkWriteMode;
 use crate::table_source::IoMorsel;
+use crate::table_source::ParquetMorsel;
 use crate::table_source::TableSource;
 
 fn temp_table(tag: &str) -> PathBuf {
@@ -1150,46 +1152,97 @@ fn iceberg_scan_input_bytes_follow_projection_and_pruning() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Sorted values of column `id_col` across `batches`.
+fn sorted_ids(batches: &[RowVector], id_col: usize) -> Vec<i64> {
+    let mut ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|batch| {
+            let batch = batch.compact();
+            (0..batch.num_rows)
+                .map(|r| match batch.columns[id_col].get_scalar(r) {
+                    ScalarValue::Int64(v) => v,
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 /// Reads each split through `prefetcher` as a scan driver does: prefetch, then a cursor when
-/// the prefetcher opens one, else a stream. Returns the sorted values of column `id_col`.
+/// the prefetcher opens one, else a stream. Returns the sorted values of column `id_col` and
+/// the number of splits whose columns were prefetched.
 fn prefetched_ids(
     src: &IcebergTableSource,
     prefetcher: &mut dyn goose_vector::LocalScanPrefetcher,
     morsels: &[IoMorsel],
     id_col: usize,
-) -> Vec<i64> {
+) -> (Vec<i64>, usize) {
     let mut batches = Vec::new();
+    let mut prefetched = 0;
     for morsel in morsels {
         let mut handle = prefetcher.prefetch(morsel, usize::MAX);
+        prefetched += usize::from(handle.is_some());
         match prefetcher
             .open_morsel_cursor(src, morsel, &mut handle, 1024, usize::MAX)
             .unwrap()
         {
             Some(mut cursor) => loop {
                 match cursor.poll_next_batch().unwrap() {
-                    MorselPoll::Batch(batch) => batches.push(batch.compact()),
-                    MorselPoll::PendingIo { .. } => panic!("local Goose cursor waited for I/O"),
+                    MorselPoll::Batch(batch) => batches.push(batch),
+                    MorselPoll::PendingIo { .. } => panic!("local cursor waited for I/O"),
                     MorselPoll::Done => break,
                 }
             },
             None => prefetcher
                 .read_morsel_streaming(src, morsel, handle, 1024, usize::MAX, &mut |batch| {
-                    batches.push(batch.compact());
+                    batches.push(batch);
                     Ok(true)
                 })
                 .unwrap(),
         }
     }
-    let mut ids: Vec<i64> = batches
-        .iter()
-        .flat_map(|batch| {
-            (0..batch.num_rows).map(|r| match batch.columns[id_col].get_scalar(r) {
-                ScalarValue::Int64(v) => v,
-                other => panic!("unexpected {other:?}"),
-            })
+    (sorted_ids(&batches, id_col), prefetched)
+}
+
+/// Plans `src` afresh for each read path and returns the sorted values of column `id_col`,
+/// asserting that whole reads, cursors and streams return the same rows.
+fn ids_by_every_read_path(src: &dyn TableSource, id_col: usize) -> Vec<i64> {
+    let plan = || src.plan_morsels(None, &[], 1024).unwrap().0;
+    let mut whole = Vec::new();
+    for morsel in &plan() {
+        whole.extend(src.read_morsel(morsel, 1024).unwrap());
+    }
+    let mut cursor_batches = Vec::new();
+    for morsel in &plan() {
+        match src.open_morsel_cursor(morsel, 1024, usize::MAX).unwrap() {
+            Some(mut cursor) => loop {
+                match cursor.poll_next_batch().unwrap() {
+                    MorselPoll::Batch(batch) => cursor_batches.push(batch),
+                    MorselPoll::PendingIo { .. } => panic!("local cursor waited for I/O"),
+                    MorselPoll::Done => break,
+                }
+            },
+            None => src
+                .read_morsel_streaming(morsel, 1024, usize::MAX, &mut |batch| {
+                    cursor_batches.push(batch);
+                    Ok(true)
+                })
+                .unwrap(),
+        }
+    }
+    let mut streamed = Vec::new();
+    for morsel in &plan() {
+        src.read_morsel_streaming(morsel, 1024, usize::MAX, &mut |batch| {
+            streamed.push(batch);
+            Ok(true)
         })
-        .collect();
-    ids.sort_unstable();
+        .unwrap();
+    }
+    let ids = sorted_ids(&whole, id_col);
+    assert_eq!(sorted_ids(&cursor_batches, id_col), ids);
+    assert_eq!(sorted_ids(&streamed, id_col), ids);
     ids
 }
 
@@ -1202,9 +1255,44 @@ fn buffered_uring_available() -> bool {
     .is_some()
 }
 
-/// A local table of `.goose` and Parquet files hands each scan driver an `io_uring`
-/// prefetcher. It reads direct and adapted `.goose` splits through the ring and leaves
-/// Parquet splits to the table source, returning every row once.
+fn is_parquet_split(morsel: &IoMorsel) -> bool {
+    morsel.downcast_custom::<ParquetMorsel>().is_some()
+}
+
+/// A local table of Parquet files hands each scan driver an `io_uring` prefetcher that
+/// prefetches and reads its splits through the ring, returning every row once.
+#[test]
+fn local_parquet_files_scan_through_driver_uring_prefetchers() {
+    let context = goose_ir::GlobalContext::builder_from_host()
+        .env("GOOSE_LOCAL_IO", "uring_buffered")
+        .build();
+    let _guard = context.enter();
+    let uring = buffered_uring_available();
+
+    let dir = temp_table("uring_parquet");
+    let schema = Schema::new(schema().fields[..2].to_vec());
+    IcebergTableWriter::write_table_v3(&dir, &schema, &[batch(&schema, 0..3000)], None, 1024, &[])
+        .unwrap();
+
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    assert!(!morsels.is_empty() && morsels.iter().all(is_parquet_split));
+    let mut prefetchers = src.create_local_prefetchers(2);
+    assert_eq!(prefetchers.len(), if uring { 2 } else { 0 });
+    if let Some(prefetcher) = prefetchers.first_mut() {
+        let (ids, prefetched) = prefetched_ids(&src, prefetcher.as_mut(), &morsels, 0);
+        assert_eq!(ids, (0..3000).collect::<Vec<_>>());
+        assert!(
+            prefetched > 0,
+            "no Parquet split was prefetched through the ring"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A local table of `.goose` and Parquet files hands each scan driver one `io_uring`
+/// prefetcher. It reads direct Parquet splits and direct and adapted `.goose` splits through
+/// the same ring, streams adapted Parquet splits, and returns every row once.
 #[test]
 fn local_goose_files_scan_through_driver_uring_prefetchers() {
     let context = goose_ir::GlobalContext::builder_from_host()
@@ -1232,36 +1320,88 @@ fn local_goose_files_scan_through_driver_uring_prefetchers() {
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
     assert!(
         src.create_local_prefetchers(2).is_empty(),
-        "no `.goose` file is open before planning"
+        "no data file is open before planning"
     );
     let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
     assert!(morsels
         .iter()
         .any(|m| m.downcast_custom::<IcebergGooseMorsel>().is_some()));
+    assert!(morsels.iter().any(is_parquet_split));
     let mut prefetchers = src.create_local_prefetchers(2);
     assert_eq!(prefetchers.len(), if uring { 2 } else { 0 });
     if let Some(prefetcher) = prefetchers.first_mut() {
-        assert_eq!(
-            prefetched_ids(&src, prefetcher.as_mut(), &morsels, 0),
-            expected
-        );
+        let (ids, prefetched) = prefetched_ids(&src, prefetcher.as_mut(), &morsels, 0);
+        assert_eq!(ids, expected);
+        assert!(prefetched > 0, "no split was prefetched through the ring");
     }
 
-    // Renamed and added columns adapt every `.goose` split; `id` is now the second column.
+    // Renamed and added columns adapt every split; `id` is now the second column.
     evolve_with_renamed_and_added_columns(&dir);
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
     let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
     assert!(morsels.iter().any(|m| m
         .downcast_custom::<IcebergGooseMorsel>()
         .is_some_and(|g| g.adapt.is_some())));
+    assert!(morsels
+        .iter()
+        .any(|m| m.downcast_custom::<super::IcebergAdaptedMorsel>().is_some()));
     let mut prefetchers = src.create_local_prefetchers(1);
     assert_eq!(prefetchers.len(), usize::from(uring));
     if let Some(prefetcher) = prefetchers.first_mut() {
         assert_eq!(
-            prefetched_ids(&src, prefetcher.as_mut(), &morsels, 1),
+            prefetched_ids(&src, prefetcher.as_mut(), &morsels, 1).0,
             expected
         );
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Under `GOOSE_LOCAL_IO=pread` no local Parquet, `.goose` or Iceberg source hands out an
+/// `io_uring` prefetcher, and whole reads, cursors and streams return the same rows through
+/// `PreadFile`.
+#[test]
+fn pread_mode_scans_local_files_without_uring_prefetchers() {
+    let context = goose_ir::GlobalContext::builder_from_host()
+        .env("GOOSE_LOCAL_IO", "pread")
+        .build();
+    let _guard = context.enter();
+
+    let dir = temp_table("pread");
+    let schema = Schema::new(schema().fields[..2].to_vec());
+    IcebergTableWriter::write_table_v3(&dir, &schema, &[batch(&schema, 0..100)], None, 64, &[])
+        .unwrap();
+    let append = iceberg_config(&dir, SinkWriteMode::Append)
+        .with_iceberg_data_format(IcebergDataFormat::Goose);
+    sink_write(&dir, append, &schema, &[batch(&schema, 100..3000)]);
+    let expected: Vec<i64> = (0..3000).collect();
+
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    assert_eq!(ids_by_every_read_path(&src, 0), expected);
+    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    assert!(src.create_local_prefetchers(2).is_empty());
+
+    let parquet_path = morsels
+        .iter()
+        .find_map(|m| m.downcast_custom::<ParquetMorsel>())
+        .map(|pm| PathBuf::from(&*pm.file_key))
+        .expect("a direct Parquet split");
+    let parquet = ParquetTableSource::open("p", vec![parquet_path]).unwrap();
+    assert!(parquet.create_local_prefetchers(2).is_empty());
+    assert_eq!(ids_by_every_read_path(&parquet, 0), expected[..100]);
+
+    let goose = morsels
+        .iter()
+        .find_map(|m| m.downcast_custom::<IcebergGooseMorsel>())
+        .map(|g| Arc::clone(&g.file.source))
+        .expect("a `.goose` split");
+    assert!(goose.create_local_prefetchers(2).is_empty());
+    assert_eq!(ids_by_every_read_path(goose.as_ref(), 0), expected[100..]);
+
+    // Adapted Parquet and `.goose` splits read the same rows; `id` is now the second column.
+    evolve_with_renamed_and_added_columns(&dir);
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    assert_eq!(ids_by_every_read_path(&src, 1), expected);
+    assert!(src.create_local_prefetchers(2).is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

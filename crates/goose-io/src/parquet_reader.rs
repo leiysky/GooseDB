@@ -22,6 +22,7 @@ pub(crate) mod page_index;
 #[cfg(test)]
 mod tests;
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -38,6 +39,7 @@ use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::ConstantVector;
+use goose_vector::LocalScanPrefetcher;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 use parquet::file::metadata::ParquetMetaData;
@@ -81,6 +83,7 @@ use crate::glob_hive::discover_hive_partitions;
 use crate::glob_hive::expand_with_listed_sizes;
 use crate::glob_hive::ExpandedFile;
 use crate::glob_hive::HivePartitionSpec;
+use crate::local_scan::LocalUringDriver;
 use crate::object_store::ObjectStore;
 use crate::pread::ColumnChunkSlice;
 use crate::pread::PreadFile;
@@ -2218,145 +2221,118 @@ impl TableSource for ParquetTableSource {
         &self,
         num_drivers: usize,
     ) -> Vec<Box<dyn goose_vector::LocalScanPrefetcher>> {
-        if self.object_store.is_some() || num_drivers == 0 {
+        if self.object_store.is_some() {
             return Vec::new();
         }
-        let mode = crate::uring::LocalIoMode::from_env();
-        if mode == crate::uring::LocalIoMode::Pread {
-            return Vec::new();
-        }
-        let shared_cache = if mode == crate::uring::LocalIoMode::Auto {
-            let cache = crate::uring::ScanStrategyCache::new();
-            // Sample at most 4 large files once for the entire scan so every driver shares the
-            // probed cold/warm decision without repeating preadv2(RWF_NOWAIT) probes on the same
-            // file (which can trigger async kernel readahead on XFS/ext4 after the first EAGAIN).
-            let has_cold_large_file = self
-                .files
-                .iter()
-                .filter_map(|f| f.pread.as_ref())
-                .filter(|p| {
-                    parquet::file::reader::Length::len(*p) >= crate::uring::DIRECT_MIN_FILE_BYTES
-                })
-                .take(4)
-                .any(|p| cache.probe_file_is_uring(p));
-            if !has_cold_large_file {
-                return Vec::new();
-            }
-            Some(cache)
-        } else {
-            None
-        };
-        let mut out: Vec<Box<dyn goose_vector::LocalScanPrefetcher>> =
-            Vec::with_capacity(num_drivers);
-        for _ in 0..num_drivers {
-            let Some(ring) =
-                crate::uring::PooledUring::acquire_with_mode_and_cache(mode, shared_cache.clone())
-            else {
-                break;
-            };
-            out.push(Box::new(ParquetLocalPrefetcher {
-                ring: Arc::new(parking_lot::Mutex::new(ring)),
-            }));
-        }
-        out
+        LocalUringDriver::acquire_for_files(
+            self.files.iter().filter_map(|f| f.pread.as_ref()),
+            num_drivers,
+        )
+        .into_iter()
+        .map(|driver| Box::new(ParquetLocalPrefetcher { driver }) as Box<dyn LocalScanPrefetcher>)
+        .collect()
     }
 }
 
+/// Submits a speculative `io_uring` read of the column chunks a local Parquet split needs.
+/// Returns `None` for any other split, or when the split reads on demand.
+pub(crate) fn prefetch_parquet_morsel(
+    driver: &LocalUringDriver,
+    morsel: &IoMorsel,
+    budget_bytes: usize,
+) -> Option<Box<dyn Any + Send>> {
+    let (inner, pages) = if let Some(planned) = morsel.downcast_custom::<PlannedParquetMorsel>() {
+        (&planned.inner, planned.pages.as_deref())
+    } else {
+        (morsel.downcast_custom::<ParquetMorsel>()?, None)
+    };
+    let (pread, reqs) = morsel::plan_local_morsel_prefetch(inner, pages)?;
+    driver.prefetch_ranges(pread, reqs, budget_bytes)
+}
+
+/// Opens a cursor over a Parquet split that starts from the chunks `handle` prefetched and
+/// reads the rest through the driver's ring. Takes `handle` in every case.
+pub(crate) fn open_parquet_morsel_cursor(
+    driver: &LocalUringDriver,
+    morsel: &IoMorsel,
+    handle: &mut Option<Box<dyn Any + Send>>,
+    batch_size: usize,
+    max_window_bytes: usize,
+) -> exn::Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, IoError> {
+    let prefetched = driver.reap_handle(handle.take())?;
+    cursor::open_parquet_or_hive_cursor(
+        morsel,
+        prefetched,
+        Some(driver.ring_arc()),
+        batch_size,
+        max_window_bytes,
+    )
+}
+
+/// Streams a Parquet split from the chunks `handle` prefetched, reading the rest through the
+/// driver's ring.
+pub(crate) fn read_parquet_morsel_streaming(
+    driver: &LocalUringDriver,
+    morsel: &IoMorsel,
+    handle: Option<Box<dyn Any + Send>>,
+    batch_size: usize,
+    max_window_bytes: usize,
+    on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+) -> exn::Result<(), IoError> {
+    let prefetched = driver.reap_handle(handle)?;
+    let mut ring = driver.lock_ring();
+    stream_parquet_or_hive_with_uring(
+        morsel,
+        prefetched.as_ref(),
+        Some(&mut *ring),
+        batch_size,
+        max_window_bytes,
+        on_batch,
+    )
+}
+
+/// A scan driver's `io_uring` reads of local Parquet files.
 struct ParquetLocalPrefetcher {
-    ring: Arc<parking_lot::Mutex<crate::uring::PooledUring>>,
+    driver: LocalUringDriver,
 }
 
-impl ParquetLocalPrefetcher {
-    fn reap_prefetched_handle(
-        &self,
-        handle: Option<Box<dyn std::any::Any + Send>>,
-    ) -> exn::Result<Option<HashMap<usize, ColumnChunkSlice>>, IoError> {
-        let Some(boxed) = handle else {
-            return Ok(None);
-        };
-        let Ok(batch_handle) = boxed.downcast::<crate::uring::UringBatchHandle>() else {
-            return Ok(None);
-        };
-        let mut ring = self.ring.lock();
-        match ring.reap_batch(*batch_handle, false) {
-            Ok(map) => Ok(Some(map)),
-            Err(err) if err.code == goose_ir::ErrorCode::Cancelled => Err(err),
-            Err(err) => {
-                log::debug!(
-                    "Speculative local io_uring prefetch failed ({err}); falling back to on-demand read"
-                );
-                Ok(None)
-            }
-        }
-    }
-}
-
-impl goose_vector::LocalScanPrefetcher for ParquetLocalPrefetcher {
-    fn prefetch(
-        &mut self,
-        morsel: &IoMorsel,
-        budget_bytes: usize,
-    ) -> Option<Box<dyn std::any::Any + Send>> {
-        let (inner, pages) = if let Some(planned) = morsel.downcast_custom::<PlannedParquetMorsel>()
-        {
-            (&planned.inner, planned.pages.as_deref())
-        } else {
-            let pm = morsel.downcast_custom::<ParquetMorsel>()?;
-            (pm, None)
-        };
-        let (pread, reqs) = morsel::plan_local_morsel_prefetch(inner, pages)?;
-        let first_offset = reqs.iter().map(|r| r.start).min().unwrap_or(0);
-        let mut ring = self.ring.lock();
-        if !ring.should_use_uring(pread, first_offset) {
-            return None;
-        }
-        let handle = ring.submit_batch(pread, reqs, true, budget_bytes).ok()?;
-        Some(Box::new(handle))
+impl LocalScanPrefetcher for ParquetLocalPrefetcher {
+    fn prefetch(&mut self, morsel: &IoMorsel, budget_bytes: usize) -> Option<Box<dyn Any + Send>> {
+        prefetch_parquet_morsel(&self.driver, morsel, budget_bytes)
     }
 
     fn open_morsel_cursor(
         &mut self,
         _source: &dyn TableSource,
         morsel: &IoMorsel,
-        handle: &mut Option<Box<dyn std::any::Any + Send>>,
+        handle: &mut Option<Box<dyn Any + Send>>,
         batch_size: usize,
         max_window_bytes: usize,
     ) -> exn::Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, IoError> {
-        let prefetched = self.reap_prefetched_handle(handle.take())?;
-        cursor::open_parquet_or_hive_cursor(
-            morsel,
-            prefetched,
-            Some(Arc::clone(&self.ring)),
-            batch_size,
-            max_window_bytes,
-        )
+        open_parquet_morsel_cursor(&self.driver, morsel, handle, batch_size, max_window_bytes)
     }
 
     fn read_morsel_streaming(
         &mut self,
         _source: &dyn TableSource,
         morsel: &IoMorsel,
-        handle: Option<Box<dyn std::any::Any + Send>>,
+        handle: Option<Box<dyn Any + Send>>,
         batch_size: usize,
         max_window_bytes: usize,
         on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
     ) -> exn::Result<(), IoError> {
-        let prefetched = self.reap_prefetched_handle(handle)?;
-        let mut ring = self.ring.lock();
-        stream_parquet_or_hive_with_uring(
+        read_parquet_morsel_streaming(
+            &self.driver,
             morsel,
-            prefetched.as_ref(),
-            Some(&mut *ring),
+            handle,
             batch_size,
             max_window_bytes,
             on_batch,
         )
     }
 
-    fn discard(&mut self, handle: Box<dyn std::any::Any + Send>) {
-        if let Ok(batch_handle) = handle.downcast::<crate::uring::UringBatchHandle>() {
-            self.ring.lock().discard_batch(*batch_handle);
-        }
+    fn discard(&mut self, handle: Box<dyn Any + Send>) {
+        self.driver.discard_handle(handle);
     }
 }
 
