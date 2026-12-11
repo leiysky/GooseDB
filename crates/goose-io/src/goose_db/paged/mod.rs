@@ -56,6 +56,8 @@ pub(super) use self::index::PageIndex;
 pub(super) use self::index::PageMinMax;
 #[cfg(test)]
 pub(super) use self::index::SubBlockEntry;
+pub(super) use self::pfor::aggregate_pfor_i64;
+pub(super) use self::pfor::decode_pfor_i64_slice;
 pub(super) use self::pruning::page_pruned_by_predicates;
 #[cfg(test)]
 pub(super) use self::zstd_dict::write_zstd_dict_utf8_column;

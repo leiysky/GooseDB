@@ -293,6 +293,19 @@ impl IntLikeFill for PforSelected<'_> {
     }
 }
 
+/// Decodes a whole PFOR page body into caller-supplied reusable `Vec<i64>` scratch without
+/// allocating an `AlignedBuffer` or `Vector`.
+pub(in crate::goose_db) fn decode_pfor_i64_slice(
+    body: &[u8],
+    num_rows: usize,
+    out: &mut Vec<i64>,
+    conv: impl Fn(i64) -> i64 + Copy,
+) -> Result<(), IoError> {
+    let page = PforPage::parse(body, num_rows)?;
+    out.resize(num_rows, 0);
+    PforRows(page).fill(out, conv)
+}
+
 /// Decodes a whole PFOR page body into a flat vector of `kind`.
 pub(super) fn decode_pfor_to_vector(
     body: &[u8],
@@ -470,14 +483,7 @@ pub(super) fn eval_pfor_predicates(
 
 /// `(count, sum, min, max)` of the valid values of a PFOR page body, computed on the packed
 /// lanes with exception rows folded in from their patched values.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Compressed-domain page summary for scan-level aggregate pushdown"
-    )
-)]
-pub(super) fn aggregate_pfor_i64(
+pub(in crate::goose_db) fn aggregate_pfor_i64(
     body: &[u8],
     num_rows: usize,
     nulls: Option<&Bitmap>,

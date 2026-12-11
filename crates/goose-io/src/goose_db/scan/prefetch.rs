@@ -115,90 +115,112 @@ pub(in crate::goose_db) fn slice_coalesced_paged_col(
 /// - `>= 1.0`: prefetch all predicate + projected columns together in ONE coalesced GET per stripe.
 /// - `< 1.0` (ultra-selective point lookup on high-cardinality key): prefetch predicate column(s)
 ///   only and withhold payload columns until rows actually match.
-pub(super) fn estimate_stripe_surviving_rows(
+pub(super) fn estimate_col_selectivity(
     sv: catalog::StripeView<'_>,
-    needed: &[usize],
-    schema: &Schema,
-    predicates: &[(usize, Vec<EarlyPredicate>)],
-    stripe_rows: usize,
+    orig_col: usize,
+    col_type: &goose_ir::DataType,
+    preds: &[EarlyPredicate],
 ) -> f64 {
-    if predicates.is_empty() || stripe_rows == 0 {
-        return stripe_rows as f64;
-    }
-    let mut combined_sel = 1.0f64;
-    for (local_col, preds) in predicates {
-        let orig_col = needed[*local_col];
-        let col_type = &schema.field(orig_col).data_type;
-        let col_view = sv.column(orig_col).ok();
-        let col_stats = col_view.as_ref().and_then(|c| c.stats(col_type).ok());
-        let col_ndv = col_view
-            .as_ref()
-            .and_then(|c| c.distinct_count())
-            .map_or(0, |d| match d {
-                stripe::DistinctCount::Exact(n) | stripe::DistinctCount::Approximate(n) => n,
-            }) as f64;
-        let mut col_sel = 1.0f64;
-        // Fast exact ordered range/equality selectivity from stripe min/max bounds.
-        if let (Some((lo_b, hi_b)), Some(st)) = (
-            extract_ordered_i128_bounds(preds, col_type),
-            col_stats.as_ref(),
+    let col_view = sv.column(orig_col).ok();
+    let col_stats = col_view.as_ref().and_then(|c| c.stats(col_type).ok());
+    let col_ndv = col_view
+        .as_ref()
+        .and_then(|c| c.distinct_count())
+        .map_or(0, |d| match d {
+            stripe::DistinctCount::Exact(n) | stripe::DistinctCount::Approximate(n) => n,
+        }) as f64;
+    let mut col_sel = 1.0f64;
+    // Fast exact ordered range/equality selectivity from stripe min/max bounds.
+    if let (Some((lo_b, hi_b)), Some(st)) = (
+        extract_ordered_i128_bounds(preds, col_type),
+        col_stats.as_ref(),
+    ) {
+        if let (Some(mn), Some(mx)) = (
+            st.min.as_ref().and_then(scalar_to_ordered_i128),
+            st.max.as_ref().and_then(scalar_to_ordered_i128),
         ) {
-            if let (Some(mn), Some(mx)) = (
-                st.min.as_ref().and_then(scalar_to_ordered_i128),
-                st.max.as_ref().and_then(scalar_to_ordered_i128),
-            ) {
-                if mn <= mx {
-                    let eff_lo = lo_b.map_or(mn, |l| l.max(mn));
-                    let eff_hi = hi_b.map_or(mx, |h| h.min(mx));
-                    if eff_lo > eff_hi {
-                        return 0.0;
-                    }
-                    let domain_span = mx.abs_diff(mn) as f64 + 1.0;
-                    let match_span = eff_hi.abs_diff(eff_lo) as f64 + 1.0;
-                    let denom = domain_span.max(col_ndv).max(1.0);
-                    col_sel = col_sel.min((match_span / denom).clamp(1e-9, 1.0));
+            if mn <= mx {
+                let eff_lo = lo_b.map_or(mn, |l| l.max(mn));
+                let eff_hi = hi_b.map_or(mx, |h| h.min(mx));
+                if eff_lo > eff_hi {
+                    return 0.0;
                 }
+                let domain_span = mx.abs_diff(mn) as f64 + 1.0;
+                let match_span = eff_hi.abs_diff(eff_lo) as f64 + 1.0;
+                let denom = domain_span.max(col_ndv).max(1.0);
+                col_sel = col_sel.min((match_span / denom).clamp(1e-9, 1.0));
             }
-        } else {
-            // Non-ordered predicates (e.g. Utf8 Eq/InList/Like): use NDV for Eq/InList,
-            // conservative selectivity for Like/other so range/string filters still coalesce.
-            for p in preds {
-                match p {
-                    EarlyPredicate::Cmp {
-                        op: goose_ir::BinaryOp::Eq,
-                        ..
-                    } => {
-                        if col_ndv > 0.0 {
-                            col_sel = col_sel.min((1.0 / col_ndv).clamp(1e-9, 1.0));
-                        } else {
-                            col_sel = col_sel.min(0.05);
-                        }
+        }
+    } else {
+        // Non-ordered predicates (e.g. Utf8 Eq/InList/Like): use NDV for Eq/InList,
+        // conservative selectivity for Like/other so range/string filters still coalesce.
+        for p in preds {
+            match p {
+                EarlyPredicate::Cmp {
+                    op: goose_ir::BinaryOp::Eq,
+                    ..
+                } => {
+                    if col_ndv > 0.0 {
+                        col_sel = col_sel.min((1.0 / col_ndv).clamp(1e-9, 1.0));
+                    } else {
+                        col_sel = col_sel.min(0.05);
                     }
-                    EarlyPredicate::InSet(set) => {
-                        if col_ndv > 0.0 {
-                            col_sel = col_sel.min((set.len() as f64 / col_ndv).clamp(1e-9, 1.0));
-                        } else {
-                            col_sel = col_sel.min(0.10);
-                        }
+                }
+                EarlyPredicate::InSet(set) => {
+                    if col_ndv > 0.0 {
+                        col_sel = col_sel.min((set.len() as f64 / col_ndv).clamp(1e-9, 1.0));
+                    } else {
+                        col_sel = col_sel.min(0.10);
                     }
-                    _ => {
-                        col_sel = col_sel.min(0.25);
-                    }
+                }
+                EarlyPredicate::Runtime(rf) => {
+                    col_sel = col_sel.min(rf.estimated_selectivity.clamp(1e-9, 1.0));
+                }
+                _ => {
+                    col_sel = col_sel.min(0.25);
                 }
             }
         }
-        combined_sel *= col_sel;
     }
-    combined_sel * (stripe_rows as f64)
+    col_sel
 }
 
 impl GooseTableSource {
     /// Loads any uncached `Paged` column metadata for `col_indices` into `shared` using a single
     /// coalesced range read, returning shared handles for all requested paged columns.
+    #[cfg(test)]
     pub(in crate::goose_db) fn load_shared_v2_col_metas(
         &self,
         shared: &SharedStripeMeta,
         col_indices: &[usize],
+        columns: &[ColumnChunkMeta],
+        schema: &Schema,
+        prefetch_data: bool,
+        prefetched: Option<&HashMap<usize, ColumnChunkSlice>>,
+    ) -> Result<Vec<(usize, Arc<SharedColMeta>)>, IoError> {
+        let identity: Vec<usize> = (0..columns.len()).collect();
+        self.load_shared_v2_col_metas_mapped(
+            shared,
+            col_indices,
+            &identity,
+            columns,
+            schema,
+            prefetch_data,
+            prefetched,
+        )
+    }
+
+    /// Loads any uncached `Paged` column metadata for `col_indices` into `shared`, mapping
+    /// `local_col -> needed_cols[local_col]` when consulting cross-stripe `prefetched` chunks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Maps local morsel column slots to physical stripe column indices for prefetched chunks"
+    )]
+    pub(in crate::goose_db) fn load_shared_v2_col_metas_mapped(
+        &self,
+        shared: &SharedStripeMeta,
+        col_indices: &[usize],
+        needed_cols: &[usize],
         columns: &[ColumnChunkMeta],
         schema: &Schema,
         prefetch_data: bool,
@@ -222,7 +244,8 @@ impl GooseTableSource {
 
             for &i in &missing {
                 let p = &columns[i].paged;
-                if let Some(pre_slice) = prefetched.and_then(|m| m.get(&i)) {
+                let orig_col = needed_cols[i];
+                if let Some(pre_slice) = prefetched.and_then(|m| m.get(&orig_col)) {
                     let (_data, idx, dict, fsst, zdict) =
                         slice_coalesced_paged_col(p, pre_slice.data())?;
                     // Do not pin `PrefetchedBytes` inside `SharedColMeta`; each morsel slices

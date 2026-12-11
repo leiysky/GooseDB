@@ -540,7 +540,72 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
             }
         }
     }
-    let (source_profile, mut out_batches, agg_exec) = if let Some(plan) = streaming_distinct {
+
+    let mut pushed_partial_passthru = false;
+    if steps.is_empty()
+        && !use_raw_spill
+        && streaming_distinct.is_none()
+        && final_filter.is_none()
+        && !agg_exec_inner.positional_groups
+        && req.default_groups.is_empty()
+        && deferred_fd.is_none()
+        && dictionaries.is_empty()
+        && !nonowner_global
+    {
+        if let Some((scan_aggs, partial_schema)) =
+            compile_pushed_scan_aggregates(&agg_exec_inner, &eff_input_schema)
+        {
+            if let PipelineSource::Table {
+                morsels: goose_vector::ScanMorsels::Fixed(ref mut morsels),
+                ref mut output_schema,
+                ..
+            } = source
+            {
+                if !morsels.is_empty() {
+                    let upgraded: Option<Vec<_>> = morsels
+                        .iter()
+                        .map(|m| m.with_pushed_aggregates(&scan_aggs, Arc::clone(&partial_schema)))
+                        .collect();
+                    if let Some(new_morsels) = upgraded {
+                        *morsels = new_morsels;
+                        *output_schema = Arc::clone(&partial_schema);
+                        if agg_exec_inner.mode == HashAggMode::Single {
+                            agg_exec_inner = HashAggExec::new(
+                                Vec::new(),
+                                req.aggr_exprs,
+                                &partial_schema,
+                                HashAggMode::Final,
+                                Arc::clone(&agg_exec_inner.output_schema),
+                                ctx.config.aggregate_partitions(),
+                                Arc::clone(&metrics),
+                            )?
+                            .with_memory_pool(ctx.memory_pool.as_ref());
+                        } else {
+                            pushed_partial_passthru = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !pushed_partial_passthru
+        && steps.is_empty()
+        && !use_raw_spill
+        && streaming_distinct.is_none()
+        && !agg_exec_inner.positional_groups
+    {
+        try_enable_narrow_decimal_scan(&mut source, &agg_exec_inner, &eff_input_schema);
+    }
+
+    let (source_profile, mut out_batches, agg_exec) = if pushed_partial_passthru {
+        let collected =
+            run_decomposed_pipeline(source, Vec::new(), false, PipelineSinkKind::Collect, ctx)?;
+        let GlobalSinkResult::Batches(batches) = collected.sink_result else {
+            unreachable!()
+        };
+        (collected.profile, batches, Arc::new(agg_exec_inner))
+    } else if let Some(plan) = streaming_distinct {
         execute_streaming_distinct_grouping(
             plan,
             source,
@@ -674,4 +739,308 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         *sink_dicts = dictionaries;
     }
     Ok(GroupingOutput::Complete(out_batches, profile))
+}
+
+fn try_enable_narrow_decimal_scan(
+    source: &mut PipelineSource<'_>,
+    agg_exec: &HashAggExec,
+    input_schema: &Schema,
+) {
+    let PipelineSource::Table {
+        morsels: goose_vector::ScanMorsels::Fixed(ref mut morsels),
+        ..
+    } = source
+    else {
+        return;
+    };
+    if morsels.is_empty() {
+        return;
+    }
+    let mut group_keys = std::collections::HashSet::new();
+    for g in &agg_exec.group_exprs {
+        g.referenced_keys_in(input_schema, &mut group_keys);
+    }
+    let mut group_slots = vec![false; input_schema.len()];
+    for key in group_keys {
+        if let Some(slot) = input_schema.index_of_key(&key) {
+            group_slots[slot] = true;
+        }
+    }
+    let narrow_slots: Vec<usize> = (0..input_schema.len())
+        .filter(|&slot| {
+            !group_slots[slot]
+                && matches!(
+                    input_schema.field(slot).data_type,
+                    goose_ir::DataType::Decimal(1..=18, _)
+                )
+        })
+        .collect();
+    if narrow_slots.is_empty() {
+        return;
+    }
+    for morsel in morsels.iter_mut() {
+        if let Some(upgraded) = morsel.with_narrow_decimal_outputs(&narrow_slots) {
+            *morsel = upgraded;
+        }
+    }
+}
+
+fn compile_pushed_scan_aggregates(
+    agg_exec: &HashAggExec,
+    input_schema: &Schema,
+) -> Option<(Vec<goose_vector::ScanAggSpec>, Arc<Schema>)> {
+    use goose_ir::AggFunc;
+    use goose_ir::BinaryOp;
+    use goose_ir::DataType;
+    use goose_ir::Expr;
+    use goose_vector::ScanAggAdjOp;
+    use goose_vector::ScanAggOp;
+    use goose_vector::ScanAggSpec;
+    use goose_vector::ScanAggStateKind;
+
+    if !agg_exec.group_exprs.is_empty()
+        || agg_exec.agg_specs.is_empty()
+        || !matches!(agg_exec.mode, HashAggMode::Single | HashAggMode::Partial)
+    {
+        return None;
+    }
+
+    let parse_adj = |expr: &Expr| -> Option<(usize, i8, ScanAggAdjOp, i64)> {
+        let Expr::BinaryExpr {
+            left,
+            op: op @ (BinaryOp::Add | BinaryOp::Sub),
+            right,
+            data_type: DataType::Decimal(ip @ 1..=19, is),
+        } = expr
+        else {
+            return None;
+        };
+        if !(0..=(*ip as i8)).contains(is) {
+            return None;
+        }
+        let (slot, lit, adj_op) = match (left.as_ref(), right.as_ref()) {
+            (Expr::Literal(k), col_e) => (
+                bare_column_index(col_e, input_schema)?,
+                k,
+                if *op == BinaryOp::Add {
+                    ScanAggAdjOp::Add
+                } else {
+                    ScanAggAdjOp::ConstSub
+                },
+            ),
+            (col_e, Expr::Literal(k)) => (
+                bare_column_index(col_e, input_schema)?,
+                k,
+                if *op == BinaryOp::Add {
+                    ScanAggAdjOp::Add
+                } else {
+                    ScanAggAdjOp::SubConst
+                },
+            ),
+            _ => return None,
+        };
+        let DataType::Decimal(1..=18, col_s) = input_schema.field(slot).data_type else {
+            return None;
+        };
+        if col_s != *is {
+            return None;
+        }
+        let (k_coeff, ks) = goose_ir::decimal::coefficient(lit)?;
+        if ks < 0 || ks > *is {
+            return None;
+        }
+        let k_scaled = goose_ir::decimal::rescale(k_coeff, ks, *is).ok()?;
+        let k_i64 = i64::try_from(k_scaled).ok()?;
+        let max_k = 10u64.pow(u32::from((*ip).min(18)));
+        if k_i64.unsigned_abs() >= max_k {
+            return None;
+        }
+        Some((slot, *is, adj_op, k_i64))
+    };
+
+    let mut specs = Vec::with_capacity(agg_exec.agg_specs.len());
+    let mut partial_fields = Vec::new();
+    for (idx, spec) in agg_exec.agg_specs.iter().enumerate() {
+        if spec.distinct
+            || !spec.order_by.is_empty()
+            || spec.filter_expr.is_some()
+            || spec.extra_arg.is_some()
+            || spec.conditional().is_some()
+        {
+            return None;
+        }
+        let p_fields = spec.partial_fields(idx);
+        let (op, state_kind) = match spec.func {
+            AggFunc::Count => {
+                if p_fields.len() != 1 || p_fields[0].data_type != DataType::Int64 {
+                    return None;
+                }
+                let op = match &spec.arg_expr {
+                    None => ScanAggOp::CountStar,
+                    Some(expr) => ScanAggOp::CountCol {
+                        output_slot: bare_column_index(expr, input_schema)?,
+                    },
+                };
+                (op, ScanAggStateKind::CountI64)
+            }
+            AggFunc::Min | AggFunc::Max => {
+                if spec.input_type != spec.output_type
+                    || p_fields.len() != 1
+                    || !matches!(
+                        spec.input_type,
+                        DataType::Int8
+                            | DataType::Int16
+                            | DataType::Int32
+                            | DataType::Int64
+                            | DataType::UInt8
+                            | DataType::UInt16
+                            | DataType::UInt32
+                            | DataType::UInt64
+                            | DataType::Date32
+                            | DataType::TimestampMicros
+                            | DataType::Decimal(1..=18, _)
+                    )
+                {
+                    return None;
+                }
+                let slot = bare_column_index(spec.arg_expr.as_ref()?, input_schema)?;
+                if input_schema.field(slot).data_type != spec.input_type {
+                    return None;
+                }
+                let op = if spec.func == AggFunc::Min {
+                    ScanAggOp::MinCol { output_slot: slot }
+                } else {
+                    ScanAggOp::MaxCol { output_slot: slot }
+                };
+                (
+                    op,
+                    ScanAggStateKind::MinMaxScalar {
+                        output_type: spec.output_type.clone(),
+                    },
+                )
+            }
+            AggFunc::Sum => {
+                let state_kind = match p_fields.as_slice() {
+                    [f0, f1]
+                        if f0.data_type == DataType::Int64 && f1.data_type == DataType::Int64 =>
+                    {
+                        ScanAggStateKind::SignedIntSum2
+                    }
+                    [f0, f1, f2]
+                        if f0.data_type == DataType::Int64
+                            && matches!(f1.data_type, DataType::Decimal(38, _))
+                            && f2.data_type == DataType::Decimal(38, 0) =>
+                    {
+                        let DataType::Decimal(38, scale) = f1.data_type else {
+                            return None;
+                        };
+                        ScanAggStateKind::WideDecimalSum3 { scale }
+                    }
+                    [f0] if matches!(f0.data_type, DataType::Decimal(..)) => {
+                        let DataType::Decimal(precision, scale) = f0.data_type else {
+                            return None;
+                        };
+                        ScanAggStateKind::DecimalSum1 { precision, scale }
+                    }
+                    _ => return None,
+                };
+                let arg = spec.arg_expr.as_ref()?;
+                let op = if let Some(slot) = bare_column_index(arg, input_schema) {
+                    let col_dt = &input_schema.field(slot).data_type;
+                    if *col_dt != spec.input_type {
+                        return None;
+                    }
+                    match (col_dt, &state_kind) {
+                        (
+                            DataType::Int8
+                            | DataType::Int16
+                            | DataType::Int32
+                            | DataType::Int64
+                            | DataType::UInt8
+                            | DataType::UInt16
+                            | DataType::UInt32,
+                            ScanAggStateKind::SignedIntSum2,
+                        ) => ScanAggOp::SumCol { output_slot: slot },
+                        (
+                            DataType::Decimal(1..=18, s1),
+                            ScanAggStateKind::DecimalSum1 { scale: s2, .. }
+                            | ScanAggStateKind::WideDecimalSum3 { scale: s2 },
+                        ) if s1 == s2 => ScanAggOp::SumCol { output_slot: slot },
+                        _ => return None,
+                    }
+                } else if let Expr::BinaryExpr {
+                    left,
+                    op: BinaryOp::Mul,
+                    right,
+                    data_type: DataType::Decimal(_, prod_scale),
+                } = arg
+                {
+                    let out_scale = match &state_kind {
+                        ScanAggStateKind::DecimalSum1 { scale, .. }
+                        | ScanAggStateKind::WideDecimalSum3 { scale } => *scale,
+                        _ => return None,
+                    };
+                    if out_scale != *prod_scale {
+                        return None;
+                    }
+                    if let (Some(ls), Some(rs)) = (
+                        bare_column_index(left, input_schema),
+                        bare_column_index(right, input_schema),
+                    ) {
+                        let (DataType::Decimal(1..=18, s1), DataType::Decimal(1..=18, s2)) = (
+                            &input_schema.field(ls).data_type,
+                            &input_schema.field(rs).data_type,
+                        ) else {
+                            return None;
+                        };
+                        if i16::from(*s1) + i16::from(*s2) != i16::from(*prod_scale) {
+                            return None;
+                        }
+                        ScanAggOp::SumAdjustedProduct {
+                            left_slot: ls,
+                            right_slot: rs,
+                            right_adj: None,
+                        }
+                    } else if let (Some(ls), Some((rs, s2, adj_op, k_i64))) =
+                        (bare_column_index(left, input_schema), parse_adj(right))
+                    {
+                        let DataType::Decimal(1..=18, s1) = input_schema.field(ls).data_type else {
+                            return None;
+                        };
+                        if i16::from(s1) + i16::from(s2) != i16::from(*prod_scale) {
+                            return None;
+                        }
+                        ScanAggOp::SumAdjustedProduct {
+                            left_slot: ls,
+                            right_slot: rs,
+                            right_adj: Some((adj_op, k_i64)),
+                        }
+                    } else if let (Some((rs, s2, adj_op, k_i64)), Some(ls)) =
+                        (parse_adj(left), bare_column_index(right, input_schema))
+                    {
+                        let DataType::Decimal(1..=18, s1) = input_schema.field(ls).data_type else {
+                            return None;
+                        };
+                        if i16::from(s1) + i16::from(s2) != i16::from(*prod_scale) {
+                            return None;
+                        }
+                        ScanAggOp::SumAdjustedProduct {
+                            left_slot: ls,
+                            right_slot: rs,
+                            right_adj: Some((adj_op, k_i64)),
+                        }
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                };
+                (op, state_kind)
+            }
+            _ => return None,
+        };
+        partial_fields.extend(p_fields);
+        specs.push(ScanAggSpec { op, state_kind });
+    }
+    Some((specs, Arc::new(Schema::new(partial_fields))))
 }

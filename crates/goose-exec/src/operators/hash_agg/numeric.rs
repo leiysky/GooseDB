@@ -228,12 +228,12 @@ impl WideDecimal {
 pub(super) const SMALL_DECIMAL_GROUPS: usize = 16;
 pub(super) type DecimalGroupCounts = [u64; SMALL_DECIMAL_GROUPS];
 
-fn update_small_decimal_groups<T: Copy + Default>(
+fn update_small_decimal_groups<T: Copy + Default, V: Copy>(
     totals: &mut [WideDecimal],
     counts: &mut [u64],
-    values: &[i128],
+    values: &[V],
     rows: impl Iterator<Item = (usize, usize)>,
-    add: impl Fn(&mut T, i128),
+    add: impl Fn(&mut T, V),
     merge: impl Fn(&mut WideDecimal, T),
 ) {
     const LANES: usize = 4;
@@ -260,6 +260,36 @@ fn add_sum(sum: &mut i128, flags: &mut u8, value: i128) {
     let (next, wrapped) = sum.overflowing_add(value);
     *sum = next;
     *flags |= SUM_VALID | if wrapped { SUM_OVERFLOW } else { 0 };
+}
+
+/// Upper bound on the magnitude of every 64-bit coefficient.
+fn narrow_magnitude_bound(values: &[i64]) -> u128 {
+    u128::from(values.iter().fold(0u64, |max, v| max.max(v.unsigned_abs())))
+}
+
+/// Visit every non-NULL selected row of `gids` in order, adding its coefficient
+/// to a staged per-group sum. Returns whether any prefix of a group wrapped.
+fn stage_decimal_pair(
+    next: &mut [i128; SMALL_DECIMAL_GROUPS],
+    seen: &mut [u64; SMALL_DECIMAL_GROUPS],
+    gids: &[u32],
+    rows: &[usize],
+    nulls: Option<&Bitmap>,
+    value: impl Fn(usize) -> i128,
+) -> bool {
+    let mut wrapped = false;
+    for (i, &group) in gids.iter().enumerate() {
+        let row = if rows.is_empty() { i } else { rows[i] };
+        if nulls.is_some_and(|mask| !mask.is_set(row)) {
+            continue;
+        }
+        let g = group as usize;
+        let (total, overflow) = next[g].overflowing_add(value(row));
+        next[g] = total;
+        wrapped |= overflow;
+        seen[g] += 1;
+    }
+    wrapped
 }
 
 fn add_extreme(dst: &mut i128, valid: &mut u8, min: bool, value: i128) {
@@ -582,8 +612,16 @@ impl NumericAcc {
             (Self::DecimalSum { sums, flags }, ScalarValue::Decimal128(v, ..)) => {
                 add_sum(&mut sums[gid], &mut flags[gid], *v);
             }
+            // A 64-bit physical decimal carries its scale in the schema.
+            (Self::DecimalSum { sums, flags }, ScalarValue::Int64(v)) => {
+                add_sum(&mut sums[gid], &mut flags[gid], i128::from(*v));
+            }
             (Self::DecimalLimbs { totals, counts, .. }, ScalarValue::Decimal128(v, ..)) => {
                 totals[gid].add(*v);
+                counts[gid] += 1;
+            }
+            (Self::DecimalLimbs { totals, counts, .. }, ScalarValue::Int64(v)) => {
+                totals[gid].add(i128::from(*v));
                 counts[gid] += 1;
             }
             (Self::IntAvg { sums, counts }, v) => {
@@ -594,6 +632,9 @@ impl NumericAcc {
             }
             (Self::DecimalExtremum { values, valid, min }, ScalarValue::Decimal128(v, ..)) => {
                 add_extreme(&mut values[gid], &mut valid[gid], *min, *v)
+            }
+            (Self::DecimalExtremum { values, valid, min }, ScalarValue::Int64(v)) => {
+                add_extreme(&mut values[gid], &mut valid[gid], *min, i128::from(*v))
             }
             (Self::Stddev { counts, means, m2s }, v) => {
                 if let Ok(ScalarValue::Float64(x)) = v.cast_to(&DataType::Float64) {
@@ -644,6 +685,13 @@ impl NumericAcc {
                 }
             });
         }
+        if let FlatVector::Int64 {
+            values,
+            nulls: None,
+        } = flat
+        {
+            return self.update_dense_narrow_decimal(&values[..len]);
+        }
         let FlatVector::Decimal128 {
             values,
             nulls: None,
@@ -673,6 +721,39 @@ impl NumericAcc {
                     }
                     totals[0] = total;
                 }
+                counts[0] += input.len() as u64;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Fold 64-bit decimal coefficients into the single group. Fewer than 2^64
+    /// such values always sum exactly in `i128`.
+    fn update_dense_narrow_decimal(&mut self, input: &[i64]) -> bool {
+        let partial = || input.iter().map(|&v| i128::from(v)).sum::<i128>();
+        match self {
+            Self::DecimalSum { sums, flags } => {
+                // Every prefix stays within `n * 2^63` of the prior sum. When that
+                // cannot wrap, adding the exact batch total records the same state.
+                let swing = (input.len() as u128) << 63;
+                if sums[0].unsigned_abs().saturating_add(swing) <= i128::MAX as u128 {
+                    sums[0] += partial();
+                    if !input.is_empty() {
+                        flags[0] |= SUM_VALID;
+                    }
+                } else {
+                    let mut total = sums[0];
+                    let mut state = flags[0];
+                    for &value in input {
+                        add_sum(&mut total, &mut state, i128::from(value));
+                    }
+                    sums[0] = total;
+                    flags[0] = state;
+                }
+            }
+            Self::DecimalLimbs { totals, counts, .. } => {
+                totals[0].add(partial());
                 counts[0] += input.len() as u64;
             }
             _ => return false,
@@ -752,8 +833,7 @@ impl NumericAcc {
                 counts,
                 ..
             },
-            FlatVector::Decimal128 { values, nulls, .. },
-        ) = (self, avg, flat)
+        ) = (self, avg)
         else {
             return None;
         };
@@ -763,18 +843,19 @@ impl NumericAcc {
         let mut next = [0i128; SMALL_DECIMAL_GROUPS];
         next[..sums.len()].copy_from_slice(sums);
         let mut seen = [0u64; SMALL_DECIMAL_GROUPS];
-        let mut wrapped = false;
-        for (i, &group) in gids.iter().enumerate() {
-            let row = if rows.is_empty() { i } else { rows[i] };
-            if nulls.as_ref().is_some_and(|mask| !mask.is_set(row)) {
-                continue;
+        let wrapped = match flat {
+            FlatVector::Decimal128 { values, nulls, .. } => {
+                stage_decimal_pair(&mut next, &mut seen, gids, rows, nulls.as_ref(), |row| {
+                    values[row]
+                })
             }
-            let g = group as usize;
-            let (total, overflow) = next[g].overflowing_add(values[row]);
-            next[g] = total;
-            wrapped |= overflow;
-            seen[g] += 1;
-        }
+            FlatVector::Int64 { values, nulls } => {
+                stage_decimal_pair(&mut next, &mut seen, gids, rows, nulls.as_ref(), |row| {
+                    i128::from(values[row])
+                })
+            }
+            _ => return None,
+        };
         if wrapped {
             return None;
         }
@@ -822,6 +903,59 @@ impl NumericAcc {
                     }
                     sums[group] = total;
                     flags[group] = state;
+                }
+            }
+            (Self::DecimalSum { sums, flags }, FlatVector::Int64 { values, .. }) => {
+                let mut rows = rows.peekable();
+                while let Some((group, row)) = rows.next() {
+                    let mut total = sums[group];
+                    let mut state = flags[group];
+                    add_sum(&mut total, &mut state, i128::from(values[row]));
+                    while let Some((_, row)) = rows.next_if(|&(next, _)| next == group) {
+                        add_sum(&mut total, &mut state, i128::from(values[row]));
+                    }
+                    sums[group] = total;
+                    flags[group] = state;
+                }
+            }
+            (Self::DecimalLimbs { totals, counts, .. }, FlatVector::Int64 { values, .. }) => {
+                if totals.len() <= SMALL_DECIMAL_GROUPS && input_rows >= 512 {
+                    let bound = max_rows.map_or(u128::MAX, |n| {
+                        narrow_magnitude_bound(values).saturating_mul(n as u128)
+                    });
+                    if bound <= i64::MAX as u128 {
+                        update_small_decimal_groups(
+                            totals,
+                            counts,
+                            values.as_slice(),
+                            rows,
+                            |s: &mut i64, v: i64| *s += v,
+                            |dest, v| dest.add(i128::from(v)),
+                        );
+                    } else if bound <= i128::MAX as u128 {
+                        update_small_decimal_groups(
+                            totals,
+                            counts,
+                            values.as_slice(),
+                            rows,
+                            |s: &mut i128, v: i64| *s += i128::from(v),
+                            WideDecimal::add,
+                        );
+                    } else {
+                        update_small_decimal_groups(
+                            totals,
+                            counts,
+                            values.as_slice(),
+                            rows,
+                            |s: &mut WideDecimal, v: i64| s.add(i128::from(v)),
+                            WideDecimal::merge,
+                        );
+                    }
+                    return;
+                }
+                for (g, r) in rows {
+                    totals[g].add(i128::from(values[r]));
+                    counts[g] += 1;
                 }
             }
             (Self::DecimalLimbs { totals, counts, .. }, FlatVector::Decimal128 { values, .. }) => {
@@ -886,6 +1020,14 @@ impl NumericAcc {
             ) => {
                 for (g, r) in rows {
                     add_extreme(&mut values[g], &mut valid[g], *min, input[r]);
+                }
+            }
+            (
+                Self::DecimalExtremum { values, valid, min },
+                FlatVector::Int64 { values: input, .. },
+            ) => {
+                for (g, r) in rows {
+                    add_extreme(&mut values[g], &mut valid[g], *min, i128::from(input[r]));
                 }
             }
             (Self::Stddev { counts, means, m2s }, input) => {
@@ -2466,5 +2608,184 @@ mod tests {
             wide_partial[2].as_ref(),
             Vector::Flat(FlatVector::Decimal128 { .. })
         ));
+    }
+
+    fn decimal_accumulators(groups: usize) -> Vec<NumericAcc> {
+        vec![
+            NumericAcc::DecimalSum {
+                sums: vec![0; groups],
+                flags: vec![0; groups],
+            },
+            NumericAcc::DecimalLimbs {
+                sum: true,
+                totals: vec![WideDecimal::default(); groups],
+                counts: vec![0; groups],
+                scale: 2,
+            },
+            NumericAcc::DecimalLimbs {
+                sum: false,
+                totals: vec![WideDecimal::default(); groups],
+                counts: vec![0; groups],
+                scale: 2,
+            },
+            NumericAcc::DecimalExtremum {
+                values: vec![0; groups],
+                valid: vec![0; groups],
+                min: true,
+            },
+            NumericAcc::DecimalExtremum {
+                values: vec![0; groups],
+                valid: vec![0; groups],
+                min: false,
+            },
+        ]
+    }
+
+    fn decimal_state(acc: &NumericAcc) -> Vec<(i128, i128, u64)> {
+        match acc {
+            NumericAcc::DecimalSum { sums, flags } => sums
+                .iter()
+                .zip(flags)
+                .map(|(&s, &f)| (s, 0, u64::from(f)))
+                .collect(),
+            NumericAcc::DecimalLimbs { totals, counts, .. } => totals
+                .iter()
+                .zip(counts)
+                .map(|(t, &c)| {
+                    let (low, high) = t.parts();
+                    (low, high, c)
+                })
+                .collect(),
+            NumericAcc::DecimalExtremum { values, valid, .. } => values
+                .iter()
+                .zip(valid)
+                .map(|(&v, &f)| (v, 0, u64::from(f)))
+                .collect(),
+            _ => unreachable!("decimal accumulator"),
+        }
+    }
+
+    fn narrow_and_wide(raw: &[i64], nulls: Option<Bitmap>) -> (FlatVector, FlatVector) {
+        let wide: Vec<i128> = raw.iter().map(|&v| i128::from(v)).collect();
+        (
+            FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(raw),
+                nulls: nulls.clone(),
+            },
+            FlatVector::Decimal128 {
+                values: AlignedBuffer::from_slice(&wide),
+                precision: 18,
+                scale: 2,
+                nulls,
+            },
+        )
+    }
+
+    #[test]
+    fn narrow_decimal_coefficients_match_decimal128_bit_for_bit() {
+        let n = 600usize;
+        let small: Vec<i64> = (0..n).map(|i| (i as i64 - 300) * 1_234_567).collect();
+        let large: Vec<i64> = (0..n)
+            .map(|i| match i % 5 {
+                0 => i64::MAX - i as i64,
+                1 => i64::MIN + i as i64,
+                _ => (i as i64 - 300) * 987_654_321_987,
+            })
+            .collect();
+        let valid: Vec<bool> = (0..n).map(|i| i % 13 != 5).collect();
+        for raw in [&small, &large] {
+            for nulls in [None, Some(Bitmap::from_bools(&valid))] {
+                let (narrow, wide) = narrow_and_wide(raw, nulls.clone());
+                // Small-group lanes, wide group counts, a few rows, and selected rows.
+                let shapes: Vec<(usize, Vec<(usize, usize)>)> = vec![
+                    (4, (0..n).map(|r| (r % 4, r)).collect()),
+                    (20, (0..n).map(|r| (r % 20, r)).collect()),
+                    (3, (0..40).map(|r| (r / 14, r)).collect()),
+                    (
+                        2,
+                        (0..n).filter(|r| r % 3 != 0).map(|r| (r % 2, r)).collect(),
+                    ),
+                ];
+                for (groups, rows) in &shapes {
+                    let mut narrow_accs = decimal_accumulators(*groups);
+                    let mut wide_accs = decimal_accumulators(*groups);
+                    for (a, b) in narrow_accs.iter_mut().zip(&mut wide_accs) {
+                        a.update(&narrow, rows.iter().copied());
+                        b.update(&wide, rows.iter().copied());
+                        assert_eq!(decimal_state(a), decimal_state(b));
+                    }
+                }
+                // Scalars of either physical width update the same state.
+                let mut narrow_accs = decimal_accumulators(1);
+                let mut wide_accs = decimal_accumulators(1);
+                for (a, b) in narrow_accs.iter_mut().zip(&mut wide_accs) {
+                    for &v in raw.iter().take(7) {
+                        a.add_scalar(0, &ScalarValue::Int64(v));
+                        b.add_scalar(0, &ScalarValue::Decimal128(i128::from(v), 18, 2));
+                    }
+                    assert_eq!(decimal_state(a), decimal_state(b));
+                }
+            }
+            // Dense single-group folds, including a prior sum that a prefix wraps.
+            let (narrow, wide) = narrow_and_wide(raw, None);
+            for start in [0, i128::MAX - 10, i128::MIN + 10] {
+                for len in [0, 1, 33, n] {
+                    let mut narrow_accs = decimal_accumulators(1);
+                    let mut wide_accs = decimal_accumulators(1);
+                    for (a, b) in narrow_accs.iter_mut().zip(&mut wide_accs).take(3) {
+                        a.add_scalar(0, &ScalarValue::Decimal128(start, 38, 2));
+                        b.add_scalar(0, &ScalarValue::Decimal128(start, 38, 2));
+                        assert!(a.update_dense_decimal(&narrow, len));
+                        assert!(b.update_dense_decimal(&wide, len));
+                        assert_eq!(
+                            decimal_state(a),
+                            decimal_state(b),
+                            "start {start} len {len}"
+                        );
+                    }
+                }
+            }
+        }
+        let (narrow_nulls, _) = narrow_and_wide(&small, Some(Bitmap::from_bools(&valid)));
+        let mut sum = decimal_accumulators(1).remove(0);
+        assert!(!sum.update_dense_decimal(&narrow_nulls, n));
+    }
+
+    #[test]
+    fn narrow_decimal_pair_matches_decimal128_and_leaves_state_on_wrap() {
+        let n = 520usize;
+        let raw: Vec<i64> = (0..n).map(|i| (i as i64 - 200) * 7_654_321).collect();
+        let gids: Vec<u32> = (0..n).map(|i| (i % 3) as u32).collect();
+        let selected: Vec<usize> = (0..n).filter(|r| r % 4 != 1).collect();
+        let selected_gids: Vec<u32> = selected.iter().map(|&r| (r % 3) as u32).collect();
+        let valid: Vec<bool> = (0..n).map(|i| i % 11 != 2).collect();
+        for nulls in [None, Some(Bitmap::from_bools(&valid))] {
+            let (narrow, wide) = narrow_and_wide(&raw, nulls);
+            for (gids, rows) in [(&gids, &[][..]), (&selected_gids, &selected[..])] {
+                let mut states = Vec::new();
+                for flat in [&narrow, &wide] {
+                    let mut accs = decimal_accumulators(3);
+                    let mut avg = accs.remove(2);
+                    let mut sum = accs.remove(0);
+                    let seen = sum
+                        .update_decimal_pair(&mut avg, flat, gids, rows)
+                        .expect("no prefix wraps");
+                    states.push((seen, decimal_state(&sum), decimal_state(&avg)));
+                }
+                assert_eq!(states[0], states[1]);
+            }
+        }
+        // A wrapping prefix leaves both accumulators for replay.
+        let (narrow, _) = narrow_and_wide(&[i64::MAX, i64::MAX], None);
+        let mut sum = NumericAcc::DecimalSum {
+            sums: vec![i128::MAX - 1],
+            flags: vec![SUM_VALID],
+        };
+        let mut avg = decimal_accumulators(1).remove(2);
+        assert!(sum
+            .update_decimal_pair(&mut avg, &narrow, &[0, 0], &[])
+            .is_none());
+        assert_eq!(decimal_state(&sum), vec![(i128::MAX - 1, 0, 1)]);
+        assert_eq!(decimal_state(&avg), vec![(0, 0, 0)]);
     }
 }
