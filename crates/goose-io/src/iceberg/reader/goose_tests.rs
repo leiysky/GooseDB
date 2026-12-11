@@ -438,15 +438,10 @@ fn position_deletes_apply_inside_goose_stripes() {
 
 /// Renaming a column and adding one with an `initial-default` resolve `.goose` columns by
 /// their stored Iceberg field IDs.
-#[test]
-fn renamed_and_added_columns_resolve_by_goose_field_id() {
-    let dir = temp_table("evolve");
-    let schema = Schema::new(schema().fields[..2].to_vec());
-    let create = iceberg_config(&dir, SinkWriteMode::Overwrite)
-        .with_iceberg_data_format(IcebergDataFormat::Goose);
-    sink_write(&dir, create, &schema, &[batch(&schema, 0..50)]);
-
-    let (version, _, mut meta) = crate::iceberg::writer::load_existing_metadata_version(&dir)
+/// Renames `name` to `full_name` and moves it before `id`, then adds `extra` with initial
+/// default 7, so every existing `.goose` file is read through an adapted split.
+fn evolve_with_renamed_and_added_columns(dir: &Path) {
+    let (version, _, mut meta) = crate::iceberg::writer::load_existing_metadata_version(dir)
         .unwrap()
         .unwrap();
     let mut evolved = meta.current_schema().unwrap().clone();
@@ -473,6 +468,17 @@ fn renamed_and_added_columns_resolve_by_goose_field_id() {
         None,
     )
     .unwrap();
+}
+
+#[test]
+fn renamed_and_added_columns_resolve_by_goose_field_id() {
+    let dir = temp_table("evolve");
+    let schema = Schema::new(schema().fields[..2].to_vec());
+    let create = iceberg_config(&dir, SinkWriteMode::Overwrite)
+        .with_iceberg_data_format(IcebergDataFormat::Goose);
+    sink_write(&dir, create, &schema, &[batch(&schema, 0..50)]);
+
+    evolve_with_renamed_and_added_columns(&dir);
 
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
     let names: Vec<_> = src.schema().fields.iter().map(|f| f.name.clone()).collect();
@@ -1141,5 +1147,227 @@ fn iceberg_scan_input_bytes_follow_projection_and_pruning() {
         .estimated_scan_input_bytes(Some(&[0]), &[col("region").eq(lit("eu"))])
         .unwrap();
     assert!(0 < eu && eu < ids, "{eu} of {ids}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Reads each split through `prefetcher` as a scan driver does: prefetch, then a cursor when
+/// the prefetcher opens one, else a stream. Returns the sorted values of column `id_col`.
+fn prefetched_ids(
+    src: &IcebergTableSource,
+    prefetcher: &mut dyn goose_vector::LocalScanPrefetcher,
+    morsels: &[IoMorsel],
+    id_col: usize,
+) -> Vec<i64> {
+    let mut batches = Vec::new();
+    for morsel in morsels {
+        let mut handle = prefetcher.prefetch(morsel, usize::MAX);
+        match prefetcher
+            .open_morsel_cursor(src, morsel, &mut handle, 1024, usize::MAX)
+            .unwrap()
+        {
+            Some(mut cursor) => loop {
+                match cursor.poll_next_batch().unwrap() {
+                    MorselPoll::Batch(batch) => batches.push(batch.compact()),
+                    MorselPoll::PendingIo { .. } => panic!("local Goose cursor waited for I/O"),
+                    MorselPoll::Done => break,
+                }
+            },
+            None => prefetcher
+                .read_morsel_streaming(src, morsel, handle, 1024, usize::MAX, &mut |batch| {
+                    batches.push(batch.compact());
+                    Ok(true)
+                })
+                .unwrap(),
+        }
+    }
+    let mut ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows).map(|r| match batch.columns[id_col].get_scalar(r) {
+                ScalarValue::Int64(v) => v,
+                other => panic!("unexpected {other:?}"),
+            })
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Whether this host grants `io_uring` rings in buffered mode.
+fn buffered_uring_available() -> bool {
+    crate::uring::PooledUring::acquire_with_mode_and_cache(
+        crate::uring::LocalIoMode::UringBuffered,
+        None,
+    )
+    .is_some()
+}
+
+/// A local table of `.goose` and Parquet files hands each scan driver an `io_uring`
+/// prefetcher. It reads direct and adapted `.goose` splits through the ring and leaves
+/// Parquet splits to the table source, returning every row once.
+#[test]
+fn local_goose_files_scan_through_driver_uring_prefetchers() {
+    let context = goose_ir::GlobalContext::builder_from_host()
+        .env("GOOSE_LOCAL_IO", "uring_buffered")
+        .build();
+    let _guard = context.enter();
+    let uring = buffered_uring_available();
+
+    let dir = temp_table("uring");
+    let schema = Schema::new(schema().fields[..2].to_vec());
+    IcebergTableWriter::write_table_v3(&dir, &schema, &[batch(&schema, 0..100)], None, 64, &[])
+        .unwrap();
+    for start in [100, 3000] {
+        let append = iceberg_config(&dir, SinkWriteMode::Append)
+            .with_iceberg_data_format(IcebergDataFormat::Goose);
+        sink_write(
+            &dir,
+            append,
+            &schema,
+            &[batch(&schema, start..start + 2900)],
+        );
+    }
+    let expected: Vec<i64> = (0..100).chain(100..3000).chain(3000..5900).collect();
+
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    assert!(
+        src.create_local_prefetchers(2).is_empty(),
+        "no `.goose` file is open before planning"
+    );
+    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    assert!(morsels
+        .iter()
+        .any(|m| m.downcast_custom::<IcebergGooseMorsel>().is_some()));
+    let mut prefetchers = src.create_local_prefetchers(2);
+    assert_eq!(prefetchers.len(), if uring { 2 } else { 0 });
+    if let Some(prefetcher) = prefetchers.first_mut() {
+        assert_eq!(
+            prefetched_ids(&src, prefetcher.as_mut(), &morsels, 0),
+            expected
+        );
+    }
+
+    // Renamed and added columns adapt every `.goose` split; `id` is now the second column.
+    evolve_with_renamed_and_added_columns(&dir);
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    assert!(morsels.iter().any(|m| m
+        .downcast_custom::<IcebergGooseMorsel>()
+        .is_some_and(|g| g.adapt.is_some())));
+    let mut prefetchers = src.create_local_prefetchers(1);
+    assert_eq!(prefetchers.len(), usize::from(uring));
+    if let Some(prefetcher) = prefetchers.first_mut() {
+        assert_eq!(
+            prefetched_ids(&src, prefetcher.as_mut(), &morsels, 1),
+            expected
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Workers that choose owners from the manifest listing open only their own data files, and
+/// together they read every file exactly once.
+#[test]
+fn worker_file_owners_partition_files_before_any_is_opened() {
+    const WORKERS: usize = 3;
+    let dir = temp_table("workers");
+    let schema = Schema::new(schema().fields[..2].to_vec());
+    IcebergTableWriter::write_table_v3(&dir, &schema, &[batch(&schema, 0..100)], None, 64, &[])
+        .unwrap();
+    for part in 1..12 {
+        let append = iceberg_config(&dir, SinkWriteMode::Append)
+            .with_iceberg_data_format(IcebergDataFormat::Goose);
+        sink_write(
+            &dir,
+            append,
+            &schema,
+            &[batch(&schema, part * 100..part * 100 + 100)],
+        );
+    }
+    let files = IcebergTableSource::open("t", &dir, None)
+        .unwrap()
+        .try_data_files()
+        .unwrap()
+        .len();
+    assert_eq!(files, 12);
+
+    // A worker that declines the listing has opened no data file.
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    let declined = src
+        .plan_worker_files(None, &[], &[], 0, 1024, 4, &mut |_| None)
+        .unwrap();
+    assert!(declined.is_none());
+    assert_eq!(src.parquet_footer_reads(), 0);
+
+    let mut listings = Vec::new();
+    let mut ids = Vec::new();
+    let mut reported_files = 0;
+    for worker in 0..WORKERS {
+        let src = IcebergTableSource::open("t", &dir, None).unwrap();
+        let mut owned = 0;
+        let (morsels, stats) = src
+            .plan_worker_files(None, &[], &[], 0, 1024, 4, &mut |files| {
+                let mut names: Vec<&str> = files.iter().map(|&(name, _)| name).collect();
+                names.sort_unstable();
+                listings.push(
+                    names
+                        .iter()
+                        .map(|name| (*name).to_owned())
+                        .collect::<Vec<_>>(),
+                );
+                let owners: Vec<bool> = files
+                    .iter()
+                    .map(|(name, bytes)| {
+                        assert!(*bytes > 0);
+                        names.binary_search(name).unwrap() % WORKERS == worker
+                    })
+                    .collect();
+                owned = owners.iter().filter(|&&own| own).count();
+                Some(owners)
+            })
+            .unwrap()
+            .expect("the listing is assigned");
+        assert_eq!(owned, files / WORKERS);
+        assert_eq!(src.parquet_footer_reads(), owned, "worker {worker}");
+        reported_files += stats.total_files;
+        for morsel in &morsels {
+            for batch in src.read_morsel(morsel, 1000).unwrap() {
+                let batch = batch.compact();
+                ids.extend(
+                    (0..batch.num_rows).map(|r| match batch.columns[0].get_scalar(r) {
+                        ScalarValue::Int64(v) => v,
+                        other => panic!("unexpected {other:?}"),
+                    }),
+                );
+            }
+        }
+    }
+    assert!(listings.iter().all(|listing| *listing == listings[0]));
+    assert_eq!(listings[0].len(), files);
+    assert_eq!(reported_files, files);
+    ids.sort_unstable();
+    assert_eq!(ids, (0..1200).collect::<Vec<_>>());
+
+    // Filters every worker holds prune the listing before owners are chosen.
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    let mut listed = 0;
+    let (morsels, _) = src
+        .plan_worker_files(
+            None,
+            &[col("id").lt(lit(250_i64))],
+            &[],
+            0,
+            1024,
+            4,
+            &mut |files| {
+                listed = files.len();
+                Some(vec![true; files.len()])
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed, 3);
+    assert_eq!(src.parquet_footer_reads(), 3);
+    assert!(!morsels.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }

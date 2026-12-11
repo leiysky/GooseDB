@@ -29,6 +29,7 @@
 //! The `.goose` files of one scan join one remote prefetch hub, so the scan holds one byte
 //! budget, and files that keep the table's column positions share one filter feedback.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fmt;
@@ -40,6 +41,8 @@ use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::ConstantVector;
 use goose_vector::CustomMorsel;
+use goose_vector::LocalScanPrefetcher;
+use goose_vector::MorselBatchCursor;
 use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
@@ -708,8 +711,19 @@ pub(super) fn stream_goose_morsel(
     emit: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
 ) -> exn::Result<(), IoError> {
     let source = &morsel.file.source;
+    adapt_goose_stream(morsel, emit, &mut |inner, emit| {
+        source.read_morsel_streaming(inner, batch_size, max_window_bytes, emit)
+    })
+}
+
+/// Streams the stored batches `read` returns for `morsel.inner` as rows of the scanned schema.
+fn adapt_goose_stream(
+    morsel: &IcebergGooseMorsel,
+    emit: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+    read: StoredBatchReader<'_>,
+) -> exn::Result<(), IoError> {
     let Some(plan) = &morsel.adapt else {
-        return source.read_morsel_streaming(&morsel.inner, batch_size, max_window_bytes, emit);
+        return read(&morsel.inner, emit);
     };
     if plan
         .runtime_filters
@@ -719,7 +733,7 @@ pub(super) fn stream_goose_morsel(
         return Ok(());
     }
     let mut position = morsel.first_row;
-    source.read_morsel_streaming(&morsel.inner, batch_size, max_window_bytes, &mut |batch| {
+    read(&morsel.inner, &mut |batch| {
         let batch = if batch.active_rows() == batch.num_rows {
             batch
         } else if plan.positional {
@@ -736,6 +750,86 @@ pub(super) fn stream_goose_morsel(
             None => Ok(true),
         }
     })
+}
+
+/// Reads the stored batches of a `.goose` split into a callback.
+type StoredBatchReader<'a> = &'a mut dyn FnMut(
+    &IoMorsel,
+    &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+) -> exn::Result<(), IoError>;
+
+/// A scan driver's `io_uring` reads of the local `.goose` data files of an Iceberg table.
+/// It prefetches and reads the stored split of every `.goose` morsel, adapted or not, and
+/// leaves Parquet morsels to the table source.
+pub(super) struct IcebergGooseLocalPrefetcher {
+    pub(super) stored: Box<dyn LocalScanPrefetcher>,
+}
+
+impl LocalScanPrefetcher for IcebergGooseLocalPrefetcher {
+    fn prefetch(&mut self, morsel: &IoMorsel, budget_bytes: usize) -> Option<Box<dyn Any + Send>> {
+        let goose = morsel.downcast_custom::<IcebergGooseMorsel>()?;
+        self.stored.prefetch(&goose.inner, budget_bytes)
+    }
+
+    fn open_morsel_cursor(
+        &mut self,
+        source: &dyn TableSource,
+        morsel: &IoMorsel,
+        handle: &mut Option<Box<dyn Any + Send>>,
+        batch_size: usize,
+        max_window_bytes: usize,
+    ) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
+        match morsel.downcast_custom::<IcebergGooseMorsel>() {
+            Some(goose) if goose.adapt.is_none() => self.stored.open_morsel_cursor(
+                goose.file.source.as_ref(),
+                &goose.inner,
+                handle,
+                batch_size,
+                max_window_bytes,
+            ),
+            // An adapted split streams through `read_morsel_streaming`.
+            Some(_) => Ok(None),
+            None => source.open_morsel_cursor(morsel, batch_size, max_window_bytes),
+        }
+    }
+
+    fn read_morsel_streaming(
+        &mut self,
+        source: &dyn TableSource,
+        morsel: &IoMorsel,
+        handle: Option<Box<dyn Any + Send>>,
+        batch_size: usize,
+        max_window_bytes: usize,
+        on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+    ) -> exn::Result<(), IoError> {
+        let mut handle = handle;
+        let result = match morsel.downcast_custom::<IcebergGooseMorsel>() {
+            Some(goose) => {
+                let stored_source = goose.file.source.as_ref();
+                let stored = &mut self.stored;
+                adapt_goose_stream(goose, on_batch, &mut |inner, emit| {
+                    stored.read_morsel_streaming(
+                        stored_source,
+                        inner,
+                        handle.take(),
+                        batch_size,
+                        max_window_bytes,
+                        emit,
+                    )
+                })
+            }
+            None => source.read_morsel_streaming(morsel, batch_size, max_window_bytes, on_batch),
+        };
+        // A split that reads nothing leaves its prefetched ranges unconsumed.
+        if let Some(handle) = handle {
+            self.stored.discard(handle);
+        }
+        result
+    }
+
+    fn discard(&mut self, handle: Box<dyn Any + Send>) {
+        self.stored.discard(handle);
+    }
 }
 
 /// Adapts one stored batch whose first row has file position `start`. Returns `None` when

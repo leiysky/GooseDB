@@ -542,6 +542,10 @@ pub enum ScanMorsels {
     Deferred(Box<dyn MorselCursor>),
 }
 
+/// Chooses a distributed worker's files from a stage's listing of `(name, stored bytes)`
+/// pairs: whether the worker owns each one, or `None` to decline the listing.
+pub type FileOwners<'a> = dyn FnMut(&[(&str, u64)]) -> Option<Vec<bool>> + 'a;
+
 pub trait TableSource: Send + Sync {
     /// Splits expose stable immutable storage ranges shared by all stage participants.
     fn prefers_cache_affinity(&self) -> bool {
@@ -772,6 +776,44 @@ pub trait TableSource: Send + Sync {
             drivers,
         )?;
         Ok((ScanMorsels::Fixed(splits), stats))
+    }
+
+    /// Plans a distributed worker's share of a scan whose owners are chosen per whole file,
+    /// before any file is opened.
+    ///
+    /// The source lists each file that a scan under `filters` and the first `shared_filters`
+    /// of `runtime_filters`, which every worker of the stage holds, may read. Each entry is
+    /// a `(name, stored bytes)` pair that every worker derives identically. `assign` returns
+    /// whether this worker owns each listed file, or `None` to decline. The source then
+    /// opens and plans only the owned files, under all `runtime_filters`. Row group and byte
+    /// statistics cover the owned files, and only the owner of the first listed file reports
+    /// the listing's file counts. Returns `None` when the source cannot list whole files
+    /// before opening them or `assign` declines, and the caller plans and places the splits
+    /// itself.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extends `plan_morsels_for_drivers` with the stage's shared filters and file owners"
+    )]
+    fn plan_worker_files(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        shared_filters: usize,
+        morsel_size: usize,
+        drivers: usize,
+        assign: &mut FileOwners<'_>,
+    ) -> exn::Result<Option<(Vec<IoMorsel>, ScanPlanStats)>, IoError> {
+        let _ = (
+            projection,
+            filters,
+            runtime_filters,
+            shared_filters,
+            morsel_size,
+            drivers,
+            assign,
+        );
+        Ok(None)
     }
 
     fn read_morsel(
