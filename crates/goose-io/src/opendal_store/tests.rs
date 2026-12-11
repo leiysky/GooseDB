@@ -933,3 +933,128 @@ fn scoped_gcs_credential_file_reaches_opendal_configuration() {
     assert!(cfg.disable_config_load && cfg.disable_vm_metadata && !cfg.skip_signature);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[tokio::test]
+async fn tail_cut_layer_cancels_and_retries_stalled_remote_reads_without_cutting_writes() {
+    use std::io::BufReader;
+    use std::io::Read;
+    use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use fastant::Instant;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let get_calls = Arc::new(AtomicUsize::new(0));
+    let put_calls = Arc::new(AtomicUsize::new(0));
+    let get_calls_srv = Arc::clone(&get_calls);
+    let put_calls_srv = Arc::clone(&put_calls);
+
+    // 128 fast GETs warm up this operator's per-endpoint TailCutLayer (min_samples = 128,
+    // min_deadline = 1500ms); 129th GET stalls for 2400ms (> 1500ms tail-cut deadline) and gets
+    // cut; 130th GET (RetryLayer retry) returns immediately; final PUT sleeps 1700ms (> 1500ms
+    // read deadline) and succeeds in 1 attempt because writes use the retry-only operator.
+    let peer = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        for _ in 0..131 {
+            let (mut socket, _) = listener.accept().unwrap();
+            let get_calls_srv = Arc::clone(&get_calls_srv);
+            let put_calls_srv = Arc::clone(&put_calls_srv);
+            workers.push(std::thread::spawn(move || {
+                let mut reader = BufReader::new(&mut socket);
+                let headers = read_headers(&mut reader);
+                if headers.starts_with("GET ") {
+                    let n = get_calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 129 {
+                        std::thread::sleep(Duration::from_millis(2400));
+                        let _ = socket.write_all(
+                            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow",
+                        );
+                    } else {
+                        let body: &[u8] = if n == 130 { b"good" } else { b"fast" };
+                        let _ = write!(
+                            socket,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(body);
+                    }
+                } else if headers.starts_with("PUT ") {
+                    put_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    let content_len: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut sink = vec![0_u8; content_len];
+                    reader.read_exact(&mut sink).unwrap();
+                    std::thread::sleep(Duration::from_millis(1700));
+                    let _ = socket.write_all(
+                        b"HTTP/1.1 200 OK\r\nETag: \"put-ok\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }));
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+    });
+
+    let isolated = goose_ir::GlobalContext::builder_from_host().build();
+    isolated
+        .scope(async {
+            let store = fixture_s3(endpoint);
+            // Warm the initial opendal operator entry before the 10s windowed-histogram slice
+            // rotates onto a non-zero epoch timestamp.
+            assert_eq!(
+                store
+                    .get_range("s3://fixture-bucket/item", 0, 4)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"fast"
+            );
+            tokio::time::sleep(Duration::from_millis(10_050)).await;
+            for _ in 0..127 {
+                let bytes = store
+                    .get_range("s3://fixture-bucket/item", 0, 4)
+                    .await
+                    .unwrap();
+                assert_eq!(bytes.as_ref(), b"fast");
+            }
+            let started = Instant::now();
+            let recovered = store
+                .get_range("s3://fixture-bucket/item", 0, 4)
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(recovered.as_ref(), b"good");
+            assert_eq!(get_calls.load(Ordering::SeqCst), 130);
+            assert!(
+                elapsed < Duration::from_millis(2250),
+                "TailCutLayer should cancel stalled 2400ms GET around ~1500ms and retry quickly, took {elapsed:?}"
+            );
+
+            store
+                .write_buffer(
+                    "s3://fixture-bucket/out",
+                    opendal::Buffer::from(&b"payload"[..]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                put_calls.load(Ordering::SeqCst),
+                1,
+                "1700ms write must not be cut by the 1500ms read TailCutLayer"
+            );
+        })
+        .await;
+    peer.join().unwrap();
+}

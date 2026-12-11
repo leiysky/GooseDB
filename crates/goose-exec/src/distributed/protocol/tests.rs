@@ -361,7 +361,7 @@ mod scan_projection_tests {
             produce_one_row: false,
             schema: Schema::new(vec![]),
         };
-        let policy = |all_loopback, replay_off_owner| {
+        let policy = |all_loopback, replay_off_owner, scan_tail| {
             Some(StageSplitPolicy {
                 worker_ring: vec![101, 83].into(),
                 replay_off_owner,
@@ -369,14 +369,25 @@ mod scan_projection_tests {
                 base_morsel_size: 3072,
                 target_morsel_bytes: 7 << 20,
                 target_drivers: 6,
+                scan_tail,
             })
         };
         for split_policy in [
             None,
-            policy(false, false),
-            policy(true, false),
-            policy(false, true),
-            policy(true, true),
+            policy(false, false, None),
+            policy(true, false, None),
+            policy(false, true, None),
+            policy(true, true, None),
+            policy(
+                false,
+                false,
+                Some((std::sync::Arc::from("127.0.0.1:9123"), 42, 7, false)),
+            ),
+            policy(
+                true,
+                true,
+                Some((std::sync::Arc::from("10.0.1.9:9000"), 99, 13, true)),
+            ),
         ] {
             for tag in [
                 goose_ir::TenantTag::default(),
@@ -455,6 +466,50 @@ mod scan_projection_tests {
                         .is_some_and(|ms| ms <= 37));
                 }
             }
+        }
+
+        let claim = WireMessage::ClaimScanTail {
+            job_id: 44,
+            stage_id: 7,
+            scan_id: 2,
+            attempt: 109,
+            shard: 3,
+            tail_total: 19,
+            max_claim: 2,
+            committed_replay: true,
+        };
+        match WireMessage::decode(&claim.encode()).unwrap() {
+            WireMessage::ClaimScanTail {
+                job_id,
+                stage_id,
+                scan_id,
+                attempt,
+                shard,
+                tail_total,
+                max_claim,
+                committed_replay,
+            } => assert_eq!(
+                (
+                    job_id,
+                    stage_id,
+                    scan_id,
+                    attempt,
+                    shard,
+                    tail_total,
+                    max_claim,
+                    committed_replay
+                ),
+                (44, 7, 2, 109, 3, 19, 2, true)
+            ),
+            other => panic!("unexpected decoded message: {other:?}"),
+        }
+
+        let claimed = WireMessage::ScanTailClaimed {
+            indices: vec![0, 4, 18],
+        };
+        match WireMessage::decode(&claimed.encode()).unwrap() {
+            WireMessage::ScanTailClaimed { indices } => assert_eq!(indices, vec![0, 4, 18]),
+            other => panic!("unexpected decoded message: {other:?}"),
         }
     }
 

@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use goose_ir::ErrorCode;
+use parking_lot::Mutex;
 use parking_lot::RwLock;
 
 use super::Coordinator;
@@ -29,9 +30,25 @@ use crate::distributed::protocol::ScanCreditEndpoint;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::start_listener_with_auth;
 use crate::distributed::DistributedError;
+
+#[derive(Default)]
+struct ShardTailLog {
+    current_attempt: u64,
+    replay_pos: usize,
+    owned: Vec<u32>,
+}
+
+struct StageTailLedger {
+    total: u32,
+    next: u32,
+    shards: HashMap<u32, ShardTailLog>,
+}
+
 struct ScanLedger {
     budget: goose_vector::ScanByteBudget,
     workers: RwLock<Option<HashSet<String>>>,
+    num_workers: u32,
+    tails: Mutex<HashMap<(u64, u32), StageTailLedger>>,
 }
 type CreditJobs = Arc<RwLock<HashMap<u64, Arc<ScanLedger>>>>;
 
@@ -57,6 +74,11 @@ impl CreditJob {
         let budget = goose_vector::ScanByteBudget::current();
         let read_limits = budget.read_limits().cloned().unwrap_or_default();
         if budget.remaining().is_none() {
+            if let Some(job) = job {
+                if let Some(workers) = job.job.workers.write().as_mut() {
+                    workers.insert(addr.to_owned());
+                }
+            }
             return Ok(WireMessage::OpenJob {
                 profile_shuffle: crate::metrics::shuffle::enabled(),
                 job_id,
@@ -84,32 +106,122 @@ impl CreditJob {
     }
 }
 fn charge(msg: WireMessage, jobs: &CreditJobs) -> WireMessage {
-    let WireMessage::ChargeScanBytes {
-        job_id,
-        worker,
-        bytes,
-    } = msg
-    else {
-        return WireMessage::error(ErrorCode::Internal, "Expected scan credit request");
-    };
-    let Some(job) = jobs.read().get(&job_id).cloned() else {
-        return WireMessage::error(ErrorCode::Cancelled, "Scan budget is closed");
-    };
-    // Hold the per-job read guard until the debit has settled. Closing a ledger
-    // fences both admitted debits and delayed RPCs which already found this job.
-    let state = job.workers.read();
-    let Some(workers) = state.as_ref() else {
-        return WireMessage::error(ErrorCode::Cancelled, "Scan budget is closed");
-    };
-    if !workers.contains(&worker) {
-        return WireMessage::error(ErrorCode::AccessDenied, "Unregistered scan reader");
-    }
-    match usize::try_from(bytes)
-        .map_err(|_| goose_vector::IoError::overflow("Scan charge exceeds addressable size"))
-        .and_then(|n| job.budget.charge(n))
-    {
-        Ok(()) => WireMessage::Ack,
-        Err(e) => WireMessage::error(e.code, e.message),
+    match msg {
+        WireMessage::ChargeScanBytes {
+            job_id,
+            worker,
+            bytes,
+        } => {
+            let Some(job) = jobs.read().get(&job_id).cloned() else {
+                return WireMessage::error(ErrorCode::Cancelled, "Scan budget is closed");
+            };
+            // Hold the per-job read guard until the debit has settled. Closing a ledger
+            // fences both admitted debits and delayed RPCs which already found this job.
+            let state = job.workers.read();
+            let Some(workers) = state.as_ref() else {
+                return WireMessage::error(ErrorCode::Cancelled, "Scan budget is closed");
+            };
+            if !workers.contains(&worker) {
+                return WireMessage::error(ErrorCode::AccessDenied, "Unregistered scan reader");
+            }
+            match usize::try_from(bytes)
+                .map_err(|_| {
+                    goose_vector::IoError::overflow("Scan charge exceeds addressable size")
+                })
+                .and_then(|n| job.budget.charge(n))
+            {
+                Ok(()) => WireMessage::Ack,
+                Err(e) => WireMessage::error(e.code, e.message),
+            }
+        }
+        WireMessage::ClaimScanTail {
+            job_id,
+            stage_id,
+            scan_id,
+            attempt,
+            shard,
+            tail_total,
+            max_claim,
+            committed_replay,
+        } => {
+            let Some(job) = jobs.read().get(&job_id).cloned() else {
+                return WireMessage::error(ErrorCode::Cancelled, "Scan tail ledger is closed");
+            };
+            let state = job.workers.read();
+            if state.is_none() {
+                return WireMessage::error(ErrorCode::Cancelled, "Scan tail ledger is closed");
+            }
+            if shard >= job.num_workers {
+                return WireMessage::error(ErrorCode::AccessDenied, "Invalid scan tail shard");
+            }
+            if tail_total == 0 {
+                return WireMessage::ScanTailClaimed {
+                    indices: Vec::new(),
+                };
+            }
+            if tail_total > 1_000_000 {
+                return WireMessage::error(
+                    ErrorCode::MemoryLimitExceeded,
+                    "Scan tail inventory exceeds bound",
+                );
+            }
+            let mut tails = job.tails.lock();
+            if tails.len() >= 4096 && !tails.contains_key(&(stage_id, scan_id)) {
+                return WireMessage::error(
+                    ErrorCode::MemoryLimitExceeded,
+                    "Scan tail ledger entry limit exceeded",
+                );
+            }
+            let ledger = tails
+                .entry((stage_id, scan_id))
+                .or_insert_with(|| StageTailLedger {
+                    total: tail_total,
+                    next: 0,
+                    shards: HashMap::new(),
+                });
+            if ledger.total != tail_total {
+                return WireMessage::error(
+                    ErrorCode::Internal,
+                    "Mismatched distributed scan tail inventory size",
+                );
+            }
+            if ledger.shards.len() >= 4096 && !ledger.shards.contains_key(&shard) {
+                return WireMessage::error(
+                    ErrorCode::MemoryLimitExceeded,
+                    "Scan tail shard limit exceeded",
+                );
+            }
+            let want = max_claim.clamp(1, 64) as usize;
+            let mut next = ledger.next;
+            let total = ledger.total;
+            let entry = ledger.shards.entry(shard).or_default();
+            if attempt < entry.current_attempt {
+                return WireMessage::error(ErrorCode::Cancelled, "Stale scan tail attempt");
+            }
+            if attempt > entry.current_attempt {
+                entry.current_attempt = attempt;
+                entry.replay_pos = 0;
+            }
+            let mut out = Vec::with_capacity(want);
+            if entry.replay_pos < entry.owned.len() {
+                let end = (entry.replay_pos + want).min(entry.owned.len());
+                out.extend_from_slice(&entry.owned[entry.replay_pos..end]);
+                entry.replay_pos = end;
+            }
+            if out.len() < want && !committed_replay && next < total {
+                let fresh = (want - out.len()).min((total - next) as usize) as u32;
+                let start = next;
+                next = start + fresh;
+                for idx in start..next {
+                    entry.owned.push(idx);
+                    out.push(idx);
+                }
+                entry.replay_pos = entry.owned.len();
+            }
+            ledger.next = next;
+            WireMessage::ScanTailClaimed { indices: out }
+        }
+        _ => WireMessage::error(ErrorCode::Internal, "Expected scan credit request"),
     }
 }
 fn is_loopback_worker_addr(addr: &str) -> bool {
@@ -141,6 +253,8 @@ impl Coordinator {
         let job = Arc::new(ScanLedger {
             budget: goose_vector::ScanByteBudget::current(),
             workers: RwLock::new(Some(keys.iter().cloned().collect())),
+            num_workers: u32::try_from(keys.len()).unwrap_or(u32::MAX),
+            tails: Mutex::new(HashMap::new()),
         });
         server.jobs.write().insert(job_id, job.clone());
         Ok(CreditJob {
@@ -325,5 +439,82 @@ mod tests {
         assert_eq!(budget.remaining(), Some(0));
         drop(job);
         assert_eq!(direct(other, 0).unwrap_err().code, ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn scan_tail_ledger_claims_once_and_replays_mid_stage_and_committed_attempts() {
+        let coord = Coordinator::default();
+        let workers = ["127.0.0.1:31".into(), "127.0.0.1:32".into()];
+        let id = super::super::next_distributed_job_id();
+        let job = coord.register_credit_job(id, &workers).unwrap().unwrap();
+        let endpoint = job.server.endpoint.clone();
+        let send_claim = |attempt, shard, max_claim, committed_replay| {
+            let msg = WireMessage::ClaimScanTail {
+                job_id: id,
+                stage_id: 3,
+                scan_id: 0,
+                attempt,
+                shard,
+                tail_total: 7,
+                max_claim,
+                committed_replay,
+            };
+            super::super::super::transport::send_scan_charge(&endpoint, &msg)
+        };
+        let claim = |attempt, shard, max_claim, committed_replay| match send_claim(
+            attempt,
+            shard,
+            max_claim,
+            committed_replay,
+        )
+        .unwrap()
+        {
+            WireMessage::ScanTailClaimed { indices } => indices,
+            other => panic!("unexpected response: {other:?}"),
+        };
+
+        // Out-of-range shard is rejected.
+        assert_eq!(
+            send_claim(10, 2, 2, false).unwrap_err().code,
+            ErrorCode::AccessDenied
+        );
+
+        // Initial stage run: shard 0 claims [0, 1], shard 1 claims [2, 3], shard 0 claims [4, 5].
+        assert_eq!(claim(10, 0, 2, false), vec![0, 1]);
+        assert_eq!(claim(10, 1, 2, false), vec![2, 3]);
+        assert_eq!(claim(10, 0, 2, false), vec![4, 5]);
+
+        // Mid-stage retry of shard 1 on attempt 11: replays [2, 3] first; overlapping stale
+        // attempt 10 is fenced with Cancelled without resetting attempt 11's replay cursor!
+        assert_eq!(claim(11, 1, 2, false), vec![2, 3]);
+        assert_eq!(
+            send_claim(10, 1, 2, false).unwrap_err().code,
+            ErrorCode::Cancelled
+        );
+        assert_eq!(claim(11, 1, 2, false), vec![6]);
+        assert_eq!(claim(11, 1, 2, false), Vec::<u32>::new());
+
+        // Post-commit fragment replay (`committed_replay = true`) on attempt 12: replays exact
+        // frozen sets for each shard without minting new indices.
+        assert_eq!(claim(12, 0, 8, true), vec![0, 1, 4, 5]);
+        assert_eq!(claim(12, 0, 8, true), Vec::<u32>::new());
+        assert_eq!(claim(12, 1, 8, true), vec![2, 3, 6]);
+        assert_eq!(claim(12, 1, 8, true), Vec::<u32>::new());
+
+        drop(job);
+        let closed = super::super::super::transport::send_scan_charge(
+            &endpoint,
+            &WireMessage::ClaimScanTail {
+                job_id: id,
+                stage_id: 3,
+                scan_id: 0,
+                attempt: 13,
+                shard: 0,
+                tail_total: 7,
+                max_claim: 2,
+                committed_replay: false,
+            },
+        );
+        assert_eq!(closed.unwrap_err().code, ErrorCode::Cancelled);
     }
 }
