@@ -87,8 +87,9 @@ pub(super) fn writer_workspace_for(block: usize, concurrency: usize) -> usize {
     block.saturating_mul(concurrency.max(1).saturating_add(2))
 }
 
+/// Cap on the resident segment directories and entry slices of one stage's consumers.
 pub(super) fn directory_budget(limit: usize) -> usize {
-    (limit / 16).min(2 * WINDOW)
+    (limit / 16).min(8 * WINDOW)
 }
 
 pub(super) fn read_workspace(len: usize) -> usize {
@@ -493,7 +494,47 @@ pub(super) struct Segment {
     data_bytes: u64,
     buckets: usize,
     index_bytes: u64,
-    index: Option<OwnedBytes>,
+    /// Cumulative entry count before each bucket, plus the total. Absent only when the
+    /// pool cannot hold it.
+    directory: Option<Vec<u64>>,
+    /// Resident `(offset, len)` entries of the buckets this consumer reads.
+    entries: Option<ResidentEntries>,
+    _reservation: MemoryReservation,
+}
+
+/// Index entries `first..first + bytes.len() / ENTRY`.
+struct ResidentEntries {
+    first: u64,
+    bytes: Vec<u8>,
+}
+
+impl ResidentEntries {
+    fn get(&self, entry: u64) -> Option<&[u8]> {
+        let at = usize::try_from(entry.checked_sub(self.first)?).ok()?;
+        self.bytes.get(at.checked_mul(ENTRY)?..)?.get(..ENTRY)
+    }
+}
+
+/// Smallest contiguous entry span covering `buckets`, or every entry when `None`.
+fn entry_span(directory: &[u64], buckets: Option<&[u16]>) -> Range<u64> {
+    let total = directory[directory.len() - 1];
+    let Some(buckets) = buckets else {
+        return 0..total;
+    };
+    let spans = buckets
+        .iter()
+        .map(|&bucket| usize::from(bucket))
+        .filter(|&bucket| bucket + 1 < directory.len())
+        .map(|bucket| directory[bucket]..directory[bucket + 1])
+        .filter(|span| !span.is_empty());
+    let (first, end) = spans.fold((u64::MAX, 0), |(first, end), span| {
+        (first.min(span.start), end.max(span.end))
+    });
+    if first < end {
+        first..end
+    } else {
+        0..0
+    }
 }
 
 impl Segment {
@@ -512,6 +553,8 @@ impl Segment {
         Self::open_with_prefix(store, job, run, pool, prefetched)
     }
 
+    /// Opens a segment and keeps the entries of every bucket resident when they fit.
+    #[cfg(test)]
     pub(super) fn open_with_prefix(
         store: &Arc<dyn ShuffleStore>,
         job: u64,
@@ -519,58 +562,115 @@ impl Segment {
         pool: &Arc<MemoryPool>,
         prefetched: (u64, Vec<u8>),
     ) -> exn::Result<Self, ExecError> {
+        Self::open_with_prefix_for_buckets(store, job, run, pool, prefetched, None)
+    }
+
+    /// Opens a segment from a prefetched index prefix.
+    ///
+    /// The bucket directory always stays resident when the pool admits it. Only the
+    /// entries of `buckets` (every bucket when `None`) are loaded, in at most one range
+    /// read, so a consumer holds about `1 / consumers` of a large index. Entries of other
+    /// buckets are read on demand.
+    pub(super) fn open_with_prefix_for_buckets(
+        store: &Arc<dyn ShuffleStore>,
+        job: u64,
+        run: ChunkRun,
+        pool: &Arc<MemoryPool>,
+        prefetched: (u64, Vec<u8>),
+        buckets: Option<&[u16]>,
+    ) -> exn::Result<Self, ExecError> {
         let id = id(job, run);
         let (index_bytes, mut prefix) = prefetched;
         let size = usize::try_from(index_bytes).map_err(|_| corrupt())?;
         if size < HEADER {
             return Err(corrupt());
         }
-        let mut reservation =
-            MemoryReservation::new(Some(pool.clone()), "Shuffle segment directory");
-        let inline = size <= WINDOW
-            && size <= pool.available_bytes() / 8
-            && reservation.try_grow(read_workspace(size)).is_ok();
-        let bytes = if inline {
-            if prefix.len() < size {
-                let tail = store
-                    .segment_range(id, true, prefix.len() as u64, size - prefix.len())
-                    .map_err(ExecError::from_io)?;
-                prefix.extend_from_slice(&tail);
+        prefix.truncate(size);
+        let fetch = |start: usize, len: usize| -> exn::Result<Vec<u8>, ExecError> {
+            let bytes = store
+                .segment_range(id, true, start as u64, len)
+                .map_err(ExecError::from_io)?;
+            if bytes.len() == len {
+                Ok(bytes)
+            } else {
+                Err(corrupt())
             }
-            prefix
-        } else if prefix.len() >= HEADER {
-            prefix
-        } else {
-            store
-                .segment_range(id, true, 0, HEADER)
-                .map_err(ExecError::from_io)?
         };
-        let min_len = if inline { size } else { HEADER };
-        if bytes.len() < min_len || (inline && bytes.len() != size) || &bytes[..8] != MAGIC {
+        if prefix.len() < HEADER {
+            prefix = fetch(0, HEADER)?;
+        }
+        if &prefix[..8] != MAGIC {
             return Err(corrupt());
         }
-        let data_bytes = word(&bytes[8..]);
-        let buckets = usize::try_from(word(&bytes[16..])).map_err(|_| corrupt())?;
-        if !(1..=65536).contains(&buckets)
-            || size < HEADER + (buckets + 1) * 8
-            || !(size - HEADER - (buckets + 1) * 8).is_multiple_of(ENTRY)
+        let data_bytes = word(&prefix[8..]);
+        let num_buckets = usize::try_from(word(&prefix[16..])).map_err(|_| corrupt())?;
+        let entries_at = HEADER + (num_buckets + 1) * 8;
+        if !(1..=65536).contains(&num_buckets)
+            || size < entries_at
+            || !(size - entries_at).is_multiple_of(ENTRY)
         {
             return Err(corrupt());
         }
-        let index = inline.then(|| {
-            reservation.shrink(read_workspace(size) - size);
-            OwnedBytes {
-                bytes,
-                _reservation: reservation,
+        let total_entries = ((size - entries_at) / ENTRY) as u64;
+        let mut reservation =
+            MemoryReservation::new(Some(pool.clone()), "Shuffle segment directory");
+        let directory = if reservation.try_grow(entries_at - HEADER).is_ok() {
+            if prefix.len() < entries_at {
+                let tail = fetch(prefix.len(), entries_at - prefix.len())?;
+                prefix.extend_from_slice(&tail);
             }
-        });
+            let directory: Vec<u64> = prefix[HEADER..entries_at]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|word| u64::from_le_bytes(*word))
+                .collect();
+            if directory[0] != 0
+                || directory[num_buckets] != total_entries
+                || !directory.is_sorted()
+            {
+                return Err(corrupt());
+            }
+            Some(directory)
+        } else {
+            None
+        };
+        let entries = match &directory {
+            Some(directory) => {
+                let span = entry_span(directory, buckets);
+                let len = (span.end - span.start) as usize * ENTRY;
+                let resident = len <= WINDOW
+                    && len <= pool.available_bytes() / 8
+                    && reservation.try_grow(read_workspace(len)).is_ok();
+                if resident {
+                    let start = entries_at + span.start as usize * ENTRY;
+                    let end = start + len;
+                    let cached = prefix.len().clamp(start, end);
+                    let mut bytes = Vec::with_capacity(len);
+                    bytes.extend_from_slice(prefix.get(start..cached).unwrap_or_default());
+                    if cached < end {
+                        bytes.extend(fetch(cached, end - cached)?);
+                    }
+                    reservation.shrink(read_workspace(len) - len);
+                    Some(ResidentEntries {
+                        first: span.start,
+                        bytes,
+                    })
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         Ok(Self {
             id,
             store: store.clone(),
             data_bytes,
-            buckets,
+            buckets: num_buckets,
             index_bytes,
-            index,
+            directory,
+            entries,
+            _reservation: reservation,
         })
     }
     pub(super) fn id(&self) -> ShuffleSegmentId {
@@ -588,19 +688,10 @@ impl Segment {
     pub(super) fn coalesce_max_amplification_pct(&self) -> u64 {
         self.store.segment_coalesce_max_amplification_pct().max(100)
     }
-    fn index_part<T>(
-        &self,
-        at: u64,
-        len: usize,
-        f: impl FnOnce(&[u8]) -> T,
-    ) -> exn::Result<T, ExecError> {
-        let end = at
-            .checked_add(len as u64)
+    fn index_range(&self, at: u64, len: usize) -> exn::Result<Vec<u8>, ExecError> {
+        at.checked_add(len as u64)
             .filter(|e| *e <= self.index_bytes)
             .ok_or_else(corrupt)?;
-        if let Some(index) = &self.index {
-            return Ok(f(&index.bytes[at as usize..end as usize]));
-        }
         let bytes = self
             .store
             .segment_range(self.id, true, at, len)
@@ -608,33 +699,42 @@ impl Segment {
         if bytes.len() != len {
             return Err(corrupt());
         }
-        Ok(f(&bytes))
+        Ok(bytes)
     }
+    /// Whether the entries of the consumer's buckets resolve from memory.
     pub(super) fn inline(&self) -> bool {
-        self.index.is_some()
+        self.entries.is_some()
     }
     pub(super) fn extent(&self, run: ChunkRun, seq: u64) -> exn::Result<Range<u64>, ExecError> {
         let bucket = usize::from(run.bucket);
         if bucket >= self.buckets || seq >= run.count {
             return Err(corrupt());
         }
-        let (first, end) = self.index_part((HEADER + 8 * bucket) as u64, 16, |b| {
-            (word(b), word(&b[8..]))
-        })?;
+        let (first, end) = match &self.directory {
+            Some(directory) => (directory[bucket], directory[bucket + 1]),
+            None => {
+                let b = self.index_range((HEADER + 8 * bucket) as u64, 16)?;
+                (word(&b), word(&b[8..]))
+            }
+        };
         if end.checked_sub(first) != Some(run.count) {
             return Err(corrupt());
         }
-        let base = (HEADER + (self.buckets + 1) * 8) as u64;
-        let at = (first + seq)
-            .checked_mul(ENTRY as u64)
-            .and_then(|r| base.checked_add(r))
-            .ok_or_else(corrupt)?;
-        let (start, len) = self.index_part(at, ENTRY, |b| {
-            (
-                word(b),
-                u32::from_le_bytes(b[8..].try_into().expect("length")),
-            )
-        })?;
+        let entry = first + seq;
+        let fetched;
+        let b = match self.entries.as_ref().and_then(|e| e.get(entry)) {
+            Some(b) => b,
+            None => {
+                let at = entry
+                    .checked_mul(ENTRY as u64)
+                    .and_then(|r| r.checked_add((HEADER + (self.buckets + 1) * 8) as u64))
+                    .ok_or_else(corrupt)?;
+                fetched = self.index_range(at, ENTRY)?;
+                &fetched
+            }
+        };
+        let start = word(b);
+        let len = u32::from_le_bytes(b[8..ENTRY].try_into().expect("length"));
         let end = start
             .checked_add(u64::from(len))
             .filter(|n| *n <= self.data_bytes && len > 0)
@@ -850,6 +950,199 @@ mod tests {
         assert_eq!(pool.reserved_bytes(), 0);
         store.cleanup_job(51).unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Counts index range reads issued after the prefix fetch.
+    struct CountingStore {
+        inner: Arc<dyn ShuffleStore>,
+        index_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ShuffleStore for CountingStore {
+        fn segment_block_bytes(&self) -> usize {
+            self.inner.segment_block_bytes()
+        }
+        fn segment_writer(
+            &self,
+            id: ShuffleSegmentId,
+        ) -> exn::Result<Box<dyn ShuffleSegmentWriter + '_>, goose_io::IoError> {
+            self.inner.segment_writer(id)
+        }
+        fn publish(
+            &self,
+            id: ShuffleSegmentId,
+            index: Vec<u8>,
+            completion: Vec<u8>,
+        ) -> exn::Result<(), goose_io::IoError> {
+            self.inner.publish(id, index, completion)
+        }
+        fn completion(
+            &self,
+            id: ShuffleSegmentId,
+            max_bytes: usize,
+        ) -> exn::Result<Vec<u8>, goose_io::IoError> {
+            self.inner.completion(id, max_bytes)
+        }
+        fn segment_index_len(&self, id: ShuffleSegmentId) -> exn::Result<u64, goose_io::IoError> {
+            self.inner.segment_index_len(id)
+        }
+        fn segment_range(
+            &self,
+            id: ShuffleSegmentId,
+            index: bool,
+            start: u64,
+            len: usize,
+        ) -> exn::Result<Vec<u8>, goose_io::IoError> {
+            if index {
+                self.index_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.inner.segment_range(id, index, start, len)
+        }
+        fn cleanup_job(&self, job: u64) -> exn::Result<(), goose_io::IoError> {
+            self.inner.cleanup_job(job)
+        }
+    }
+
+    #[test]
+    fn consumer_bucket_slice_stays_resident_when_whole_index_exceeds_budget() {
+        const CONSUMERS: u16 = 32;
+        const BUCKETS: u16 = 64;
+        const FRAMES: u64 = 100;
+        let dir =
+            std::env::temp_dir().join(format!("goose-packed-slice-{}", goose_io::new_run_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner: Arc<dyn ShuffleStore> = Arc::new(
+            goose_io::shuffle_store::OpenDalShuffleStore::open(
+                dir.to_str().unwrap(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let counting = Arc::new(CountingStore {
+            inner: inner.clone(),
+            index_reads: Default::default(),
+        });
+        let store: Arc<dyn ShuffleStore> = counting.clone();
+        let reads = || {
+            counting
+                .index_reads
+                .swap(0, std::sync::atomic::Ordering::Relaxed)
+        };
+        let unbounded = MemoryPool::unbounded();
+        let frame = |bucket: u16, seq: u64| vec![bucket as u8 ^ seq as u8; 8];
+        let bucket_owners: Vec<u16> = (0..BUCKETS).map(|b| b * CONSUMERS / BUCKETS).collect();
+        let mut writer =
+            Publisher::open_with_owners(&store, 58, 1, 0, &bucket_owners, &unbounded).unwrap();
+        for seq in 0..FRAMES {
+            for bucket in 0..BUCKETS {
+                writer.append(bucket, seq, frame(bucket, seq)).unwrap();
+            }
+        }
+        writer.finish().unwrap().publish(vec![1]).unwrap();
+        let full = Segment::open(&inner, 58, run(1, 0, FRAMES), &unbounded).unwrap();
+        assert!(full.inline());
+
+        // The 75 KiB index exceeds both the 64 KiB prefix and an eighth of the pool.
+        let pool = MemoryPool::new(256 << 10);
+        let id = segment_id(58, run(1, 0, FRAMES));
+        let prefetch = || {
+            inner
+                .segment_index_prefix(id, index_prefix_budget(&pool))
+                .unwrap()
+        };
+        let (index_len, prefix) = prefetch();
+        let entries = usize::from(BUCKETS) * FRAMES as usize;
+        assert_eq!(
+            index_len as usize,
+            HEADER + (usize::from(BUCKETS) + 1) * 8 + entries * ENTRY
+        );
+        assert!(prefix.len() < index_len as usize);
+        assert!(entries * ENTRY > pool.available_bytes() / 8);
+        reads();
+        let whole =
+            Segment::open_with_prefix(&store, 58, run(1, 0, FRAMES), &pool, prefetch()).unwrap();
+        assert!(!whole.inline());
+        drop(whole);
+        assert_eq!(reads(), 0);
+
+        for (owner, prefix_reads) in [(0u16, 0), (CONSUMERS - 1, 1)] {
+            let buckets: Vec<u16> = (0..BUCKETS)
+                .filter(|&b| bucket_owners[usize::from(b)] == owner)
+                .collect();
+            let segment = Segment::open_with_prefix_for_buckets(
+                &store,
+                58,
+                run(1, buckets[0], FRAMES),
+                &pool,
+                prefetch(),
+                Some(&buckets),
+            )
+            .unwrap();
+            assert!(segment.inline());
+            // The consumer's slice is resident: the first owner's lies inside the prefix
+            // and the last owner's needs a single tail read.
+            assert_eq!(reads(), prefix_reads, "owner {owner}");
+            for &bucket in &buckets {
+                let ranges = (0..FRAMES)
+                    .map(|seq| segment.extent(run(1, bucket, FRAMES), seq).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(reads(), 0);
+                for (seq, range) in (0..FRAMES).zip(&ranges) {
+                    assert_eq!(*range, full.extent(run(1, bucket, FRAMES), seq).unwrap());
+                }
+                let got = segment.read(&ranges, &pool).unwrap();
+                for (seq, payload) in (0..FRAMES).zip(&got) {
+                    assert_eq!(&**payload, &frame(bucket, seq)[..]);
+                }
+            }
+            // Another consumer's bucket resolves through the resident directory and a
+            // single entry read.
+            let other = (owner + 1) % CONSUMERS * 2;
+            assert_eq!(
+                segment.extent(run(1, other, FRAMES), 7).unwrap(),
+                full.extent(run(1, other, FRAMES), 7).unwrap()
+            );
+            assert_eq!(reads(), 1);
+            drop(segment);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+
+        // A prefix that stops inside the directory needs one directory and one slice read.
+        let (index_len, mut prefix) = prefetch();
+        prefix.truncate(HEADER + 16);
+        let buckets = [BUCKETS - 2, BUCKETS - 1];
+        let segment = Segment::open_with_prefix_for_buckets(
+            &store,
+            58,
+            run(1, buckets[0], FRAMES),
+            &pool,
+            (index_len, prefix),
+            Some(&buckets),
+        )
+        .unwrap();
+        assert!(segment.inline());
+        assert_eq!(reads(), 2);
+        assert_eq!(
+            segment
+                .extent(run(1, BUCKETS - 1, FRAMES), FRAMES - 1)
+                .unwrap(),
+            full.extent(run(1, BUCKETS - 1, FRAMES), FRAMES - 1)
+                .unwrap()
+        );
+        assert_eq!(reads(), 0);
+        drop(segment);
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(full);
+        assert_eq!(unbounded.reserved_bytes(), 0);
+        store.cleanup_job(58).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn directory_budget_admits_eight_windows_on_large_pools() {
+        assert_eq!(directory_budget(1 << 20), 64 << 10);
+        assert_eq!(directory_budget(1 << 30), 8 * WINDOW);
     }
 
     struct StagedShuffleStore {

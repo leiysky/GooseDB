@@ -2123,6 +2123,18 @@ fn resolve_wire_compression(
     }
 }
 
+/// Virtual buckets of an exchange with `targets` consumers. Across several consumers the
+/// count is a multiple of `targets`, so every consumer owns the same number of buckets.
+fn shuffle_bucket_count(part: &Partitioning, targets: usize, virtual_buckets: usize) -> usize {
+    if targets > 1 {
+        virtual_buckets.max(targets).div_ceil(targets) * targets
+    } else if matches!(part, Partitioning::Hash(_, n) if *n > 1) {
+        virtual_buckets.max(targets)
+    } else {
+        1
+    }
+}
+
 fn build_outgoing_exchange(
     eid: u64,
     part: Partitioning,
@@ -2130,12 +2142,11 @@ fn build_outgoing_exchange(
     env: &TcpExecEnv<'_>,
     stream_overlap: bool,
 ) -> OutgoingExchange {
-    let hash_buckets =
-        if target_addrs.len() > 1 || matches!(part, Partitioning::Hash(_, n) if n > 1) {
-            env.config.virtual_shuffle_buckets.max(target_addrs.len())
-        } else {
-            1
-        };
+    let hash_buckets = shuffle_bucket_count(
+        &part,
+        target_addrs.len(),
+        env.config.virtual_shuffle_buckets,
+    );
     let object_store = env.shuffle_spec.cloned();
     let wire_compression = resolve_wire_compression(
         env.config.shuffle_wire_compression,
@@ -2395,5 +2406,37 @@ mod wire_compression_tests {
             ),
             ShuffleWireCompression::Always
         );
+    }
+}
+
+#[cfg(test)]
+mod bucket_count_tests {
+    use super::*;
+
+    #[test]
+    fn shuffle_bucket_count_is_a_multiple_of_consumers() {
+        let hash = Partitioning::Hash(vec![], 64);
+        for (targets, want) in [
+            (1, 64),
+            (2, 64),
+            (4, 64),
+            (8, 64),
+            (16, 64),
+            (24, 72),
+            (32, 64),
+            (48, 96),
+            (63, 63 * 2),
+            (64, 64),
+            (100, 100),
+        ] {
+            assert_eq!(shuffle_bucket_count(&hash, targets, 64), want, "{targets}");
+        }
+        assert_eq!(
+            shuffle_bucket_count(&Partitioning::Hash(vec![], 1), 1, 64),
+            1
+        );
+        assert_eq!(shuffle_bucket_count(&Partitioning::Broadcast, 1, 64), 1);
+        assert_eq!(shuffle_bucket_count(&Partitioning::Broadcast, 0, 64), 1);
+        assert_eq!(shuffle_bucket_count(&Partitioning::Broadcast, 24, 64), 72);
     }
 }
