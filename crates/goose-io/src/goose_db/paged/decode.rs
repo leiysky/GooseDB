@@ -30,10 +30,17 @@ use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 
+use super::alp::decode_alp_f32_selected;
+use super::alp::decode_alp_f32_to_buffer;
+use super::alp::decode_alp_f64_selected;
+use super::alp::decode_alp_f64_to_buffer;
 use super::bitpack::bitmap_from_le_bytes;
 use super::bitpack::decode_null_header;
 use super::bitpack::decode_null_header_selected;
+use super::bitpack::low_bits_mask;
+use super::bitpack::read_packed_bits;
 use super::bitpack::read_varint_u32;
+use super::bitpack::unpack_bits_with;
 use super::bitpack::unpack_u64_lanes;
 use super::bitpack::unpack_u64_selected;
 use super::bitpack::zigzag_decode;
@@ -45,9 +52,14 @@ use super::decode_bytes::decode_plain_bytes_selected_to_vector;
 use super::decode_bytes::decode_plain_bytes_to_vector;
 use super::decode_bytes::decode_v2_plain_bytes_owned;
 use super::decode_bytes::materialize_dict_vector;
+use super::encode::IntLikeFill;
 use super::encode::IntLikeKind;
 use super::index::PageEntry;
 use super::index::SubBlockEntry;
+use super::pfor::decode_pfor_selected;
+use super::pfor::decode_pfor_to_vector;
+use super::pfor::eval_pfor_predicates;
+use super::pfor::pfor_supports_predicate;
 use super::PageEncoding;
 use super::V2_PAGE_ROWS;
 use crate::goose_db::fsst::decode_utf8_fsst_selected_to_vector;
@@ -82,12 +94,9 @@ fn check_packed_bytes(
     Ok(())
 }
 
-fn decode_i64_for_to_vec(
-    body: &[u8],
-    num_rows: usize,
-    tmp: &mut Vec<u64>,
-    out: &mut Vec<i64>,
-) -> Result<(), IoError> {
+/// Splits a `ForBitPack` body into `(min_v, bw, packed deltas)` after checking that the deltas
+/// of `num_rows` rows are present.
+fn for_bitpack_header(body: &[u8], num_rows: usize) -> Result<(i64, u8, &[u8]), IoError> {
     if body.len() < 9 {
         exn::bail!(IoError::data_corruption("Truncated FOR page header"));
     }
@@ -97,7 +106,51 @@ fn decode_i64_for_to_vec(
         exn::bail!(IoError::data_corruption("Invalid FOR bit width"));
     }
     check_packed_bytes(body.len(), 9, num_rows, bw)?;
-    unpack_u64_lanes(&body[9..], num_rows, bw, tmp);
+    Ok((min_v, bw, &body[9..]))
+}
+
+/// `ForBitPack` values `min_v + delta` of every row, or only of `rows`, decoded straight into
+/// the output buffer.
+struct ForBitPackValues<'a> {
+    min_v: i64,
+    bw: u8,
+    packed: &'a [u8],
+    rows: Option<&'a [u32]>,
+}
+
+impl IntLikeFill for ForBitPackValues<'_> {
+    fn fill<T: Copy>(&self, out: &mut [T], conv: impl Fn(i64) -> T + Copy) -> Result<(), IoError> {
+        let value = |d: u64| conv((self.min_v as u64).wrapping_add(d) as i64);
+        match self.rows {
+            None => unpack_bits_with(self.packed, out.len(), self.bw, |i, d| out[i] = value(d)),
+            Some(rows) => {
+                let mask = low_bits_mask(self.bw);
+                let bw = usize::from(self.bw);
+                for (slot, &row) in out.iter_mut().zip(rows) {
+                    *slot = value(read_packed_bits(self.packed, row as usize * bw, mask));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The integer family of a column, when its pages store `i64` values.
+fn int_like_kind(field: &Field, narrow_decimal_i64: bool) -> Option<IntLikeKind> {
+    match &field.data_type {
+        DataType::Decimal(p, s) if narrow_decimal_i64 => Some(IntLikeKind::NarrowDecimal(*p, *s)),
+        dt => IntLikeKind::from_data_type(dt),
+    }
+}
+
+fn decode_i64_for_to_vec(
+    body: &[u8],
+    num_rows: usize,
+    tmp: &mut Vec<u64>,
+    out: &mut Vec<i64>,
+) -> Result<(), IoError> {
+    let (min_v, bw, packed) = for_bitpack_header(body, num_rows)?;
+    unpack_u64_lanes(packed, num_rows, bw, tmp);
     out.clear();
     out.extend(tmp.iter().map(|&d| (min_v as u64).wrapping_add(d) as i64));
     Ok(())
@@ -377,10 +430,7 @@ pub(in crate::goose_db) fn decode_v2_page(
         }));
     }
     let body = &raw[body_start..];
-    let int_kind = match &field.data_type {
-        DataType::Decimal(p, s) if narrow_decimal_i64 => Some(IntLikeKind::NarrowDecimal(*p, *s)),
-        dt => IntLikeKind::from_data_type(dt),
-    };
+    let int_kind = int_like_kind(field, narrow_decimal_i64);
 
     match entry.encoding {
         PageEncoding::Constant => {
@@ -591,9 +641,37 @@ pub(in crate::goose_db) fn decode_v2_page(
             }
             let kind = int_kind
                 .ok_or_else(|| IoError::data_corruption("ForBitPack page on non-integer type"))?;
-            decode_i64_for_to_vec(body, num_rows, &mut scratch.tmp_u64, &mut scratch.tmp_i64)?;
-            Ok(kind.vector_from_i64(&scratch.tmp_i64, nulls))
+            let (min_v, bw, packed) = for_bitpack_header(body, num_rows)?;
+            let values = ForBitPackValues {
+                min_v,
+                bw,
+                packed,
+                rows: None,
+            };
+            kind.vector_from_fill(num_rows, nulls, &values)
         }
+        PageEncoding::PforFastLanes1024 => {
+            let kind = int_kind
+                .ok_or_else(|| IoError::data_corruption("PFOR page on non-integer type"))?;
+            decode_pfor_to_vector(body, num_rows, kind, nulls)
+        }
+        PageEncoding::AlpFloat => match &field.data_type {
+            DataType::Float32 => {
+                let buf = decode_alp_f32_to_buffer(body, num_rows)?;
+                Ok(Vector::Flat(FlatVector::Float32 {
+                    values: buf.freeze(),
+                    nulls,
+                }))
+            }
+            DataType::Float64 => {
+                let buf = decode_alp_f64_to_buffer(body, num_rows)?;
+                Ok(Vector::Flat(FlatVector::Float64 {
+                    values: buf.freeze(),
+                    nulls,
+                }))
+            }
+            _ => exn::bail!(IoError::data_corruption("AlpFloat page on non-float type")),
+        },
         PageEncoding::DeltaBitPack => {
             let kind = int_kind
                 .ok_or_else(|| IoError::data_corruption("DeltaBitPack page on non-integer type"))?;
@@ -764,10 +842,7 @@ pub(in crate::goose_db) fn decode_v2_page_selected(
         }));
     }
     let body = &raw[body_start..];
-    let int_kind = match &field.data_type {
-        DataType::Decimal(p, s) if narrow_decimal_i64 => Some(IntLikeKind::NarrowDecimal(*p, *s)),
-        dt => IntLikeKind::from_data_type(dt),
-    };
+    let int_kind = int_like_kind(field, narrow_decimal_i64);
 
     match entry.encoding {
         PageEncoding::Constant => {
@@ -984,25 +1059,37 @@ pub(in crate::goose_db) fn decode_v2_page_selected(
             }
             let kind = int_kind
                 .ok_or_else(|| IoError::data_corruption("ForBitPack page on non-integer type"))?;
-            if body.len() < 9 {
-                exn::bail!(IoError::data_corruption("Truncated FOR page header"));
-            }
-            let min_v = i64::from_le_bytes(body[0..8].try_into().unwrap());
-            let bw = body[8];
-            if bw > 64 {
-                exn::bail!(IoError::data_corruption("Invalid FOR bit width"));
-            }
-            check_packed_bytes(body.len(), 9, num_rows, bw)?;
-            unpack_u64_selected(&body[9..], active_rows, bw, &mut scratch.tmp_u64);
-            scratch.tmp_i64.clear();
-            scratch.tmp_i64.extend(
-                scratch
-                    .tmp_u64
-                    .iter()
-                    .map(|&d| (min_v as u64).wrapping_add(d) as i64),
-            );
-            Ok(kind.vector_from_i64(&scratch.tmp_i64, nulls))
+            let (min_v, bw, packed) = for_bitpack_header(body, num_rows)?;
+            let values = ForBitPackValues {
+                min_v,
+                bw,
+                packed,
+                rows: Some(active_rows),
+            };
+            kind.vector_from_fill(out_rows, nulls, &values)
         }
+        PageEncoding::PforFastLanes1024 => {
+            let kind = int_kind
+                .ok_or_else(|| IoError::data_corruption("PFOR page on non-integer type"))?;
+            decode_pfor_selected(body, num_rows, active_rows, kind, nulls)
+        }
+        PageEncoding::AlpFloat => match &field.data_type {
+            DataType::Float32 => {
+                let buf = decode_alp_f32_selected(body, num_rows, active_rows)?;
+                Ok(Vector::Flat(FlatVector::Float32 {
+                    values: buf.freeze(),
+                    nulls,
+                }))
+            }
+            DataType::Float64 => {
+                let buf = decode_alp_f64_selected(body, num_rows, active_rows)?;
+                Ok(Vector::Flat(FlatVector::Float64 {
+                    values: buf.freeze(),
+                    nulls,
+                }))
+            }
+            _ => exn::bail!(IoError::data_corruption("AlpFloat page on non-float type")),
+        },
         PageEncoding::Fsst => {
             if field.data_type != DataType::Utf8 {
                 exn::bail!(IoError::data_corruption("FSST page on non-Utf8 column"));
@@ -1365,7 +1452,28 @@ pub(in crate::goose_db) fn eval_v2_page_predicates(
         }
     }
 
-    // Fast path 3: Unprojected sparse predicate evaluation — decode ONLY active rows.
+    // Fast path 3: PFOR pages answer integer comparisons, `BETWEEN`, `IN` lists and NULL tests
+    // on the packed lanes, patching only exception rows.
+    if entry.encoding == PageEncoding::PforFastLanes1024 {
+        if let Some(kind) = int_like_kind(field, narrow_decimal_i64)
+            .filter(|&kind| preds.iter().any(|p| pfor_supports_predicate(kind, p)))
+        {
+            let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
+            if !all_null {
+                return eval_pfor_predicates(
+                    &raw[body_start..],
+                    num_rows,
+                    kind,
+                    nulls,
+                    preds,
+                    initial_active,
+                    need_output_vector,
+                );
+            }
+        }
+    }
+
+    // Fast path 4: Unprojected sparse predicate evaluation — decode ONLY active rows.
     if !need_output_vector {
         if let Some(active) = initial_active {
             let active_cnt = active.active_count();

@@ -16,16 +16,18 @@
 //! zone-map directory, adaptive Pareto-3page encoding selection, pure-Rust FSST string pushdown,
 //! dictionary-level predicate pruning, and direct vectorized decode into `goose_vector::Vector`.
 
+pub(super) mod alp;
 mod bitpack;
 mod decode;
 mod decode_bytes;
 mod encode;
 mod encode_bytes;
+mod fastlanes;
 mod index;
+mod pfor;
 mod pruning;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
 mod zstd_dict;
 
 use bytes::Bytes;
@@ -66,7 +68,7 @@ use crate::IoError;
 pub(super) const V2_PAGE_ROWS: usize = 4_096;
 /// Maximum uncompressed byte target per physical sub-block inside a large variable-width page.
 pub(super) const MAX_PAGE_SUB_BLOCK_BYTES: usize = 1 << 20;
-const MAX_DICT_CARD: usize = 4_096;
+const MAX_DICT_CARD: usize = 65_536;
 pub(super) const PAGE_INDEX_MAGIC: &[u8; 4] = b"PGI1";
 pub(super) const PAGE_INDEX_VERSION: u16 = 1;
 const PAGE_INDEX_HEADER_BYTES: usize = 16;
@@ -175,6 +177,10 @@ pub(super) enum PageEncoding {
     Frame = 7,
     SubBlocks = 8,
     ByteStreamSplit = 9,
+    /// Patched frame-of-reference over 1,024-lane transposed bit-packing (see `pfor`).
+    PforFastLanes1024 = 10,
+    /// Adaptive lossless decimal-scaled floating-point codec (`f32`/`f64`; see `alp`).
+    AlpFloat = 11,
 }
 
 impl PageEncoding {
@@ -190,6 +196,8 @@ impl PageEncoding {
             7 => Self::Frame,
             8 => Self::SubBlocks,
             9 => Self::ByteStreamSplit,
+            10 => Self::PforFastLanes1024,
+            11 => Self::AlpFloat,
             _ => exn::bail!(IoError::data_corruption(format!(
                 "Unknown Goose v2 page encoding {v}"
             ))),

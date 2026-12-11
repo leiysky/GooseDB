@@ -18,6 +18,8 @@ use goose_ir::BinaryOp;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_vector::Bitmap;
+use goose_vector::SelectivityVector;
+use goose_vector::TableSource;
 use goose_vector::Vector;
 
 use super::bitpack::compress_page;
@@ -32,6 +34,12 @@ use crate::goose_db::codec::CodecChoice;
 use crate::goose_db::codec::ColumnCodec;
 use crate::goose_db::codec::DEFAULT_ZSTD_LEVEL;
 use crate::goose_db::encoding::EncodingChoice;
+use crate::goose_db::GooseColumnWriteOptions;
+use crate::goose_db::GooseDb;
+use crate::goose_db::GooseFileWriter;
+use crate::goose_db::GooseWriteOptions;
+use crate::goose_db::StorageCredentials;
+use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_decoder::EarlyPredicate;
 
 /// Decodes every page of a written column, through both the full and selective decoders.
@@ -455,4 +463,420 @@ fn zstd_dict_sub_blocks_decode_with_the_column_dictionary() {
     .err()
     .unwrap();
     assert_eq!(truncated.code, goose_ir::ErrorCode::DataCorruption);
+}
+
+// =============================================================================
+// Patched frame-of-reference pages
+// =============================================================================
+
+const INT_KINDS: [DataType; 10] = [
+    DataType::Int8,
+    DataType::Int16,
+    DataType::Int32,
+    DataType::Int64,
+    DataType::UInt8,
+    DataType::UInt16,
+    DataType::UInt32,
+    DataType::Date32,
+    DataType::TimestampMicros,
+    DataType::Decimal(18, 2),
+];
+
+/// High-cardinality integers of `ty` with a wide outlier every 500 rows and, when `nullable`,
+/// a NULL every 9 rows.
+fn int_scalars(ty: &DataType, n: usize, nullable: bool, seed: u64) -> Vec<ScalarValue> {
+    let mut state = seed | 1;
+    (0..n)
+        .map(|i| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let r = state;
+            let outlier = i % 500 == 3;
+            if nullable && i % 9 == 4 {
+                return ScalarValue::Null(ty.clone());
+            }
+            match ty {
+                DataType::Int8 => {
+                    ScalarValue::Int8(if outlier { i8::MIN } else { (r % 100) as i8 })
+                }
+                DataType::Int16 => ScalarValue::Int16(if outlier {
+                    i16::MAX
+                } else {
+                    (r % 3_000) as i16
+                }),
+                DataType::Int32 => ScalarValue::Int32(if outlier {
+                    i32::MIN
+                } else {
+                    (r % 100_000) as i32
+                }),
+                DataType::Int64 => ScalarValue::Int64(if outlier {
+                    i64::MAX / 4
+                } else {
+                    (r % 100_000) as i64
+                }),
+                DataType::UInt8 => {
+                    ScalarValue::UInt8(if outlier { u8::MAX } else { (r % 100) as u8 })
+                }
+                DataType::UInt16 => ScalarValue::UInt16(if outlier {
+                    u16::MAX
+                } else {
+                    (r % 3_000) as u16
+                }),
+                DataType::UInt32 => ScalarValue::UInt32(if outlier {
+                    u32::MAX
+                } else {
+                    (r % 100_000) as u32
+                }),
+                DataType::Date32 => ScalarValue::Date32(if outlier {
+                    2_900_000
+                } else {
+                    18_000 + (r % 3_000) as i32
+                }),
+                DataType::TimestampMicros => ScalarValue::TimestampMicros(if outlier {
+                    9_000_000_000_000_000
+                } else {
+                    1_700_000_000_000_000 + (r % 1_000_000_000) as i64
+                }),
+                _ => ScalarValue::Decimal128(
+                    if outlier {
+                        10i128.pow(17)
+                    } else {
+                        i128::from(r % 1_000_000)
+                    },
+                    18,
+                    2,
+                ),
+            }
+        })
+        .collect()
+}
+
+/// Writes one column with the given encoding selection.
+fn write_auto_column(
+    field: &Field,
+    scalars: &[ScalarValue],
+    page_rows: usize,
+    choice: EncodingChoice,
+) -> (Vec<u8>, PagedColumnMeta) {
+    let vector = Arc::new(Vector::from_scalars(&field.data_type, scalars).unwrap());
+    let mut out = std::io::Cursor::new(vec![0u8; 16]);
+    out.set_position(16);
+    let written = write_paged_column(
+        &mut out,
+        field,
+        &vector,
+        choice,
+        CodecChoice::default(),
+        EncoderProfile::default(),
+        page_rows,
+    )
+    .unwrap();
+    (out.into_inner(), written.meta)
+}
+
+/// The uncompressed bytes of every page of a written column.
+fn column_pages(bytes: &[u8], meta: &PagedColumnMeta) -> Vec<(PageEntry, Vec<u8>)> {
+    let span = meta.page_index;
+    let start = span.offset as usize;
+    let index = PageIndex::decode(
+        &bytes[start..start + span.compressed_len as usize],
+        meta.page_count,
+        meta.data_len,
+    )
+    .unwrap();
+    let mut decomp = V2PageDecompressor::new(None).unwrap();
+    let mut ctx = V2StripeDecomp::new();
+    index
+        .pages
+        .into_iter()
+        .map(|entry| {
+            let start = (meta.data_offset + u64::from(entry.rel_offset)) as usize;
+            let stored = &bytes[start..start + entry.compressed_len as usize];
+            let raw = decomp
+                .decompress(
+                    stored,
+                    entry.uncompressed_len as usize,
+                    entry.codec,
+                    &mut ctx,
+                )
+                .unwrap()
+                .to_vec();
+            (entry, raw)
+        })
+        .collect()
+}
+
+#[test]
+fn pfor_pages_round_trip_every_int_kind_through_full_and_selective_decoders() {
+    let active = [0u32, 1, 17, 500, 903];
+    for ty in &INT_KINDS {
+        for nullable in [false, true] {
+            for (n, page_rows) in [
+                (1_024, 4_096),
+                (1_025, 4_096),
+                (4_096, 4_096),
+                (5_000, 4_096),
+                (5_000, 65_536),
+            ] {
+                let field = Field::new("v", ty.clone(), nullable);
+                let scalars = int_scalars(ty, n, nullable, n as u64);
+                let (bytes, meta) =
+                    write_auto_column(&field, &scalars, page_rows, EncodingChoice::Auto);
+                let (encodings, full, selected) = decode_column(&bytes, &meta, &field, &active);
+                let label = format!("{ty} nullable={nullable} n={n} page_rows={page_rows}");
+                assert_eq!(full, scalars, "{label}");
+                let want: Vec<ScalarValue> = (0..n)
+                    .step_by(page_rows)
+                    .flat_map(|p| active.iter().map(move |&a| p + a as usize))
+                    .map(|r| scalars[r].clone())
+                    .collect();
+                assert_eq!(selected, want, "{label}");
+                let pfor = encodings.contains(&PageEncoding::PforFastLanes1024);
+                if !matches!(ty, DataType::Int8 | DataType::UInt8) {
+                    assert!(pfor, "{label}: {encodings:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pfor_shrinks_outlier_pages_more_than_four_times() {
+    let field = Field::new("v", DataType::Int64, false);
+    let scalars: Vec<ScalarValue> = (0..4_096i64)
+        .map(|i| {
+            ScalarValue::Int64(if i % 683 == 5 {
+                i64::MAX / 2
+            } else {
+                i * 37 % 100
+            })
+        })
+        .collect();
+    let (pfor_bytes, pfor) = write_auto_column(&field, &scalars, 4_096, EncodingChoice::Auto);
+    let (for_bytes, plain_for) =
+        write_auto_column(&field, &scalars, 4_096, EncodingChoice::ForBitPack);
+    assert!(
+        plain_for.data_len > 4 * pfor.data_len,
+        "{} vs {}",
+        plain_for.data_len,
+        pfor.data_len
+    );
+    for (bytes, meta, encoding) in [
+        (&pfor_bytes, &pfor, PageEncoding::PforFastLanes1024),
+        (&for_bytes, &plain_for, PageEncoding::ForBitPack),
+    ] {
+        let (encodings, full, selected) = decode_column(bytes, meta, &field, &[5, 688, 4_095]);
+        assert_eq!(encodings, [encoding]);
+        assert_eq!(full, scalars);
+        assert_eq!(
+            selected,
+            [
+                scalars[5].clone(),
+                scalars[688].clone(),
+                scalars[4_095].clone()
+            ]
+        );
+    }
+}
+
+#[test]
+fn small_chunks_never_emit_pfor() {
+    let field = Field::new("v", DataType::Int64, true);
+    let small = int_scalars(&DataType::Int64, 1_023, true, 5);
+    let (bytes, meta) = write_auto_column(&field, &small, 4_096, EncodingChoice::Auto);
+    let (encodings, full, _) = decode_column(&bytes, &meta, &field, &[0]);
+    assert!(
+        !encodings.contains(&PageEncoding::PforFastLanes1024),
+        "{encodings:?}"
+    );
+    assert_eq!(full, small);
+}
+
+#[test]
+fn pfor_page_predicates_match_decoded_evaluation() {
+    let field = Field::new("v", DataType::Int32, true);
+    let scalars = int_scalars(&DataType::Int32, 5_000, true, 11);
+    let (bytes, meta) = write_auto_column(&field, &scalars, 4_096, EncodingChoice::Auto);
+    let lit = ScalarValue::Int32;
+    let mut cases: Vec<Vec<EarlyPredicate>> = [
+        BinaryOp::Eq,
+        BinaryOp::NotEq,
+        BinaryOp::Lt,
+        BinaryOp::LtEq,
+        BinaryOp::Gt,
+        BinaryOp::GtEq,
+    ]
+    .into_iter()
+    .flat_map(|op| {
+        [i32::MIN, -1, 0, 5_000, 99_999, i32::MAX]
+            .map(|v| vec![EarlyPredicate::Cmp { op, lit: lit(v) }])
+    })
+    .collect();
+    cases.push(vec![EarlyPredicate::InSet(vec![
+        lit(i32::MIN),
+        lit(7),
+        lit(42),
+    ])]);
+    cases.push(vec![EarlyPredicate::Between {
+        low: lit(100),
+        high: lit(200),
+    }]);
+    cases.push(vec![
+        EarlyPredicate::IsNotNull,
+        EarlyPredicate::Cmp {
+            op: BinaryOp::Lt,
+            lit: lit(50_000),
+        },
+    ]);
+    let mut scratch = PageDecodeScratch::new();
+    let pages = column_pages(&bytes, &meta);
+    assert!(pages
+        .iter()
+        .all(|(entry, _)| entry.encoding == PageEncoding::PforFastLanes1024));
+    for (entry, raw) in &pages {
+        let page = decode_v2_page(raw, entry, &field, false, None, None, &mut scratch).unwrap();
+        let rows = entry.num_rows as usize;
+        let sparse = SelectivityVector::from_bitmap(Bitmap::from_bools(
+            &(0..rows).map(|i| i % 13 == 0).collect::<Vec<_>>(),
+        ));
+        for preds in &cases {
+            for initial in [None, Some(&sparse)] {
+                for need in [false, true] {
+                    let (sel, vec) = eval_v2_page_predicates(
+                        raw,
+                        entry,
+                        &field,
+                        false,
+                        None,
+                        None,
+                        None,
+                        preds,
+                        initial,
+                        need,
+                        &mut scratch,
+                    )
+                    .unwrap();
+                    let want = eval_early_predicates(preds, &page, initial).unwrap();
+                    assert_eq!(sel.to_indices(), want.to_indices(), "{preds:?}");
+                    if let Some(vec) = vec {
+                        assert_eq!(vec.len(), rows);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn greenfield_pfor_and_alp_keep_root_incompat_features_zero_and_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = goose_ir::Schema::new(vec![
+        Field::new("v", DataType::Int64, true),
+        Field::new("p64", DataType::Float64, true),
+        Field::new("p32", DataType::Float32, true),
+    ]);
+    let batch = |n: usize, seed: u64| {
+        let ints = int_scalars(&DataType::Int64, n, true, seed);
+        let f64s: Vec<ScalarValue> = (0..n)
+            .map(|i| {
+                if i % 41 == 0 {
+                    ScalarValue::Null(DataType::Float64)
+                } else if i % 997 == 7 {
+                    ScalarValue::Float64(-0.0)
+                } else {
+                    ScalarValue::Float64(((i as i64 * 17 + seed as i64) % 100_000) as f64 / 100.0)
+                }
+            })
+            .collect();
+        let f32s: Vec<ScalarValue> = (0..n)
+            .map(|i| {
+                if i % 37 == 0 {
+                    ScalarValue::Null(DataType::Float32)
+                } else {
+                    ScalarValue::Float32(((i as i64 * 13 + seed as i64) % 50_000) as f32 / 100.0)
+                }
+            })
+            .collect();
+        goose_vector::RowVector::new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int64, &ints).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Float64, &f64s).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Float32, &f32s).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let path = dir.path().join("auto.goose");
+    let mut writer = GooseFileWriter::create(&path).unwrap();
+    let mut table = writer
+        .begin_table("t", &schema, GooseWriteOptions::default(), &[])
+        .unwrap();
+    table.write_batch(&batch(8_192, 3)).unwrap();
+    table.finish().unwrap();
+    writer.finish().unwrap();
+    let _ = GooseColumnWriteOptions::default();
+
+    let features = |p: &std::path::Path| {
+        GooseDb::inspect_location(&p.to_string_lossy(), StorageCredentials::default())
+            .unwrap()
+            .root
+            .incompat_features
+    };
+    let rows = |p: &std::path::Path| {
+        let db =
+            GooseDb::inspect_location(&p.to_string_lossy(), StorageCredentials::default()).unwrap();
+        let source = db.open_table("t", Some("t")).unwrap();
+        let (morsels, _) = source.plan_morsels(None, &[], 65_536).unwrap();
+        morsels
+            .iter()
+            .flat_map(|m| source.read_morsel(m, 65_536).unwrap())
+            .map(|b| b.compact().num_rows)
+            .sum::<usize>()
+    };
+
+    assert_eq!(features(&path), 0);
+    GooseDb::append_batches(&path, "t", &schema, &[batch(10, 4)]).unwrap();
+    assert_eq!(features(&path), 0);
+    assert_eq!(rows(&path), 8_202);
+    crate::goose_db::compact_goose_db(&path, false).unwrap();
+    assert_eq!(features(&path), 0);
+    assert_eq!(rows(&path), 8_202);
+
+    // Direct column encoding check for AlpFloat on Float64 and Float32.
+    let f64_field = Field::new("p64", DataType::Float64, true);
+    let f64_vals: Vec<ScalarValue> = (0..4_096)
+        .map(|i| {
+            if i % 53 == 0 {
+                ScalarValue::Null(DataType::Float64)
+            } else if i == 17 {
+                ScalarValue::Float64(-0.0)
+            } else if i == 513 {
+                ScalarValue::Float64(f64::INFINITY)
+            } else {
+                ScalarValue::Float64((i * 19 % 50_000) as f64 / 100.0)
+            }
+        })
+        .collect();
+    let (alp_bytes, alp_meta) =
+        write_auto_column(&f64_field, &f64_vals, 4_096, EncodingChoice::Auto);
+    let (_plain_bytes, plain_meta) =
+        write_auto_column(&f64_field, &f64_vals, 4_096, EncodingChoice::Plain);
+    assert!(
+        plain_meta.data_len > 2 * alp_meta.data_len,
+        "{} vs {}",
+        plain_meta.data_len,
+        alp_meta.data_len
+    );
+    let (encs, full, selected) =
+        decode_column(&alp_bytes, &alp_meta, &f64_field, &[0, 17, 513, 4_095]);
+    assert_eq!(encs, [PageEncoding::AlpFloat]);
+    assert_eq!(full.len(), f64_vals.len());
+    if let ScalarValue::Float64(v) = full[17] {
+        assert_eq!(v.to_bits(), (-0.0f64).to_bits());
+    } else {
+        panic!("expected Float64 at row 17");
+    }
+    assert_eq!(selected.len(), 4);
 }

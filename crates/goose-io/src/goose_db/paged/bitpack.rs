@@ -40,95 +40,121 @@ pub(super) fn zigzag_decode(z: u64) -> i64 {
     ((z >> 1) as i64) ^ (-((z & 1) as i64))
 }
 
+/// Mask selecting the low `bw` bits (`bw` in `0..=64`).
+#[inline]
+pub(super) fn low_bits_mask(bw: u8) -> u64 {
+    match bw {
+        0 => 0,
+        64.. => u64::MAX,
+        _ => (1u64 << bw) - 1,
+    }
+}
+
+/// Packs `vals` LSB-first into a contiguous little-endian bit stream of `ceil(len * bw / 8)`
+/// bytes. Only the low `bw` bits of each value are stored.
 pub(in crate::goose_db) fn pack_u64_lanes(vals: &[u64], bw: u8, out: &mut Vec<u8>) {
     if bw == 0 || vals.is_empty() {
         return;
     }
-    if bw == 64 {
+    if bw >= 64 {
         out.reserve(vals.len() * 8);
         for &v in vals {
             out.extend_from_slice(&v.to_le_bytes());
         }
         return;
     }
-    let bw_usize = usize::from(bw);
-    let total_bytes = (vals.len() * bw_usize).div_ceil(8);
-    let base = out.len();
-    out.resize(base + total_bytes, 0);
-    let dst = &mut out[base..];
-    let mut bit_pos = 0usize;
+    let bw32 = u32::from(bw);
+    let mask = low_bits_mask(bw);
+    out.reserve((vals.len() * usize::from(bw)).div_ceil(8));
+    // `acc` holds `filled < 64` pending bits; each full word is flushed as 8 LE bytes.
+    let mut acc = 0u64;
+    let mut filled = 0u32;
     for &v in vals {
-        let byte_idx = bit_pos >> 3;
-        let bit_off = bit_pos & 7;
-        let mut rem = v << bit_off;
-        let mut bits_written = 0usize;
-        let mut bi = byte_idx;
-        while bits_written < bw_usize {
-            dst[bi] |= (rem & 0xFF) as u8;
-            let avail = if bi == byte_idx { 8 - bit_off } else { 8 };
-            bits_written += avail;
-            rem >>= 8;
-            bi += 1;
-            if bits_written < bw_usize && bi - byte_idx == 8 {
-                rem = v >> (64 - bit_off);
+        let v = v & mask;
+        acc |= v << filled;
+        let next = filled + bw32;
+        if next >= 64 {
+            out.extend_from_slice(&acc.to_le_bytes());
+            // `bw < 64` makes `filled > 0` here, so the shift is in range.
+            acc = v >> (64 - filled);
+            filled = next - 64;
+        } else {
+            filled = next;
+        }
+    }
+    let tail = (filled as usize).div_ceil(8);
+    out.extend_from_slice(&acc.to_le_bytes()[..tail]);
+}
+
+/// Reads the `mask`-wide value starting at absolute bit `bit` of an LSB-first stream. Bytes past
+/// the end of `src` read as zero.
+#[inline(always)]
+pub(super) fn read_packed_bits(src: &[u8], bit: usize, mask: u64) -> u64 {
+    let byte = bit >> 3;
+    let window = match src.get(byte..).and_then(<[u8]>::first_chunk::<16>) {
+        Some(chunk) => u128::from_le_bytes(*chunk),
+        None => {
+            let mut buf = [0u8; 16];
+            let rest = src.get(byte..).unwrap_or_default();
+            buf[..rest.len()].copy_from_slice(rest);
+            u128::from_le_bytes(buf)
+        }
+    };
+    ((window >> (bit & 7)) as u64) & mask
+}
+
+/// Calls `put(i, value)` for the `count` consecutive `bw`-bit values of an LSB-first stream, in
+/// order. Values past the end of `src` decode as zero.
+#[inline(always)]
+pub(super) fn unpack_bits_with(src: &[u8], count: usize, bw: u8, mut put: impl FnMut(usize, u64)) {
+    #[inline(always)]
+    fn widen<const W: usize>(
+        src: &[u8],
+        count: usize,
+        put: &mut impl FnMut(usize, u64),
+        read: impl Fn([u8; W]) -> u64,
+    ) {
+        let (chunks, _) = src.as_chunks::<W>();
+        let n = chunks.len().min(count);
+        for (i, c) in chunks[..n].iter().enumerate() {
+            put(i, read(*c));
+        }
+        for i in n..count {
+            put(i, 0);
+        }
+    }
+    match bw {
+        0 => (0..count).for_each(|i| put(i, 0)),
+        8 => widen::<1>(src, count, &mut put, |b| u64::from(b[0])),
+        16 => widen::<2>(src, count, &mut put, |b| u64::from(u16::from_le_bytes(b))),
+        32 => widen::<4>(src, count, &mut put, |b| u64::from(u32::from_le_bytes(b))),
+        64.. => widen::<8>(src, count, &mut put, u64::from_le_bytes),
+        _ => {
+            let mask = low_bits_mask(bw);
+            let bw = usize::from(bw);
+            // Values whose whole 8-byte window lies inside `src` take one unaligned load; widths
+            // above 57 bits may straddle 9 bytes and use the 16-byte window instead.
+            let fast = if bw <= 57 && src.len() >= 8 {
+                ((src.len() - 8) * 8 / bw + 1).min(count)
+            } else {
+                0
+            };
+            for i in 0..fast {
+                let bit = i * bw;
+                let word = u64::from_le_bytes(*src[bit >> 3..].first_chunk::<8>().unwrap());
+                put(i, (word >> (bit & 7)) & mask);
+            }
+            for i in fast..count {
+                put(i, read_packed_bits(src, i * bw, mask));
             }
         }
-        bit_pos += bw_usize;
     }
 }
 
 pub(in crate::goose_db) fn unpack_u64_lanes(src: &[u8], count: usize, bw: u8, dst: &mut Vec<u64>) {
     dst.clear();
-    dst.reserve(count);
-    if bw == 0 {
-        dst.resize(count, 0);
-        return;
-    }
-    if bw == 64 {
-        let take = count.min(src.len() / 8);
-        dst.extend(
-            src[..take * 8]
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|&chunk| u64::from_le_bytes(chunk)),
-        );
-        if dst.len() < count {
-            dst.resize(count, 0);
-        }
-        return;
-    }
-    let bw_usize = usize::from(bw);
-    let mask = (1u64 << bw) - 1;
-    let mut bit_pos = 0usize;
-    let src_len = src.len();
-    for _ in 0..count {
-        let byte_idx = bit_pos >> 3;
-        let bit_off = bit_pos & 7;
-        let val = if byte_idx + 8 <= src_len {
-            let word = u64::from_le_bytes(src[byte_idx..byte_idx + 8].try_into().unwrap());
-            let low = word >> bit_off;
-            if bit_off + bw_usize <= 64 {
-                low & mask
-            } else if byte_idx + 8 < src_len {
-                let high = u64::from(src[byte_idx + 8]) << (64 - bit_off);
-                (low | high) & mask
-            } else {
-                low & mask
-            }
-        } else if byte_idx < src_len {
-            let mut acc = 0u128;
-            let end = (byte_idx + 9).min(src_len);
-            for (k, &b) in src[byte_idx..end].iter().enumerate() {
-                acc |= u128::from(b) << (k * 8);
-            }
-            ((acc >> bit_off) as u64) & mask
-        } else {
-            0
-        };
-        dst.push(val);
-        bit_pos += bw_usize;
-    }
+    dst.resize(count, 0);
+    unpack_bits_with(src, count, bw, |i, v| dst[i] = v);
 }
 
 /// Unpacks ONLY the row positions named in `rows` from a tightly bit-packed LE stream.
@@ -139,53 +165,16 @@ pub(in crate::goose_db) fn unpack_u64_selected(
     dst: &mut Vec<u64>,
 ) {
     dst.clear();
-    dst.reserve(rows.len());
     if bw == 0 {
         dst.resize(rows.len(), 0);
         return;
     }
-    let src_len = src.len();
-    if bw == 64 {
-        for &r in rows {
-            let byte_idx = (r as usize).saturating_mul(8);
-            let val = if byte_idx + 8 <= src_len {
-                u64::from_le_bytes(src[byte_idx..byte_idx + 8].try_into().unwrap())
-            } else {
-                0
-            };
-            dst.push(val);
-        }
-        return;
-    }
-    let bw_usize = usize::from(bw);
-    let mask = (1u64 << bw) - 1;
-    for &r in rows {
-        let bit_pos = (r as usize) * bw_usize;
-        let byte_idx = bit_pos >> 3;
-        let bit_off = bit_pos & 7;
-        let val = if byte_idx + 8 <= src_len {
-            let word = u64::from_le_bytes(src[byte_idx..byte_idx + 8].try_into().unwrap());
-            let low = word >> bit_off;
-            if bit_off + bw_usize <= 64 {
-                low & mask
-            } else if byte_idx + 8 < src_len {
-                let high = u64::from(src[byte_idx + 8]) << (64 - bit_off);
-                (low | high) & mask
-            } else {
-                low & mask
-            }
-        } else if byte_idx < src_len {
-            let mut acc = 0u128;
-            let end = (byte_idx + 9).min(src_len);
-            for (k, &b) in src[byte_idx..end].iter().enumerate() {
-                acc |= u128::from(b) << (k * 8);
-            }
-            ((acc >> bit_off) as u64) & mask
-        } else {
-            0
-        };
-        dst.push(val);
-    }
+    let mask = low_bits_mask(bw);
+    let bw = usize::from(bw.min(64));
+    dst.extend(
+        rows.iter()
+            .map(|&r| read_packed_bits(src, r as usize * bw, mask)),
+    );
 }
 
 #[inline]

@@ -32,7 +32,6 @@ use goose_vector::Vector;
 
 use super::bitpack::decode_null_header;
 use super::bitpack::unpack_u64_lanes;
-use super::bitpack::unpack_u64_selected;
 use super::decode::PageDecodeScratch;
 use super::encode::IntLikeKind;
 use super::MAX_DICT_CARD;
@@ -139,76 +138,137 @@ pub(in crate::goose_db) fn decode_dict_vector(
 // Direct vectorized page decoding into `goose_vector::Vector`
 // =============================================================================
 
+/// Validates a `DictBitPack` page body (`[bw: u8][codes packed LSB-first]`) holding `num_rows`
+/// codes and returns `(bw, packed codes)`.
+fn dict_codes_body(body: &[u8], num_rows: usize) -> Result<(u8, &[u8]), IoError> {
+    let Some((&bw, packed)) = body.split_first() else {
+        exn::bail!(IoError::data_corruption("Empty DictBitPack page"));
+    };
+    if bw > 32 {
+        exn::bail!(IoError::data_corruption("Invalid DictBitPack bit width"));
+    }
+    let needed = num_rows
+        .checked_mul(usize::from(bw))
+        .ok_or_else(|| IoError::data_corruption("DictBitPack bit count overflow"))?
+        .div_ceil(8);
+    if needed > packed.len() {
+        exn::bail!(IoError::data_corruption("Truncated DictBitPack codes"));
+    }
+    Ok((bw, packed))
+}
+
+/// Reads the `bw`-bit code (`1..=32`) at `row`. A 32-bit code starting at bit offset `<= 7` spans
+/// at most 39 bits, so one little-endian 64-bit window always covers it; bytes past the end of
+/// `packed` read as zero.
+#[inline]
+fn read_packed_code(packed: &[u8], row: usize, bw: usize) -> u32 {
+    let bit = row * bw;
+    let byte = bit >> 3;
+    let word = match packed.get(byte..byte + 8) {
+        Some(w) => u64::from_le_bytes(w.try_into().unwrap()),
+        None => {
+            let tail = packed.get(byte..).unwrap_or_default();
+            let mut w = [0u8; 8];
+            w[..tail.len()].copy_from_slice(tail);
+            u64::from_le_bytes(w)
+        }
+    };
+    ((word >> (bit & 7)) & ((1u64 << bw) - 1)) as u32
+}
+
+/// Fails when a decoded code does not index the dictionary. Codes narrower than the dictionary
+/// cannot overflow it, so only wide codes are scanned.
+fn check_dict_codes(codes: &[u32], bw: u8, dict_len: usize) -> Result<(), IoError> {
+    let in_range = if (dict_len as u64) >> bw > 0 {
+        true
+    } else {
+        codes
+            .iter()
+            .copied()
+            .max()
+            .is_none_or(|m| (m as usize) < dict_len)
+    };
+    if !in_range {
+        exn::bail!(IoError::data_corruption("DictBitPack code out of bounds"));
+    }
+    Ok(())
+}
+
+/// Unpacks every code of a `DictBitPack` page straight into the output index buffer. Byte-aligned
+/// widths copy lanes directly; other widths read one 64-bit window per code.
 pub(super) fn decode_dict_codes(
     body: &[u8],
     num_rows: usize,
     dict_len: usize,
-    tmp: &mut Vec<u64>,
+    _tmp: &mut Vec<u64>,
 ) -> Result<AlignedBuffer<u32>, IoError> {
-    if body.is_empty() {
-        exn::bail!(IoError::data_corruption("Empty DictBitPack page"));
-    }
-    let bw = body[0];
-    if bw > 32 {
-        exn::bail!(IoError::data_corruption("Invalid DictBitPack bit width"));
-    }
-    let needed = if bw == 0 {
-        0
-    } else {
-        num_rows
-            .checked_mul(usize::from(bw))
-            .ok_or_else(|| IoError::data_corruption("DictBitPack bit count overflow"))?
-            .div_ceil(8)
-    };
-    if 1 + needed > body.len() {
-        exn::bail!(IoError::data_corruption("Truncated DictBitPack codes"));
-    }
-    unpack_u64_lanes(&body[1..], num_rows, bw, tmp);
+    let (bw, packed) = dict_codes_body(body, num_rows)?;
     let mut buf = MutableBuffer::<u32>::with_capacity(num_rows);
     buf.resize(num_rows, 0);
-    for (dst, &code) in buf.iter_mut().zip(tmp.iter()) {
-        if code as usize >= dict_len {
-            exn::bail!(IoError::data_corruption("DictBitPack code out of bounds"));
+    let out = buf.as_mut_slice();
+    match bw {
+        0 => {}
+        8 => {
+            for (dst, &b) in out.iter_mut().zip(packed) {
+                *dst = u32::from(b);
+            }
         }
-        *dst = code as u32;
+        16 => {
+            for (dst, lane) in out.iter_mut().zip(packed.as_chunks::<2>().0) {
+                *dst = u32::from(u16::from_le_bytes(*lane));
+            }
+        }
+        32 => {
+            for (dst, lane) in out.iter_mut().zip(packed.as_chunks::<4>().0) {
+                *dst = u32::from_le_bytes(*lane);
+            }
+        }
+        _ => {
+            let bw = usize::from(bw);
+            for (row, dst) in out.iter_mut().enumerate() {
+                *dst = read_packed_code(packed, row, bw);
+            }
+        }
     }
+    check_dict_codes(out, bw, dict_len)?;
     Ok(buf.freeze())
 }
 
+/// Unpacks only the codes at `active_rows` of a `DictBitPack` page into the output index buffer.
 pub(super) fn decode_dict_codes_selected(
     body: &[u8],
     num_rows: usize,
     dict_len: usize,
     active_rows: &[u32],
-    tmp: &mut Vec<u64>,
+    _tmp: &mut Vec<u64>,
 ) -> Result<AlignedBuffer<u32>, IoError> {
-    if body.is_empty() {
-        exn::bail!(IoError::data_corruption("Empty DictBitPack page"));
-    }
-    let bw = body[0];
-    if bw > 32 {
-        exn::bail!(IoError::data_corruption("Invalid DictBitPack bit width"));
-    }
-    let needed = if bw == 0 {
-        0
-    } else {
-        num_rows
-            .checked_mul(usize::from(bw))
-            .ok_or_else(|| IoError::data_corruption("DictBitPack bit count overflow"))?
-            .div_ceil(8)
-    };
-    if 1 + needed > body.len() {
-        exn::bail!(IoError::data_corruption("Truncated DictBitPack codes"));
-    }
-    unpack_u64_selected(&body[1..], active_rows, bw, tmp);
+    let (bw, packed) = dict_codes_body(body, num_rows)?;
     let mut buf = MutableBuffer::<u32>::with_capacity(active_rows.len());
     buf.resize(active_rows.len(), 0);
-    for (dst, &code) in buf.iter_mut().zip(tmp.iter()) {
-        if code as usize >= dict_len {
-            exn::bail!(IoError::data_corruption("DictBitPack code out of bounds"));
+    let out = buf.as_mut_slice();
+    match bw {
+        0 => {}
+        8 => {
+            for (dst, &r) in out.iter_mut().zip(active_rows) {
+                *dst = packed.get(r as usize).map_or(0, |&b| u32::from(b));
+            }
         }
-        *dst = code as u32;
+        16 => {
+            let lanes = packed.as_chunks::<2>().0;
+            for (dst, &r) in out.iter_mut().zip(active_rows) {
+                *dst = lanes
+                    .get(r as usize)
+                    .map_or(0, |l| u32::from(u16::from_le_bytes(*l)));
+            }
+        }
+        _ => {
+            let bw = usize::from(bw);
+            for (dst, &r) in out.iter_mut().zip(active_rows) {
+                *dst = read_packed_code(packed, r as usize, bw);
+            }
+        }
     }
+    check_dict_codes(out, bw, dict_len)?;
     Ok(buf.freeze())
 }
 
@@ -651,5 +711,90 @@ pub(super) fn materialize_dict_vector(
             })
             .to_flat(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::bitpack::pack_u64_lanes;
+    use super::super::bitpack::unpack_u64_selected;
+    use super::*;
+
+    fn page(codes: &[u64], bw: u8) -> Vec<u8> {
+        let mut body = vec![bw];
+        pack_u64_lanes(codes, bw, &mut body);
+        body
+    }
+
+    #[test]
+    fn dict_codes_unpack_every_width_into_indices() {
+        let mut tmp = Vec::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for bw in (0..=17u8).chain([24, 31, 32]) {
+            let dict_len = if bw == 32 { usize::MAX } else { 1usize << bw };
+            for rows in [0usize, 1, 7, 64, 1_001] {
+                let codes: Vec<u64> = (0..rows)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        if bw == 0 {
+                            0
+                        } else {
+                            state & ((1u64 << bw) - 1)
+                        }
+                    })
+                    .collect();
+                let body = page(&codes, bw);
+                let full = decode_dict_codes(&body, rows, dict_len, &mut tmp).unwrap();
+                let expected: Vec<u32> = codes.iter().map(|&c| c as u32).collect();
+                assert_eq!(full.as_slice(), expected.as_slice(), "bw {bw} rows {rows}");
+
+                // Selected rows, including positions past the page, match the lane unpacker.
+                let active: Vec<u32> = (0..rows as u32 + 3).step_by(3).collect();
+                let selected =
+                    decode_dict_codes_selected(&body, rows, dict_len, &active, &mut tmp).unwrap();
+                unpack_u64_selected(&body[1..], &active, bw, &mut tmp);
+                let expected: Vec<u32> = tmp.iter().map(|&c| c as u32).collect();
+                assert_eq!(
+                    selected.as_slice(),
+                    expected.as_slice(),
+                    "bw {bw} rows {rows}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dict_codes_reject_corrupt_pages() {
+        let mut tmp = Vec::new();
+        let corrupt = |r: Result<AlignedBuffer<u32>, IoError>| {
+            assert_eq!(r.err().unwrap().code, goose_ir::ErrorCode::DataCorruption);
+        };
+        // Codes 0..=4 against a 4-entry dictionary, at a byte-aligned and an unaligned width.
+        for bw in [3u8, 8, 16] {
+            let body = page(&[0, 1, 2, 3, 4], bw);
+            corrupt(decode_dict_codes(&body, 5, 4, &mut tmp));
+            corrupt(decode_dict_codes_selected(&body, 5, 4, &[4], &mut tmp));
+            assert!(decode_dict_codes_selected(&body, 5, 4, &[0, 3], &mut tmp).is_ok());
+            assert!(decode_dict_codes(&body, 5, 5, &mut tmp).is_ok());
+            // Truncated packed codes.
+            corrupt(decode_dict_codes(&body[..body.len() - 1], 5, 5, &mut tmp));
+        }
+        corrupt(decode_dict_codes(&[], 0, 1, &mut tmp));
+        corrupt(decode_dict_codes(&[33], 0, 1, &mut tmp));
+        corrupt(decode_dict_codes(&[0], 3, 0, &mut tmp));
+        assert_eq!(
+            decode_dict_codes(&[0], 3, 1, &mut tmp).unwrap().as_slice(),
+            &[0, 0, 0]
+        );
+        // A 65,536-entry dictionary takes 16-bit codes.
+        let body = page(&[0, 65_535, 300], 16);
+        assert_eq!(
+            decode_dict_codes(&body, 3, 65_536, &mut tmp)
+                .unwrap()
+                .as_slice(),
+            &[0, 65_535, 300]
+        );
     }
 }
