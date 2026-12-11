@@ -105,7 +105,9 @@ pub(super) struct PagedColumnMeta {
     pub(super) zstd_dict: Option<BlockSpan>,
     pub(super) page_count: u32,
     pub(super) physical_type: fb::PhysicalType,
-    /// Optional page-level dictionary inverted bitmap (see `skip_index`).
+    /// Optional page-level dictionary inverted bitmap (see `skip_index`), held only between
+    /// encoding the chunk and writing it immediately after the chunk's `page_index`. Read metadata
+    /// never carries the bytes; `ColumnChunkMeta::page_dict_mask` locates them instead.
     pub(super) page_dict_masks: Option<Bytes>,
     /// Optional stripe Bloom filter over the chunk's non-null values (see `skip_index`).
     pub(super) bloom_filter: Option<Bytes>,

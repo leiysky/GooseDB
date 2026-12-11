@@ -54,6 +54,9 @@ use super::packed_exec::try_update_packed_agg_on_page;
 use super::packed_exec::PackedColPage;
 use super::prefetch::check_coalesce_whole_col;
 use super::prefetch::slice_coalesced_paged_col;
+use super::prefetch::verified_page_dict_mask;
+use super::prefetch::wanted_page_dict_mask;
+use super::prefetch::PAGE_DICT_MASK_SLOT;
 use super::GooseFilterStage;
 use super::GooseMorsel;
 use super::GooseMorselLease;
@@ -863,6 +866,7 @@ impl GooseMorselCursor {
                         dict,
                         fsst,
                         zdict.map(|b| Bytes::copy_from_slice(&b)),
+                        None,
                         shared_data,
                         local_data,
                     )?;
@@ -894,6 +898,13 @@ impl GooseMorselCursor {
                 meta_ranges.push((p.page_index.offset, p.page_index.compressed_len as usize));
                 meta_slots.push((i, 0, Some(p.page_index)));
             }
+            // The bitmap immediately follows `page_index`, contiguous with `[dict .. page_index]`
+            // so a filtered scan fetches all three in one range read without bridging other
+            // columns.
+            if let Some(m) = wanted_page_dict_mask(&self.columns[i], i, &self.stages) {
+                meta_ranges.push((m.offset, m.compressed_len as usize));
+                meta_slots.push((i, PAGE_DICT_MASK_SLOT, Some(m)));
+            }
         }
         Ok((meta_ranges, meta_slots))
     }
@@ -909,6 +920,7 @@ impl GooseMorselCursor {
         dict_bytes: Option<Bytes>,
         fsst_bytes: Option<Bytes>,
         zdict_bytes: Option<Bytes>,
+        page_dict_masks: Option<Bytes>,
         shared_prefetched_data: Option<Bytes>,
         local_prefetched_data: Option<Bytes>,
     ) -> Result<(), IoError> {
@@ -935,6 +947,7 @@ impl GooseMorselCursor {
             raw_zdict: zdict_bytes,
             narrow_decimal_i64: narrow_dec,
             prefetched_data: shared_prefetched_data,
+            page_dict_masks,
         });
         if let Some(shared_stripe) = self.morsel.shared_meta.as_ref() {
             let mut guard = shared_stripe.cols.lock();
@@ -970,9 +983,12 @@ impl GooseMorselCursor {
         let mut raw_fsst: Vec<Option<Bytes>> = vec![None; col_count];
         let mut raw_zdict: Vec<Option<Bytes>> = vec![None; col_count];
         let mut raw_data: Vec<Option<Bytes>> = vec![None; col_count];
+        let mut raw_masks: Vec<Option<Bytes>> = vec![None; col_count];
 
         for ((col_i, kind, span), bytes) in slots.into_iter().zip(bytes_list) {
-            if kind == 4 {
+            if kind == PAGE_DICT_MASK_SLOT {
+                raw_masks[col_i] = verified_page_dict_mask(span.as_ref(), bytes);
+            } else if kind == 4 {
                 let p = &self.columns[col_i].paged;
                 let (data, idx, dict, fsst, zdict) = slice_coalesced_paged_col(p, &bytes)?;
                 raw_data[col_i] = Some(data);
@@ -1004,6 +1020,7 @@ impl GooseMorselCursor {
                     raw_dict[i].take(),
                     raw_fsst[i].take(),
                     raw_zdict[i].take(),
+                    raw_masks[i].take(),
                     if has_shared { data_b.clone() } else { None },
                     if has_shared { None } else { data_b },
                 )?;
@@ -1055,10 +1072,7 @@ impl GooseMorselCursor {
             let pages = match (
                 meta,
                 dict_mask.as_deref(),
-                self.columns[stage.local_col]
-                    .paged
-                    .page_dict_masks
-                    .as_deref(),
+                meta.and_then(|m| m.shared.page_dict_masks.as_deref()),
             ) {
                 (Some(meta), Some(mask), Some(bitmap)) if predicates_reject_nulls(&stage.preds) => {
                     pages_with_selected_codes(bitmap, mask, meta.shared.index.pages.len())

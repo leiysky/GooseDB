@@ -220,14 +220,13 @@ table StripeBatch {
   retired_blocks_columns: [ubyte] (deprecated);
   chunk_metadata: [IndexedKeyValue];
 
-  // Optional advisory pruning indexes (dense `N + 1` offsets when present; an empty entry means
-  // the chunk has none). Readers that do not recognize these fields read the file identically,
-  // and readers ignore a malformed pool or entry instead of rejecting the file.
+  // Optional advisory pruning indexes. Readers that do not recognize these fields read the file
+  // identically, and readers ignore a malformed span or entry instead of rejecting the file.
 
-  /// Per-chunk page-level dictionary inverted bitmaps for `Paged` columns whose pages use
-  /// `DictBitPack`: `dict_len * ceil(page_count / 8)` bytes, code-major. Bit `p % 8` of byte
-  /// `code * ceil(page_count / 8) + p / 8` is set when page `p` contains dictionary code `code`.
-  page_dict_masks: PackedBytePool;
+  /// Retired slot (field ID 21) for page-level dictionary bitmaps stored inline in the catalog;
+  /// kept so later field IDs keep their vtable slots. Readers ignore any bytes a file still
+  /// carries here.
+  page_dict_masks: PackedBytePool (deprecated);
   /// Retired slot (field ID 22) for Bloom filters stored inline in the catalog; kept so later
   /// field IDs keep their vtable slots. Readers ignore any bytes a file still carries here.
   bloom_filters: PackedBytePool (deprecated);
@@ -239,6 +238,17 @@ table StripeBatch {
   /// bytes. Planning reads a filter only to probe an equality or `IN` predicate, and treats a
   /// span outside the committed data or a checksum mismatch as an absent filter.
   bloom_spans: [IndexedBlockSpan];
+  /// Sparse per-chunk page-level dictionary inverted bitmaps for `Paged` columns whose pages use
+  /// `DictBitPack`, stored in the data area immediately after the column's `page_index` (sorted by
+  /// `chunk_idx`; chunks without a bitmap have no entry). Each span covers
+  /// `rows * ceil(page_count / 8)` bytes, code-major, where `rows` is the dictionary length or a
+  /// power-of-two bucket count; bit `p % 8` of byte `row * ceil(page_count / 8) + p / 8` is set
+  /// when page `p` holds a code of that row. Spans have `compressed_len == uncompressed_len` and a
+  /// CRC32 of the bytes. A scan reads a bitmap only for a dictionary column filtered by predicates
+  /// that reject NULL (contiguous with `[dict .. page_index]`, outside `[data .. page_index]`),
+  /// and treats a span outside the committed data, a checksum mismatch or a length that fits no
+  /// layout as an absent bitmap.
+  page_dict_mask_spans: [IndexedBlockSpan];
 }
 
 /// Table-level sort / clustering key descriptor (references `Field.id`).

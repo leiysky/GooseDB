@@ -100,9 +100,9 @@ A segment of at most `64 KiB` is stored uncompressed (`catalog_codec = 0`), so r
 | `dict_spans`, `fsst_spans`, `zstd_dict_spans` | sparse | `IndexedBlockSpan` sidecars sorted by chunk index |
 | `blob_spans` | sparse | Reserved; never written by v1 |
 | `chunk_metadata` | sparse | `IndexedKeyValue` entries sorted by chunk index |
-| `page_dict_masks`, `bloom_filters` | `PackedBytePool` | Optional skip indexes (field IDs 21 and 22, see [Skip Indexes](#skip-indexes)) |
+| `bloom_spans`, `page_dict_mask_spans` | sparse | Optional skip indexes (field IDs 23 and 24, see [Skip Indexes](#skip-indexes)) |
 
-Field ID 19 of `StripeBatch` is a retired, deprecated slot. It is never written and keeps `chunk_metadata` at field ID 20.
+Field IDs 19, 21 and 22 of `StripeBatch` are retired, deprecated slots that keep later fields at their IDs. Field 19 was never written. Fields 21 (`page_dict_masks`) and 22 (`bloom_filters`) held skip indexes inline in the catalog in earlier files; readers ignore any bytes they still carry.
 
 `BlockSpan` is a 24-byte struct: `offset: u64`, `compressed_len: u32`, `uncompressed_len: u32`, `crc32: u32` over the stored bytes, and a zero `reserved: u32`. `IndexedBlockSpan` prefixes it with `chunk_idx: u32` and a reserved `u32`.
 
@@ -110,16 +110,16 @@ Field ID 19 of `StripeBatch` is a retired, deprecated slot. It is never written 
 
 ### Skip Indexes
 
-`page_dict_masks` and `bloom_filters` are optional `PackedBytePool` fields with one entry per chunk. An empty entry means the chunk has no index. Neither field sets an `incompat_features` bit, so a reader that predates them skips the fields and reads the file identically. A reader ignores a pool whose offsets do not cover all `S * C` chunks and an entry whose size does not match its column, and then reads every page or stripe.
+Skip indexes live in the data area, so the catalog size depends only on the schema and the stripe count. `bloom_spans` and `page_dict_mask_spans` are sparse `IndexedBlockSpan` tables sorted by chunk index; a chunk without an index has no entry. Each span is stored uncompressed (`compressed_len == uncompressed_len`) with a CRC32 of its bytes. A chunk's page-level dictionary bitmap immediately follows its `page_index` (outside the `[data .. page_index]` whole-column window for unfiltered scans, yet contiguous with `[dict .. page_index]` for single-request filtered metadata reads), while a stripe's Bloom filters follow its column chunks in column order so planning can read them in one batch. Neither field sets an `incompat_features` bit, so a reader that predates them reads the file identically. A reader treats a span outside the committed data, a length outside the bounds below, a checksum mismatch or an entry whose size does not match its column as an absent index, and then reads every page or stripe.
 
 | Field | Written for | Entry layout |
 | --- | --- | --- |
-| `page_dict_masks` | Dictionary-encoded chunks with at least 2 pages, at most `4,096` codes and at most `4 KiB` of bitmap | `dict_len * ceil(page_count / 8)` bytes, code-major. Bit `p % 8` of byte `code * ceil(page_count / 8) + p / 8` is set when page `p` holds `code`. |
-| `bloom_filters` | Non-dictionary `BIGINT`, `UBIGINT`, `DECIMAL`, `VARCHAR` and `VARBINARY` chunks with at least `1,024` non-null values and `2..=32,768` distinct values | 8-byte header (`version = 1`, `hash = 1`, two zero bytes, little-endian `u32` block count from `1` to `1,024`), then the blocks: 32 bytes each, eight little-endian `u32` words. |
+| `page_dict_mask_spans` | Dictionary-encoded chunks with at least 2 pages and at most `4 KiB` of bitmap | `rows * ceil(page_count / 8)` bytes, code-major, where `rows` is the dictionary length (up to `4,096` codes) or a power-of-two bucket count of at least `64` that is smaller than the dictionary; code `c` maps to row `c` or `c & (rows - 1)`. Bit `p % 8` of byte `row * ceil(page_count / 8) + p / 8` is set when page `p` holds a code of that row. |
+| `bloom_spans` | Non-dictionary `INTEGER`, `DATE`, `BIGINT`, `UBIGINT`, `DECIMAL`, `VARCHAR` and `VARBINARY` chunks with at least `1,024` non-null values and `2..=32,768` distinct values | 8-byte header (`version = 1`, `hash = 1`, two zero bytes, little-endian `u32` block count from `1` to `1,024`), then the blocks: 32 bytes each, eight little-endian `u32` words. |
 
-Each distinct non-null value is hashed with XXH3-64 (seed `0`) over its little-endian `i64`, `u64` or `i128` decimal mantissa, or over its raw UTF-8 or binary bytes. Hash `h` selects block `((h >> 32) * block_count) >> 32`. Word `i` of that block sets bit `((h as u32) * SALT[i]) >> 27` (wrapping `u32` multiply), with `SALT = [0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31]`. Writers size the filter at 10 bits per distinct value.
+Planning reads a stripe's Bloom filters only to probe an equality or `IN` predicate. A scan reads a chunk's page-level dictionary bitmap only for a dictionary column filtered by predicates that reject NULL, in the same batched read as the column's dictionary and page index. Opening a file, `COUNT(*)`, unfiltered scans and predicates that can select NULL read neither index.
 
-One encoded catalog snapshot or delta holds at most `8 MiB` of skip-index bytes. Chunks past the budget, in chunk-index order, are written without indexes.
+Each distinct non-null value is hashed with XXH3-64 (seed `0`) over its little-endian `i64` (`INTEGER` and `DATE` values widened to 64 bits), `u64` or `i128` decimal mantissa, or over its raw UTF-8 or binary bytes. Hash `h` selects block `((h >> 32) * block_count) >> 32`. Word `i` of that block sets bit `((h as u32) * SALT[i]) >> 27` (wrapping `u32` multiply), with `SALT = [0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31]`. Writers size the filter at 10 bits per distinct value.
 
 ## Types
 

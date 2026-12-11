@@ -972,6 +972,9 @@ fn append_fragment(
                 copy_span(span)?;
             }
             copy_span(&mut paged.page_index)?;
+            if let Some(span) = &mut col.page_dict_mask {
+                copy_span(span)?;
+            }
         }
         // Keep the stripe's Bloom filters together after its column chunks.
         for span in stripe.columns.iter_mut().filter_map(|c| c.bloom.as_mut()) {

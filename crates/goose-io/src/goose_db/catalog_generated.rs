@@ -3721,8 +3721,8 @@ pub mod goose {
             pub const VT_ZSTD_DICT_SPANS: ::flatbuffers::VOffsetT = 38;
             pub const VT_BLOB_SPANS: ::flatbuffers::VOffsetT = 40;
             pub const VT_CHUNK_METADATA: ::flatbuffers::VOffsetT = 44;
-            pub const VT_PAGE_DICT_MASKS: ::flatbuffers::VOffsetT = 46;
             pub const VT_BLOOM_SPANS: ::flatbuffers::VOffsetT = 50;
+            pub const VT_PAGE_DICT_MASK_SPANS: ::flatbuffers::VOffsetT = 52;
 
             #[inline]
             pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -3739,11 +3739,11 @@ pub mod goose {
                 args: &'args StripeBatchArgs<'args>,
             ) -> ::flatbuffers::WIPOffset<StripeBatch<'bldr>> {
                 let mut builder = StripeBatchBuilder::new(_fbb);
+                if let Some(x) = args.page_dict_mask_spans {
+                    builder.add_page_dict_mask_spans(x);
+                }
                 if let Some(x) = args.bloom_spans {
                     builder.add_bloom_spans(x);
-                }
-                if let Some(x) = args.page_dict_masks {
-                    builder.add_page_dict_masks(x);
                 }
                 if let Some(x) = args.chunk_metadata {
                     builder.add_chunk_metadata(x);
@@ -4056,23 +4056,6 @@ pub mod goose {
                     >>(StripeBatch::VT_CHUNK_METADATA, None)
                 }
             }
-            /// Per-chunk page-level dictionary inverted bitmaps for `Paged` columns whose pages use
-            /// `DictBitPack`: `dict_len * ceil(page_count / 8)` bytes, code-major. Bit `p % 8` of
-            /// byte `code * ceil(page_count / 8) + p / 8` is set when page `p` contains dictionary
-            /// code `code`.
-            #[inline]
-            pub fn page_dict_masks(&self) -> Option<PackedBytePool<'a>> {
-                // Safety:
-                // Created from valid Table for this object
-                // which contains a valid value in this slot
-                unsafe {
-                    self._tab
-                        .get::<::flatbuffers::ForwardsUOffset<PackedBytePool>>(
-                            StripeBatch::VT_PAGE_DICT_MASKS,
-                            None,
-                        )
-                }
-            }
             /// Sparse per-chunk Split-Block Bloom Filters over non-null values, stored in the data
             /// area after the stripe's column chunks (sorted by `chunk_idx`; chunks without a
             /// filter have no entry). Each span covers an 8-byte header (`version = 1`, `hash = 1`
@@ -4090,6 +4073,30 @@ pub mod goose {
                     self._tab.get::<::flatbuffers::ForwardsUOffset<
                         ::flatbuffers::Vector<'a, IndexedBlockSpan>,
                     >>(StripeBatch::VT_BLOOM_SPANS, None)
+                }
+            }
+            /// Sparse per-chunk page-level dictionary inverted bitmaps for `Paged` columns whose
+            /// pages use `DictBitPack`, stored in the data area immediately after the column's
+            /// `page_index` (sorted by `chunk_idx`; chunks without a bitmap have no entry). Each
+            /// span covers `rows * ceil(page_count / 8)` bytes, code-major, where `rows` is the
+            /// dictionary length or a power-of-two bucket count; bit `p % 8` of byte
+            /// `row * ceil(page_count / 8) + p / 8` is set when page `p` holds a code of that row.
+            /// Spans have `compressed_len == uncompressed_len` and a CRC32 of the bytes. A scan
+            /// reads a bitmap only for a dictionary column filtered by predicates that reject NULL
+            /// (contiguous with `[dict .. page_index]`, outside `[data .. page_index]`), and treats
+            /// a span outside the committed data, a checksum mismatch or a length that fits no
+            /// layout as an absent bitmap.
+            #[inline]
+            pub fn page_dict_mask_spans(
+                &self,
+            ) -> Option<::flatbuffers::Vector<'a, IndexedBlockSpan>> {
+                // Safety:
+                // Created from valid Table for this object
+                // which contains a valid value in this slot
+                unsafe {
+                    self._tab.get::<::flatbuffers::ForwardsUOffset<
+                        ::flatbuffers::Vector<'a, IndexedBlockSpan>,
+                    >>(StripeBatch::VT_PAGE_DICT_MASK_SPANS, None)
                 }
             }
         }
@@ -4121,8 +4128,8 @@ pub mod goose {
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, IndexedBlockSpan>>>("zstd_dict_spans", Self::VT_ZSTD_DICT_SPANS, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, IndexedBlockSpan>>>("blob_spans", Self::VT_BLOB_SPANS, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<IndexedKeyValue>>>>("chunk_metadata", Self::VT_CHUNK_METADATA, false)?
-     .visit_field::<::flatbuffers::ForwardsUOffset<PackedBytePool>>("page_dict_masks", Self::VT_PAGE_DICT_MASKS, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, IndexedBlockSpan>>>("bloom_spans", Self::VT_BLOOM_SPANS, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, IndexedBlockSpan>>>("page_dict_mask_spans", Self::VT_PAGE_DICT_MASK_SPANS, false)?
      .finish();
                 Ok(())
             }
@@ -4158,8 +4165,9 @@ pub mod goose {
                     ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<IndexedKeyValue<'a>>>,
                 >,
             >,
-            pub page_dict_masks: Option<::flatbuffers::WIPOffset<PackedBytePool<'a>>>,
             pub bloom_spans:
+                Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, IndexedBlockSpan>>>,
+            pub page_dict_mask_spans:
                 Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, IndexedBlockSpan>>>,
         }
         impl<'a> Default for StripeBatchArgs<'a> {
@@ -4186,8 +4194,8 @@ pub mod goose {
                     zstd_dict_spans: None,
                     blob_spans: None,
                     chunk_metadata: None,
-                    page_dict_masks: None,
                     bloom_spans: None,
+                    page_dict_mask_spans: None,
                 }
             }
         }
@@ -4399,17 +4407,6 @@ pub mod goose {
                 );
             }
             #[inline]
-            pub fn add_page_dict_masks(
-                &mut self,
-                page_dict_masks: ::flatbuffers::WIPOffset<PackedBytePool<'b>>,
-            ) {
-                self.fbb_
-                    .push_slot_always::<::flatbuffers::WIPOffset<PackedBytePool>>(
-                        StripeBatch::VT_PAGE_DICT_MASKS,
-                        page_dict_masks,
-                    );
-            }
-            #[inline]
             pub fn add_bloom_spans(
                 &mut self,
                 bloom_spans: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, IndexedBlockSpan>>,
@@ -4417,6 +4414,18 @@ pub mod goose {
                 self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
                     StripeBatch::VT_BLOOM_SPANS,
                     bloom_spans,
+                );
+            }
+            #[inline]
+            pub fn add_page_dict_mask_spans(
+                &mut self,
+                page_dict_mask_spans: ::flatbuffers::WIPOffset<
+                    ::flatbuffers::Vector<'b, IndexedBlockSpan>,
+                >,
+            ) {
+                self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                    StripeBatch::VT_PAGE_DICT_MASK_SPANS,
+                    page_dict_mask_spans,
                 );
             }
             #[inline]
@@ -4459,8 +4468,8 @@ pub mod goose {
                 ds.field("zstd_dict_spans", &self.zstd_dict_spans());
                 ds.field("blob_spans", &self.blob_spans());
                 ds.field("chunk_metadata", &self.chunk_metadata());
-                ds.field("page_dict_masks", &self.page_dict_masks());
                 ds.field("bloom_spans", &self.bloom_spans());
+                ds.field("page_dict_mask_spans", &self.page_dict_mask_spans());
                 ds.finish()
             }
         }
