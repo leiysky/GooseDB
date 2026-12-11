@@ -51,25 +51,54 @@ use crate::goose_db::encoding::fixed_bytes;
 use crate::goose_db::io_error;
 use crate::IoError;
 
-/// Capacity of a trained column dictionary. It is stored once per column chunk as the `zstd_dict`
-/// sidecar, so it stays small next to the pages it primes.
-const TRAINED_ZSTD_DICT_BYTES: usize = 8 << 10;
+/// Smallest capacity of a trained column dictionary. It is stored once per column chunk as the
+/// `zstd_dict` sidecar, so it stays small next to the pages it primes.
+const MIN_TRAINED_ZSTD_DICT_BYTES: usize = 8 << 10;
+/// Largest capacity of a trained column dictionary, reached by pages of 512 KiB.
+const MAX_TRAINED_ZSTD_DICT_BYTES: usize = 64 << 10;
 /// Fewer sampled payload bytes than this do not train a dictionary that generalizes past them.
 const MIN_ZSTD_DICT_TRAINING_BYTES: usize = 16 << 10;
-/// Bounds the training cost per column chunk.
-const MAX_ZSTD_DICT_TRAINING_BYTES: usize = 128 << 10;
+/// Sampled bytes a dictionary is trained from: at least this many, and eight per byte of
+/// capacity, which bounds the training cost per column chunk at 512 KiB.
+const BASE_ZSTD_DICT_TRAINING_BYTES: usize = 128 << 10;
 
-/// Trains a Zstd dictionary of at most `TRAINED_ZSTD_DICT_BYTES` from row samples, each row being
-/// one training sample. Returns `None` when the rows hold fewer than
-/// `MIN_ZSTD_DICT_TRAINING_BYTES` or training finds no useful content.
-pub(super) fn train_zstd_dict<'a>(rows: impl IntoIterator<Item = &'a [u8]>) -> Option<Vec<u8>> {
-    let mut data = Vec::with_capacity(MAX_ZSTD_DICT_TRAINING_BYTES);
+/// Capacity and training sample size of a column dictionary for pages of `avg_page_bytes`.
+///
+/// Within a page, Zstd pays for the first occurrence of every repeated token, such as a URL path
+/// or a log template, so a page holding more distinct tokens needs a larger dictionary to prime
+/// it. The capacity is an eighth of a page, from `MIN_TRAINED_ZSTD_DICT_BYTES` to
+/// `MAX_TRAINED_ZSTD_DICT_BYTES`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ZstdDictBudget {
+    pub(super) capacity: usize,
+    pub(super) training_bytes: usize,
+}
+
+impl ZstdDictBudget {
+    pub(super) fn for_page_bytes(avg_page_bytes: usize) -> Self {
+        let capacity =
+            (avg_page_bytes / 8).clamp(MIN_TRAINED_ZSTD_DICT_BYTES, MAX_TRAINED_ZSTD_DICT_BYTES);
+        Self {
+            capacity,
+            training_bytes: (capacity * 8).max(BASE_ZSTD_DICT_TRAINING_BYTES),
+        }
+    }
+}
+
+/// Trains a Zstd dictionary of at most `budget.capacity` bytes from row samples, each row being
+/// one training sample, stopping at `budget.training_bytes`. Returns `None` when the rows hold
+/// fewer than `MIN_ZSTD_DICT_TRAINING_BYTES` or training finds no useful content.
+pub(super) fn train_zstd_dict<'a>(
+    rows: impl IntoIterator<Item = &'a [u8]>,
+    budget: ZstdDictBudget,
+) -> Option<Vec<u8>> {
+    let mut data = Vec::with_capacity(budget.training_bytes);
     let mut sizes = Vec::new();
     for row in rows {
         if row.is_empty() {
             continue;
         }
-        if data.len() + row.len() > MAX_ZSTD_DICT_TRAINING_BYTES {
+        if data.len() + row.len() > budget.training_bytes {
             break;
         }
         data.extend_from_slice(row);
@@ -78,7 +107,7 @@ pub(super) fn train_zstd_dict<'a>(rows: impl IntoIterator<Item = &'a [u8]>) -> O
     if data.len() < MIN_ZSTD_DICT_TRAINING_BYTES {
         return None;
     }
-    zstd::dict::from_continuous(&data, &sizes, TRAINED_ZSTD_DICT_BYTES)
+    zstd::dict::from_continuous(&data, &sizes, budget.capacity)
         .ok()
         .filter(|dict| !dict.is_empty())
 }

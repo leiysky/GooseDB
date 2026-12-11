@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::io::Seek;
 use std::io::Write;
 
@@ -35,13 +36,16 @@ use super::index::PageEntry;
 use super::index::PageMinMax;
 use super::index::SubBlockEntry;
 use super::zstd_dict::train_zstd_dict;
+use super::zstd_dict::ZstdDictBudget;
 use super::zstd_dict::ZstdDictPageCompressor;
 use super::PageCodec;
 use super::PageEncoding;
 use super::PagedColumnMeta;
+use super::DICT_ENTRIES_ZSTD;
 use super::MAX_DICT_CARD;
 use super::MAX_MINMAX_BYTES;
 use super::MAX_PAGE_SUB_BLOCK_BYTES;
+use super::MAX_ZSTD_DICT_ENTRY_BYTES;
 use super::MINMAX_BYTES_TRUNC_HI;
 use super::MINMAX_BYTES_TRUNC_LO;
 use crate::goose_db::catalog_generated::goose::format as fb;
@@ -105,11 +109,20 @@ pub(super) fn encode_utf8_plain_body<'a>(
 /// Dictionaries up to this many entries are accepted on cardinality alone; larger ones must also
 /// shrink the payload (see `dict_pays_off`).
 const SMALL_DICT_CARD: usize = 4_096;
-/// Fewest repeated values in the first 4,096 rows for which a stripe dictionary stays worth
-/// building. In rows drawn at random from `k` values, about `4,096^2 / (2k)` rows repeat an
-/// earlier value, which is 128 even at `k = MAX_DICT_CARD`, so fewer repeats indicate a column far
-/// above the dictionary limit.
+/// Fewest repeated values in 4,096 rows for which a stripe dictionary stays worth building. In
+/// rows drawn at random from `k` values, about `4,096^2 / (2k)` rows repeat an earlier value, which
+/// is 128 even at `k = MAX_DICT_CARD`, so fewer repeats indicate a column far above the dictionary
+/// limit.
 const MIN_DICT_PREFIX_REPEATS: usize = 32;
+/// Rows sampled across a stripe of at least `SPREAD_SAMPLE_MIN_ROWS` rows before a dictionary is
+/// abandoned for a unique 4,096-row prefix.
+const SPREAD_SAMPLE_ROWS: usize = 4_096;
+/// Fewest stripe rows for which a unique prefix is confirmed on rows spread across the stripe. A
+/// value may first appear in the prefix and repeat only later, as in sequential or clustered
+/// keys; smaller stripes have too few rows after the prefix to repay the dictionary.
+const SPREAD_SAMPLE_MIN_ROWS: usize = 32_768;
+/// Fewest raw entry bytes for which a dictionary sidecar is compressed.
+const MIN_ZSTD_DICT_ENTRY_BYTES: usize = 4 << 10;
 /// Fewest rows for which FSST is trained (or four pages, when pages are smaller).
 const FSST_MIN_ROWS: usize = 1_024;
 /// Fewest sampled plain page bytes for which FSST is trained.
@@ -117,38 +130,97 @@ const FSST_MIN_SAMPLE_BYTES: usize = 2 << 10;
 /// Sampled row bytes an FSST symbol table is trained from.
 const FSST_TRAINING_BYTES: usize = 24 << 10;
 /// Sampled pages at least this large on average give per-page Zstd enough history on their own,
-/// so no column dictionary is trained.
-const ZSTD_DICT_MAX_AVG_PAGE_BYTES: usize = 32 << 10;
+/// so no column dictionary is trained. Below it, a trained dictionary is still kept only when it
+/// saves at least 8% on held-out pages, so this bound mainly limits training cost.
+const ZSTD_DICT_MAX_AVG_PAGE_BYTES: usize = 512 << 10;
 
 /// True when the first `valid_seen` non-null rows of an automatically encoded column already hold
 /// too many distinct values (`distinct`) for a dictionary to pay off. Checked once at 512 rows,
-/// which catches near-unique values in small stripes, and once at 4,096 rows.
+/// which catches near-unique values in small stripes, and once at 4,096 rows. In stripes of at
+/// least `SPREAD_SAMPLE_MIN_ROWS` rows the 4,096-row result is only a candidate, confirmed by
+/// `spread_sample_too_distinct`.
 fn dict_prefix_too_distinct(valid_seen: usize, distinct: usize, num_rows: usize) -> bool {
     match valid_seen {
         512 => distinct > 480 && num_rows < 16_384,
         4_096 => {
-            (distinct * 4 > valid_seen * 3 && num_rows < 32_768)
+            (distinct * 4 > valid_seen * 3 && num_rows < SPREAD_SAMPLE_MIN_ROWS)
                 || distinct + MIN_DICT_PREFIX_REPEATS > valid_seen
         }
         _ => false,
     }
 }
 
-/// True when an automatic dictionary of `dict` over `valid_rows` non-null rows (of `num_rows`
-/// rows whose values total `payload_bytes`) is worth writing: it holds at most one entry per two
-/// valid rows, and, beyond `SMALL_DICT_CARD` entries, its entries plus bit-packed codes take at
-/// most three quarters of the plain payload.
-fn dict_pays_off(dict: &[&[u8]], valid_rows: usize, num_rows: usize, payload_bytes: usize) -> bool {
-    if dict.len() * 2 > valid_rows.max(1) {
+/// True when the non-null rows among `SPREAD_SAMPLE_ROWS` rows spaced evenly across the stripe
+/// repeat fewer than `MIN_DICT_PREFIX_REPEATS` values, so values repeating only after a unique
+/// prefix still get a dictionary while unique columns are abandoned after reading the sample.
+fn spread_sample_too_distinct<'a>(
+    num_rows: usize,
+    get_row: &impl Fn(usize) -> &'a [u8],
+    nulls: Option<&Bitmap>,
+) -> bool {
+    let mut seen: HashSet<&[u8]> = HashSet::with_capacity(SPREAD_SAMPLE_ROWS);
+    let mut sampled = 0usize;
+    for row in (0..SPREAD_SAMPLE_ROWS).map(|k| k * num_rows / SPREAD_SAMPLE_ROWS) {
+        if nulls.is_none_or(|b| b.is_set(row)) {
+            sampled += 1;
+            seen.insert(get_row(row));
+        }
+    }
+    seen.len() + MIN_DICT_PREFIX_REPEATS > sampled
+}
+
+/// True when an automatic dictionary of `entries` values over `valid_rows` non-null rows (of
+/// `num_rows` rows whose values total `payload_bytes`) is worth writing: it holds at most one
+/// entry per two valid rows, and, beyond `SMALL_DICT_CARD` entries, its `sidecar_bytes` sidecar
+/// plus bit-packed codes take at most three quarters of the plain payload.
+fn dict_pays_off(
+    entries: usize,
+    sidecar_bytes: usize,
+    valid_rows: usize,
+    num_rows: usize,
+    payload_bytes: usize,
+) -> bool {
+    if entries * 2 > valid_rows.max(1) {
         return false;
     }
-    if dict.len() <= SMALL_DICT_CARD {
+    if entries <= SMALL_DICT_CARD {
         return true;
     }
-    let dict_bytes: usize = 4 + dict.iter().map(|s| 4 + s.len()).sum::<usize>();
-    let code_bits = usize::from(bit_width_u64(dict.len() as u64 - 1));
+    let code_bits = usize::from(bit_width_u64(entries as u64 - 1));
     let code_bytes = (num_rows * code_bits).div_ceil(8);
-    (dict_bytes + code_bytes) * 4 <= payload_bytes * 3
+    (sidecar_bytes + code_bytes) * 4 <= payload_bytes * 3
+}
+
+/// Serializes a byte-string dictionary sidecar: `[count: u32]`, then `[len: u32][bytes]` per
+/// entry. With a `zstd_level`, entries of `MIN_ZSTD_DICT_ENTRY_BYTES` to
+/// `MAX_ZSTD_DICT_ENTRY_BYTES` are stored as `[raw_len: u32][Zstd frame]` after the count, which
+/// is flagged with `DICT_ENTRIES_ZSTD`, when that saves at least 15%.
+fn encode_dict_sidecar(entries: &[&[u8]], zstd_level: Option<i32>) -> Result<Vec<u8>, IoError> {
+    let count = u32::try_from(entries.len())
+        .map_err(|_| IoError::overflow("Goose dictionary exceeds u32 entries"))?;
+    let raw_len = entries.iter().map(|s| 4 + s.len()).sum::<usize>();
+    let mut raw = Vec::with_capacity(4 + raw_len);
+    raw.extend_from_slice(&count.to_le_bytes());
+    for s in entries {
+        let len = u32::try_from(s.len())
+            .map_err(|_| IoError::overflow("Goose dictionary entry exceeds 4 GiB"))?;
+        raw.extend_from_slice(&len.to_le_bytes());
+        raw.extend_from_slice(s);
+    }
+    let Some(level) = zstd_level
+        .filter(|_| (MIN_ZSTD_DICT_ENTRY_BYTES..=MAX_ZSTD_DICT_ENTRY_BYTES).contains(&raw_len))
+    else {
+        return Ok(raw);
+    };
+    let frame = compress_page(&raw[4..], PageCodec::Zstd, level, None)?;
+    if frame.len() * 100 > raw_len * 85 {
+        return Ok(raw);
+    }
+    let mut packed = Vec::with_capacity(8 + frame.len());
+    packed.extend_from_slice(&(count | DICT_ENTRIES_ZSTD).to_le_bytes());
+    packed.extend_from_slice(&(raw_len as u32).to_le_bytes());
+    packed.extend_from_slice(&frame);
+    Ok(packed)
 }
 
 /// Page encoding, codec and sidecars chosen for a non-dictionary string column.
@@ -276,10 +348,18 @@ fn choose_string_codec<'a>(
         && num_rows >= 2 * page_rows
         && plain_total < ZSTD_DICT_MAX_AVG_PAGE_BYTES * sample_ranges.len()
     {
-        let training = sample_ranges
-            .iter()
-            .flat_map(|&(st, ln)| (st..st + ln).filter_map(row));
-        if let Some(dict) = train_zstd_dict(training) {
+        let budget = ZstdDictBudget::for_page_bytes(plain_total / sample_ranges.len());
+        // Large pages would fill the training sample from the first sampled page alone, so each
+        // sampled page contributes an equal share.
+        let share = budget.training_bytes / sample_ranges.len();
+        let training = sample_ranges.iter().flat_map(|&(st, ln)| {
+            let mut taken = 0usize;
+            (st..st + ln).filter_map(row).take_while(move |s| {
+                taken += s.len();
+                taken <= share
+            })
+        });
+        if let Some(dict) = train_zstd_dict(training, budget) {
             // Score the dictionary on pages it was not trained on: the neighbor of each sampled
             // page.
             let num_pages = num_rows.div_ceil(page_rows);
@@ -349,6 +429,10 @@ pub(super) fn write_bytes_column<'a>(
     // Dict-first check with early high-uniqueness bailout (skipped for large-blob columns).
     let mut dict_entries: Option<Vec<&'a [u8]>> = None;
     let mut dict_codes: Option<Vec<u32>> = None;
+    let mut dict_sidecar: Option<Vec<u8>> = None;
+    // An explicitly uncompressed column keeps its dictionary uncompressed too.
+    let dict_zstd_level =
+        (explicit_codec != Some(PageCodec::None)).then(|| zstd_level(codec_choice));
     let try_dict = matches!(
         encoding_choice,
         EncodingChoice::Auto | EncodingChoice::Dictionary
@@ -382,7 +466,11 @@ pub(super) fn write_bytes_column<'a>(
                     id
                 };
                 codes.push(c);
-                if auto && dict_prefix_too_distinct(valid_seen, dv.len(), num_rows) {
+                if auto
+                    && dict_prefix_too_distinct(valid_seen, dv.len(), num_rows)
+                    && (num_rows < SPREAD_SAMPLE_MIN_ROWS
+                        || spread_sample_too_distinct(num_rows, &get_row, nulls))
+                {
                     fits = false;
                     break;
                 }
@@ -390,12 +478,14 @@ pub(super) fn write_bytes_column<'a>(
                 codes.push(0);
             }
         }
-        if fits
-            && !dv.is_empty()
-            && (!auto || dict_pays_off(&dv, valid_seen, num_rows, payload_bytes))
-        {
-            dict_entries = Some(dv);
-            dict_codes = Some(codes);
+        if fits && !dv.is_empty() {
+            let sidecar = encode_dict_sidecar(&dv, dict_zstd_level)?;
+            if !auto || dict_pays_off(dv.len(), sidecar.len(), valid_seen, num_rows, payload_bytes)
+            {
+                dict_entries = Some(dv);
+                dict_codes = Some(codes);
+                dict_sidecar = Some(sidecar);
+            }
         }
     }
 
@@ -434,6 +524,7 @@ pub(super) fn write_bytes_column<'a>(
     if chosen_enc != PageEncoding::DictBitPack {
         dict_entries = None;
         dict_codes = None;
+        dict_sidecar = None;
     }
 
     let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
@@ -659,17 +750,9 @@ pub(super) fn write_bytes_column<'a>(
         .as_ref()
         .zip(dict_codes.as_ref())
         .and_then(|(dv, codes)| build_page_dict_masks(codes, nulls, page_rows, dv.len()));
-    let dict_span = if let Some(dv) = dict_entries {
-        let mut dict_bytes = Vec::with_capacity(4 + dv.len() * 12);
-        dict_bytes.extend_from_slice(&(dv.len() as u32).to_le_bytes());
-        for s in dv {
-            dict_bytes.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            dict_bytes.extend_from_slice(s);
-        }
-        Some(write_block_span(out, &dict_bytes)?)
-    } else {
-        None
-    };
+    let dict_span = dict_sidecar
+        .map(|bytes| write_block_span(out, &bytes))
+        .transpose()?;
     let fsst_span = if let Some(tbl) = &fsst_table {
         Some(write_block_span(out, &tbl.serialize())?)
     } else {
@@ -883,16 +966,143 @@ mod tests {
         assert!(!dict_prefix_too_distinct(4_096, 3_968, 262_144));
         assert!(!dict_prefix_too_distinct(1_000, 1_000, 8_192));
 
-        let entries: Vec<String> = (0..12_000).map(|k| format!("part-{k:05}-name")).collect();
-        let dict: Vec<&[u8]> = entries.iter().map(String::as_bytes).collect();
         // 12,000 entries over 65,536 rows of 15 bytes: 228 KB of entries + 115 KB of codes.
-        assert!(dict_pays_off(&dict, 65_536, 65_536, 65_536 * 15));
-        // The same entries cover too few rows to save bytes.
-        assert!(!dict_pays_off(&dict, 24_000, 24_000, 24_000 * 10));
+        let sidecar = 4 + 12_000 * 19;
+        assert!(dict_pays_off(12_000, sidecar, 65_536, 65_536, 65_536 * 15));
+        // The same entries cover too few rows to save bytes, unless the sidecar compresses.
+        assert!(!dict_pays_off(12_000, sidecar, 24_000, 24_000, 24_000 * 10));
+        assert!(dict_pays_off(
+            12_000,
+            sidecar / 4,
+            24_000,
+            24_000,
+            24_000 * 10
+        ));
         // More than one entry per two rows is never accepted.
-        assert!(!dict_pays_off(&dict, 23_999, 65_536, 1 << 30));
+        assert!(!dict_pays_off(12_000, 0, 23_999, 65_536, 1 << 30));
         // Small dictionaries are accepted on cardinality alone.
-        assert!(dict_pays_off(&dict[..4_096], 8_192, 8_192, 0));
+        assert!(dict_pays_off(4_096, sidecar, 8_192, 8_192, 0));
+    }
+
+    #[test]
+    fn large_dictionary_sidecars_are_compressed_and_validated() {
+        // 10,000 clerk names: 190 KB of raw entries.
+        let names: Vec<String> = (0..10_000)
+            .map(|k| format!("Clerk#{:09}", k * 7 + 1))
+            .collect();
+        let entries: Vec<&[u8]> = names.iter().map(String::as_bytes).collect();
+        let raw = encode_dict_sidecar(&entries, None).unwrap();
+        let packed = encode_dict_sidecar(&entries, Some(DEFAULT_ZSTD_LEVEL)).unwrap();
+        assert_eq!(raw.len(), 4 + 10_000 * 19);
+        assert!(
+            packed.len() * 4 < raw.len(),
+            "{} of {}",
+            packed.len(),
+            raw.len()
+        );
+        let expect: Vec<ScalarValue> = names.iter().cloned().map(ScalarValue::Utf8).collect();
+        for bytes in [&raw, &packed] {
+            let dict = decode_dict_vector(bytes, &DataType::Utf8, false).unwrap();
+            assert_eq!(
+                (0..dict.len())
+                    .map(|i| dict.get_scalar(i))
+                    .collect::<Vec<_>>(),
+                expect
+            );
+        }
+
+        // Small or incompressible dictionaries stay inline.
+        assert_eq!(
+            encode_dict_sidecar(&entries[..100], Some(DEFAULT_ZSTD_LEVEL)).unwrap(),
+            encode_dict_sidecar(&entries[..100], None).unwrap()
+        );
+        let mut state = 0x7a11_u64;
+        let noise: Vec<Vec<u8>> = (0..1_000)
+            .map(|_| {
+                (0..8)
+                    .flat_map(|_| xorshift(&mut state).to_le_bytes())
+                    .collect()
+            })
+            .collect();
+        let noise: Vec<&[u8]> = noise.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            encode_dict_sidecar(&noise, Some(DEFAULT_ZSTD_LEVEL)).unwrap(),
+            encode_dict_sidecar(&noise, None).unwrap()
+        );
+
+        // A truncated frame, a wrong or oversized declared length, and a missing length fail.
+        let with_raw_len = |len: u32| {
+            let mut b = packed.clone();
+            b[4..8].copy_from_slice(&len.to_le_bytes());
+            b
+        };
+        let declared = u32::from_le_bytes(packed[4..8].try_into().unwrap());
+        for bad in [
+            packed[..packed.len() - 9].to_vec(),
+            with_raw_len(declared + 1),
+            with_raw_len(declared - 1),
+            with_raw_len(u32::MAX),
+            packed[..6].to_vec(),
+        ] {
+            let err = decode_dict_vector(&bad, &DataType::Utf8, false)
+                .err()
+                .unwrap();
+            assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+        }
+
+        // A written clerk column stores the compressed sidecar and reads back every row.
+        let rows: Vec<String> = (0..65_536)
+            .map(|i| names[(i * 37) % 10_000].clone())
+            .collect();
+        let written = write_utf8(&rows, V2_PAGE_ROWS);
+        assert_eq!(
+            written.page_kinds(),
+            [(PageEncoding::DictBitPack, PageCodec::None)]
+        );
+        let span = written.result.meta.dict.as_ref().unwrap();
+        assert!((span.compressed_len as usize) * 4 < raw.len());
+        assert_eq!(written.dict().unwrap().len(), 10_000);
+        assert_eq!(written.rows(), bytes_of(&rows));
+    }
+
+    #[test]
+    fn unique_prefixes_keep_a_dictionary_when_values_repeat_later_in_the_stripe() {
+        const ROWS: usize = 131_072;
+        const DISTINCT: usize = 40_000;
+        // 7,919 is coprime to 40,000, so the first 40,000 rows are distinct and the rest repeat.
+        let mid: Vec<String> = (0..ROWS)
+            .map(|i| format!("mid-{:08}", (i * 7_919) % DISTINCT))
+            .collect();
+        let unique: Vec<String> = (0..ROWS)
+            .map(|i| format!("{:016x}", (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+            .collect();
+        // Both 4,096-row prefixes are unique; only the spread sample tells them apart.
+        assert!(dict_prefix_too_distinct(4_096, 4_096, ROWS));
+        assert!(!spread_sample_too_distinct(
+            ROWS,
+            &|i| mid[i].as_bytes(),
+            None
+        ));
+        assert!(spread_sample_too_distinct(
+            ROWS,
+            &|i| unique[i].as_bytes(),
+            None
+        ));
+
+        let written = write_utf8(&mid, V2_PAGE_ROWS);
+        assert_eq!(
+            written.page_kinds(),
+            [(PageEncoding::DictBitPack, PageCodec::None)]
+        );
+        assert_eq!(
+            written.result.distinct_count,
+            Some(DistinctCount::Exact(DISTINCT as u64))
+        );
+        assert_eq!(written.rows(), bytes_of(&mid));
+
+        let written = write_utf8(&unique, V2_PAGE_ROWS);
+        assert!(written.result.meta.dict.is_none());
+        assert_eq!(written.rows(), bytes_of(&unique));
     }
 
     #[test]
@@ -1127,9 +1337,86 @@ mod tests {
     }
 
     #[test]
+    fn url_log_pages_train_a_column_dictionary_when_it_beats_per_page_zstd() {
+        // About 80-byte request lines: 24 hosts and 1,000 paths of random letters, with a random
+        // id per row. Each 4,096-row page (330 KB) pays Zstd for the first copy of most paths.
+        let mut state = 0x0001_u64;
+        let word = |state: &mut u64, len: usize| -> String {
+            (0..len)
+                .map(|_| char::from(b'a' + (xorshift(state) % 26) as u8))
+                .collect()
+        };
+        let hosts: Vec<String> = (0..24)
+            .map(|_| {
+                format!(
+                    "{}.{}.example.com",
+                    word(&mut state, 6),
+                    word(&mut state, 4)
+                )
+            })
+            .collect();
+        let paths: Vec<String> = (0..1_000)
+            .map(|_| {
+                let (a, b, c) = (
+                    word(&mut state, 5),
+                    word(&mut state, 8),
+                    word(&mut state, 6),
+                );
+                format!("/{a}/{b}/{c}")
+            })
+            .collect();
+        const METHODS: [&str; 4] = ["GET", "GET", "POST", "PUT"];
+        const STATUS: [u16; 5] = [200, 200, 200, 304, 404];
+        let rows: Vec<String> = (0..16 * V2_PAGE_ROWS)
+            .map(|_| {
+                let r = xorshift(&mut state);
+                format!(
+                    "{} https://{}{}?id={:x}&p={} {}",
+                    METHODS[(r % 4) as usize],
+                    hosts[((r >> 8) % 24) as usize],
+                    paths[((r >> 16) % 1_000) as usize],
+                    xorshift(&mut state) as u32,
+                    (r >> 40) % 50,
+                    STATUS[((r >> 50) % 5) as usize],
+                )
+            })
+            .collect();
+
+        let written = write_utf8(&rows, V2_PAGE_ROWS);
+        let meta = &written.result.meta;
+        assert!(meta.fsst.is_none() && meta.dict.is_none());
+        assert!(written
+            .page_kinds()
+            .contains(&(PageEncoding::Plain, PageCodec::ZstdDict)));
+        assert_eq!(written.rows(), bytes_of(&rows));
+
+        // The pages and their dictionary take under 95% of per-page Zstd of the same rows.
+        let mut zstd_bytes = 0usize;
+        let mut buf = Vec::new();
+        for st in (0..rows.len()).step_by(V2_PAGE_ROWS) {
+            encode_plain_page(
+                st,
+                V2_PAGE_ROWS,
+                None,
+                &|i| Some(rows[i].as_bytes()),
+                &mut buf,
+            );
+            zstd_bytes += compress_page(&buf, PageCodec::Zstd, DEFAULT_ZSTD_LEVEL, None)
+                .unwrap()
+                .len();
+        }
+        let dict_len = u64::from(meta.zstd_dict.as_ref().unwrap().compressed_len);
+        assert!(
+            (meta.data_len + dict_len) * 100 < zstd_bytes as u64 * 95,
+            "{} + {dict_len} vs {zstd_bytes}",
+            meta.data_len
+        );
+    }
+
+    #[test]
     fn large_pages_keep_per_page_zstd() {
-        // 4,096-row pages of these records give Zstd enough history on their own, so no column
-        // dictionary is trained.
+        // 4,096-row pages of these records give Zstd enough history on their own, so a trained
+        // column dictionary does not save enough on held-out pages to be kept.
         let mut state = 0x0bad_5eed_u64;
         let templates: Vec<Vec<u8>> = (0..16)
             .map(|_| {

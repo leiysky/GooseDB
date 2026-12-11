@@ -52,6 +52,7 @@ use super::decode_bytes::decode_plain_bytes_selected_to_vector;
 use super::decode_bytes::decode_plain_bytes_to_vector;
 use super::decode_bytes::decode_v2_plain_bytes_owned;
 use super::decode_bytes::materialize_dict_vector;
+use super::decode_bytes::select_dict_codes;
 use super::encode::IntLikeFill;
 use super::encode::IntLikeKind;
 use super::index::PageEntry;
@@ -1365,84 +1366,25 @@ pub(in crate::goose_db) fn eval_v2_page_predicates(
         }
     }
 
-    // Fast path 2: DictBitPack using pre-evaluated stripe dictionary mask!
+    // Fast path 2: DictBitPack pages select rows through the stripe dictionary's predicate mask,
+    // a 64-row word at a time, and decode codes only when an output vector is needed.
     if entry.encoding == PageEncoding::DictBitPack {
         if let (Some(dict_vec), Some(mask)) = (dict, dict_match_mask) {
             let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
             if !all_null {
                 let body = &raw[body_start..];
-                if !need_output_vector {
-                    if body.is_empty() {
-                        exn::bail!(IoError::data_corruption("Empty DictBitPack page"));
-                    }
-                    let bw = body[0];
-                    if bw > 32 {
-                        exn::bail!(IoError::data_corruption("Invalid DictBitPack bit width"));
-                    }
-                    let needed = if bw == 0 {
-                        0
-                    } else {
-                        num_rows
-                            .checked_mul(usize::from(bw))
-                            .ok_or_else(|| {
-                                IoError::data_corruption("DictBitPack bit count overflow")
-                            })?
-                            .div_ceil(8)
-                    };
-                    if 1 + needed > body.len() {
-                        exn::bail!(IoError::data_corruption("Truncated DictBitPack codes"));
-                    }
-                    let dict_len = dict_vec.len();
-                    let mut bits = MutableBitmap::new_all_unset(num_rows);
-                    if let Some(active) =
-                        initial_active.filter(|s| s.active_count().saturating_mul(4) < num_rows)
-                    {
-                        let active_rows = active.to_indices();
-                        unpack_u64_selected(&body[1..], &active_rows, bw, &mut scratch.tmp_u64);
-                        for (&r, &code) in active_rows.iter().zip(scratch.tmp_u64.iter()) {
-                            let c = code as usize;
-                            if c >= dict_len {
-                                exn::bail!(IoError::data_corruption(
-                                    "DictBitPack code out of bounds"
-                                ));
-                            }
-                            let idx = r as usize;
-                            if nulls.as_ref().is_none_or(|n| n.is_set(idx)) && mask[c] {
-                                bits.set(idx);
-                            }
-                        }
-                    } else {
-                        unpack_u64_lanes(&body[1..], num_rows, bw, &mut scratch.tmp_u64);
-                        for (i, &code) in scratch.tmp_u64.iter().enumerate() {
-                            let c = code as usize;
-                            if c >= dict_len {
-                                exn::bail!(IoError::data_corruption(
-                                    "DictBitPack code out of bounds"
-                                ));
-                            }
-                            if initial_active.is_none_or(|s| s.is_selected(i))
-                                && nulls.as_ref().is_none_or(|n| n.is_set(i))
-                                && mask[c]
-                            {
-                                bits.set(i);
-                            }
-                        }
-                    }
-                    return Ok((SelectivityVector::from_bitmap(bits.freeze()), None));
-                }
-                let indices =
-                    decode_dict_codes(body, num_rows, dict_vec.len(), &mut scratch.tmp_u64)?;
-                let mut bits = MutableBitmap::new_all_unset(num_rows);
-                for (i, &code) in indices.as_slice().iter().enumerate() {
-                    if initial_active.is_none_or(|s| s.is_selected(i))
-                        && nulls.as_ref().is_none_or(|n| n.is_set(i))
-                        && mask[code as usize]
-                    {
-                        bits.set(i);
-                    }
-                }
-                let sel = SelectivityVector::from_bitmap(bits.freeze());
-                let vec = if sel.active_count() > 0 {
+                let sel = select_dict_codes(
+                    body,
+                    num_rows,
+                    dict_vec.len(),
+                    mask,
+                    nulls.as_ref(),
+                    initial_active,
+                    &mut scratch.tmp_u64,
+                )?;
+                let vec = if need_output_vector && sel.active_count() > 0 {
+                    let indices =
+                        decode_dict_codes(body, num_rows, dict_vec.len(), &mut scratch.tmp_u64)?;
                     Some(materialize_dict_vector(dict_vec, indices, nulls))
                 } else {
                     None
