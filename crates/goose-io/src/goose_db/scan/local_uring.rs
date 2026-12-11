@@ -29,6 +29,7 @@ use goose_vector::TableSource;
 use super::cursor::open_goose_morsel_cursor;
 use super::prefetch::check_coalesce_whole_col;
 use super::GooseMorsel;
+use super::GooseTableSource;
 use crate::goose_db::root::LocationReader;
 use crate::pread::ColumnChunkSlice;
 use crate::pread::PreadFile;
@@ -48,10 +49,39 @@ pub(super) fn create_goose_local_prefetchers(
     reader: &LocationReader,
     num_drivers: usize,
 ) -> Vec<Box<dyn LocalScanPrefetcher>> {
-    let Some(pread) = reader.as_local() else {
-        return Vec::new();
-    };
-    if num_drivers == 0 {
+    create_local_prefetchers_for(
+        reader.as_local().map(|file| file.as_ref()).into_iter(),
+        num_drivers,
+    )
+}
+
+/// Number of large files a scan probes for cold pages before choosing `io_uring` reads.
+const PROBED_FILES: usize = 4;
+
+impl GooseTableSource {
+    /// Driver-local `io_uring` prefetchers that read the splits of any local `.goose` file, for
+    /// a scan that spans several files. In automatic mode the scan probes up to
+    /// [`PROBED_FILES`] large files once, and every driver shares that decision.
+    pub(crate) fn create_shared_local_prefetchers<'a>(
+        files: impl IntoIterator<Item = &'a GooseTableSource>,
+        num_drivers: usize,
+    ) -> Vec<Box<dyn LocalScanPrefetcher>> {
+        create_local_prefetchers_for(
+            files
+                .into_iter()
+                .filter_map(|source| source.reader.as_local())
+                .map(|file| file.as_ref()),
+            num_drivers,
+        )
+    }
+}
+
+fn create_local_prefetchers_for<'a>(
+    files: impl Iterator<Item = &'a PreadFile>,
+    num_drivers: usize,
+) -> Vec<Box<dyn LocalScanPrefetcher>> {
+    let mut files = files.peekable();
+    if num_drivers == 0 || files.peek().is_none() {
         return Vec::new();
     }
     let mode = LocalIoMode::from_env();
@@ -59,12 +89,12 @@ pub(super) fn create_goose_local_prefetchers(
         return Vec::new();
     }
     let shared_cache = if mode == LocalIoMode::Auto {
-        let len = parquet::file::reader::Length::len(pread.as_ref());
-        if len < DIRECT_MIN_FILE_BYTES {
-            return Vec::new();
-        }
         let cache = ScanStrategyCache::new();
-        if !cache.probe_file_is_uring(pread.as_ref()) {
+        let has_cold_large_file = files
+            .filter(|file| parquet::file::reader::Length::len(*file) >= DIRECT_MIN_FILE_BYTES)
+            .take(PROBED_FILES)
+            .any(|file| cache.probe_file_is_uring(file));
+        if !has_cold_large_file {
             return Vec::new();
         }
         Some(cache)

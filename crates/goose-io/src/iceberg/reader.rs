@@ -195,6 +195,7 @@ pub struct IcebergTableSource {
     delete_cache: RwLock<LazyDeleteCache>,
     footer_cache: RwLock<HashMap<String, Arc<CachedIcebergFooter>>>,
     goose_cache: RwLock<GooseFileCache>,
+    resolved_dirs: ResolvedDirs,
     all_data_files: RwLock<Option<Vec<DataFileEntry>>>,
     manifests_loaded: AtomicUsize,
     delete_files_loaded: AtomicUsize,
@@ -407,6 +408,7 @@ impl IcebergTableSource {
             delete_cache: RwLock::new(LazyDeleteCache::default()),
             footer_cache: RwLock::new(HashMap::new()),
             goose_cache: RwLock::new(GooseFileCache::default()),
+            resolved_dirs: ResolvedDirs::default(),
             all_data_files: RwLock::new(None),
             manifests_loaded: AtomicUsize::new(0),
             delete_files_loaded: AtomicUsize::new(0),
@@ -784,6 +786,7 @@ impl IcebergTableSource {
             delete_cache: RwLock::new(LazyDeleteCache::default()),
             footer_cache: RwLock::new(HashMap::new()),
             goose_cache: RwLock::new(GooseFileCache::default()),
+            resolved_dirs: ResolvedDirs::default(),
             all_data_files: RwLock::new(None),
             manifests_loaded: AtomicUsize::new(0),
             delete_files_loaded: AtomicUsize::new(0),
@@ -869,7 +872,7 @@ impl IcebergTableSource {
                 return Ok(files.clone());
             }
         }
-        self.prefetch_staged_manifests_and_footers(&[], false, false, false)?;
+        self.prefetch_staged_manifests_and_footers(&[], false, false, false, None)?;
         let mut out = Vec::new();
         for &idx in &self.data_manifest_indices {
             let parsed = self.load_manifest_cached(idx)?;
@@ -1025,11 +1028,7 @@ impl IcebergTableSource {
             match tracked.file.content {
                 0 => {
                     if let Some(ref allowed) = self.allowed_keys {
-                        let key = normalize_data_file_key(
-                            &self.table_dir,
-                            Some(&self.table_location),
-                            &tracked.file.file_path,
-                        );
+                        let key = self.data_file_key(&tracked.file.file_path);
                         if !allowed.contains(&key) {
                             continue;
                         }
@@ -1166,6 +1165,7 @@ impl IcebergTableSource {
         has_empty_rf: bool,
         include_delete_manifests: bool,
         include_footers: bool,
+        owned: Option<&HashSet<String>>,
     ) -> exn::Result<Vec<Arc<GooseDataFile>>, IoError> {
         if has_empty_rf {
             return Ok(Vec::new());
@@ -1250,9 +1250,12 @@ impl IcebergTableSource {
         }
         let goose_files = parking_lot::Mutex::new(open_goose_files);
         let queued_footers: parking_lot::Mutex<HashSet<String>> = parking_lot::Mutex::new(queued);
-        // `(resolved_key, known_len, is_goose)` of each surviving data file whose footer or
-        // `.goose` catalog is not cached yet.
+        // `(resolved_key, known_len, is_goose)` of each surviving data file this scan owns
+        // whose footer or `.goose` catalog is not cached yet.
         let footer_of = |tracked: &TrackedFile| {
+            if owned.is_some_and(|owned| !owned.contains(&tracked.file.file_path)) {
+                return None;
+            }
             let resolved_key = resolve_iceberg_location(
                 &self.table_dir,
                 Some(&self.table_location),
@@ -1749,11 +1752,7 @@ impl IcebergTableSource {
             legacy_eq_deletes.extend(parsed.eq_deletes.iter().cloned());
             for (tracked, lineage) in &parsed.data {
                 *total_counter += 1;
-                let file_key = normalize_data_file_key(
-                    &self.table_dir,
-                    Some(&self.table_location),
-                    &tracked.file.file_path,
-                );
+                let file_key = self.data_file_key(&tracked.file.file_path);
                 if !seen_data_keys.insert(file_key.clone()) {
                     return Err(exn::Exn::new(IoError::internal(
                         "Iceberg snapshot lists a data file more than once",
@@ -1978,7 +1977,7 @@ impl TableSource for IcebergTableSource {
 
         let mut pre_pruned_files = self.pre_pruned_files;
         let mut _ignored_total = self.pre_pruned_files;
-        self.prefetch_staged_manifests_and_footers(filters, false, true, false)?;
+        self.prefetch_staged_manifests_and_footers(filters, false, true, false, None)?;
         let surviving_manifests =
             self.prune_data_manifests(filters, false, &mut pre_pruned_files, &mut _ignored_total)?;
         let PrunedManifestScan {
@@ -2012,11 +2011,7 @@ impl TableSource for IcebergTableSource {
 
             for delete in &candidate_pos {
                 let applies = if let Some(target) = delete.file.referenced_data_file.as_deref() {
-                    let target_key = normalize_data_file_key(
-                        &self.table_dir,
-                        Some(&self.table_location),
-                        target,
-                    );
+                    let target_key = self.data_file_key(target);
                     live_by_key
                         .get(target_key.as_str())
                         .is_some_and(|data| pos_delete_applies(delete, data))
@@ -2269,6 +2264,89 @@ impl TableSource for IcebergTableSource {
         )
     }
 
+    fn read_morsel(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+    ) -> exn::Result<Vec<RowVector>, IoError> {
+        crate::table_source::collect_morsel(self, morsel, batch_size)
+    }
+
+    /// Local `.goose` data files opened by planning share one set of driver rings.
+    fn create_local_prefetchers(
+        &self,
+        num_drivers: usize,
+    ) -> Vec<Box<dyn goose_vector::LocalScanPrefetcher>> {
+        if self.store.is_some() {
+            return Vec::new();
+        }
+        let files: Vec<Arc<GooseDataFile>> = self
+            .goose_cache
+            .read()
+            .live()
+            .map(|(_, file)| file)
+            .collect();
+        crate::goose_db::GooseTableSource::create_shared_local_prefetchers(
+            files.iter().map(|file| file.source.as_ref()),
+            num_drivers,
+        )
+        .into_iter()
+        .map(|stored| {
+            Box::new(goose_file::IcebergGooseLocalPrefetcher { stored })
+                as Box<dyn goose_vector::LocalScanPrefetcher>
+        })
+        .collect()
+    }
+
+    fn open_morsel_cursor(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        max_window_bytes: usize,
+    ) -> exn::Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, IoError> {
+        if let Some(goose) = morsel.downcast_custom::<IcebergGooseMorsel>() {
+            if goose.adapt.is_some() {
+                return Ok(None);
+            }
+            return goose.file.source.open_morsel_cursor(
+                &goose.inner,
+                batch_size,
+                max_window_bytes,
+            );
+        }
+        if morsel.downcast_custom::<IcebergAdaptedMorsel>().is_some() {
+            return Ok(None);
+        }
+        crate::parquet_reader::cursor::open_parquet_or_hive_cursor(
+            morsel,
+            None,
+            None,
+            batch_size,
+            max_window_bytes,
+        )
+    }
+
+    fn read_morsel_streaming(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        max_window_bytes: usize,
+        on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+    ) -> exn::Result<(), IoError> {
+        if let Some(adapted) = morsel.downcast_custom::<IcebergAdaptedMorsel>() {
+            return stream_adapted_iceberg_morsel(adapted, batch_size, max_window_bytes, on_batch);
+        }
+        if let Some(goose) = morsel.downcast_custom::<IcebergGooseMorsel>() {
+            return goose_file::stream_goose_morsel(goose, batch_size, max_window_bytes, on_batch);
+        }
+        crate::parquet_reader::stream_parquet_or_hive(
+            morsel,
+            batch_size,
+            max_window_bytes,
+            on_batch,
+        )
+    }
+
     fn plan_morsels_for_drivers(
         &self,
         projection: Option<&[usize]>,
@@ -2276,6 +2354,121 @@ impl TableSource for IcebergTableSource {
         runtime_filters: &[RuntimeFilter],
         morsel_size: usize,
         drivers: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        self.plan_scan(
+            projection,
+            filters,
+            runtime_filters,
+            morsel_size,
+            drivers,
+            None,
+        )
+    }
+
+    /// Lists the surviving data files from their manifests, before any is opened. Every
+    /// worker of a stage holds the same snapshot and shared filters, so each derives the same
+    /// listing: manifest paths with the lengths the manifests record.
+    fn plan_worker_files(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        shared_filters: usize,
+        morsel_size: usize,
+        drivers: usize,
+        assign: &mut goose_vector::source::FileOwners<'_>,
+    ) -> exn::Result<Option<(Vec<IoMorsel>, ScanPlanStats)>, IoError> {
+        let shared = &runtime_filters[..shared_filters.min(runtime_filters.len())];
+        let (zone_filters, has_empty_rf) = self.zone_filters(filters, shared);
+        if has_empty_rf {
+            return Ok(None);
+        }
+        let mut listed = ScanPlanStats {
+            total_files: self.pre_pruned_files,
+            pruned_files: self.pre_pruned_files,
+            ..Default::default()
+        };
+        self.prefetch_staged_manifests_and_footers(&zone_filters, false, false, false, None)?;
+        let manifests = self.prune_data_manifests(
+            &zone_filters,
+            false,
+            &mut listed.pruned_files,
+            &mut listed.total_files,
+        )?;
+        let surviving = self
+            .collect_surviving_data_entries(
+                &manifests,
+                &zone_filters,
+                false,
+                &mut listed.pruned_files,
+                &mut listed.total_files,
+            )?
+            .surviving;
+        let files: Vec<(&str, u64)> = surviving
+            .iter()
+            .map(|entry| {
+                let file = &entry.tracked.file;
+                let bytes = u64::try_from(file.file_size_in_bytes).unwrap_or(0);
+                (file.file_path.as_str(), bytes)
+            })
+            .collect();
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let Some(owners) = assign(&files).filter(|owners| owners.len() == files.len()) else {
+            return Ok(None);
+        };
+        let owned: HashSet<String> = files
+            .iter()
+            .zip(&owners)
+            .filter(|(_, &own)| own)
+            .map(|(&(name, _), _)| name.to_owned())
+            .collect();
+        let (morsels, mut stats) = self.plan_scan(
+            projection,
+            filters,
+            runtime_filters,
+            morsel_size,
+            drivers,
+            Some(&owned),
+        )?;
+        (stats.total_files, stats.pruned_files) = if owners[0] {
+            (listed.total_files, listed.pruned_files)
+        } else {
+            (0, 0)
+        };
+        Ok(Some((morsels, stats)))
+    }
+}
+
+impl IcebergTableSource {
+    /// Zone-map predicates of a scan under `filters` and `runtime_filters`, and whether a
+    /// runtime filter admits no row.
+    fn zone_filters(
+        &self,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+    ) -> (Vec<Expr>, bool) {
+        let has_empty_rf = runtime_filters
+            .iter()
+            .any(|rf| matches!(rf.kind, RuntimeFilterKind::Empty));
+        let mut zone_filters = filters.to_vec();
+        for rf in runtime_filters {
+            zone_filters.push(rf.to_zone_map_expr_for_schema(&self.schema));
+        }
+        (zone_filters, has_empty_rf)
+    }
+
+    /// Plans the scan's splits, of only the data files whose manifest paths `owned` holds
+    /// when it is given.
+    fn plan_scan(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        morsel_size: usize,
+        drivers: usize,
+        owned: Option<&HashSet<String>>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         let m_size = morsel_size.max(1);
         let proj_opt = projection.map(|p| p.to_vec());
@@ -2301,20 +2494,19 @@ impl TableSource for IcebergTableSource {
             ..Default::default()
         };
 
-        let has_empty_rf = runtime_filters
-            .iter()
-            .any(|rf| matches!(rf.kind, RuntimeFilterKind::Empty));
-        let mut zone_filters = filters.to_vec();
-        for rf in runtime_filters {
-            zone_filters.push(rf.to_zone_map_expr_for_schema(&self.schema));
-        }
+        let (zone_filters, has_empty_rf) = self.zone_filters(filters, runtime_filters);
         let rf_arc = Arc::new(runtime_filters.to_vec());
         let sf_arc = Arc::new(filters.to_vec());
 
         // Phase 1 & 2: Interleaved async prefetch of manifests + surviving Parquet footers,
         // then deterministic manifest-list & data-file pruning over cached entries.
-        let _open_goose_files =
-            self.prefetch_staged_manifests_and_footers(&zone_filters, has_empty_rf, true, true)?;
+        let _open_goose_files = self.prefetch_staged_manifests_and_footers(
+            &zone_filters,
+            has_empty_rf,
+            true,
+            true,
+            owned,
+        )?;
         let surviving_manifests = self.prune_data_manifests(
             &zone_filters,
             has_empty_rf,
@@ -2322,7 +2514,7 @@ impl TableSource for IcebergTableSource {
             &mut stats.total_files,
         )?;
         let PrunedManifestScan {
-            surviving: surviving_entries,
+            surviving: mut surviving_entries,
             legacy_pos_deletes,
             legacy_eq_deletes,
         } = self.collect_surviving_data_entries(
@@ -2332,6 +2524,9 @@ impl TableSource for IcebergTableSource {
             &mut stats.pruned_files,
             &mut stats.total_files,
         )?;
+        if let Some(owned) = owned {
+            surviving_entries.retain(|entry| owned.contains(&entry.tracked.file.file_path));
+        }
 
         if surviving_entries.is_empty() {
             return Ok((Vec::new(), stats));
@@ -2700,63 +2895,6 @@ impl TableSource for IcebergTableSource {
             .collect::<exn::Result<_, IoError>>()?;
         Ok((morsels, stats))
     }
-
-    fn read_morsel(
-        &self,
-        morsel: &IoMorsel,
-        batch_size: usize,
-    ) -> exn::Result<Vec<RowVector>, IoError> {
-        crate::table_source::collect_morsel(self, morsel, batch_size)
-    }
-
-    fn open_morsel_cursor(
-        &self,
-        morsel: &IoMorsel,
-        batch_size: usize,
-        max_window_bytes: usize,
-    ) -> exn::Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, IoError> {
-        if let Some(goose) = morsel.downcast_custom::<IcebergGooseMorsel>() {
-            if goose.adapt.is_some() {
-                return Ok(None);
-            }
-            return goose.file.source.open_morsel_cursor(
-                &goose.inner,
-                batch_size,
-                max_window_bytes,
-            );
-        }
-        if morsel.downcast_custom::<IcebergAdaptedMorsel>().is_some() {
-            return Ok(None);
-        }
-        crate::parquet_reader::cursor::open_parquet_or_hive_cursor(
-            morsel,
-            None,
-            None,
-            batch_size,
-            max_window_bytes,
-        )
-    }
-
-    fn read_morsel_streaming(
-        &self,
-        morsel: &IoMorsel,
-        batch_size: usize,
-        max_window_bytes: usize,
-        on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
-    ) -> exn::Result<(), IoError> {
-        if let Some(adapted) = morsel.downcast_custom::<IcebergAdaptedMorsel>() {
-            return stream_adapted_iceberg_morsel(adapted, batch_size, max_window_bytes, on_batch);
-        }
-        if let Some(goose) = morsel.downcast_custom::<IcebergGooseMorsel>() {
-            return goose_file::stream_goose_morsel(goose, batch_size, max_window_bytes, on_batch);
-        }
-        crate::parquet_reader::stream_parquet_or_hive(
-            morsel,
-            batch_size,
-            max_window_bytes,
-            on_batch,
-        )
-    }
 }
 
 fn derive_local_table_dir(meta_path: &Path, metadata_location: &str) -> PathBuf {
@@ -2861,4 +2999,53 @@ pub(crate) fn normalize_data_file_key(
         .unwrap_or(path)
         .to_string_lossy()
         .into_owned()
+}
+
+/// Resolved directories of one table source's local data files. Resolving a path walks each
+/// of its components; a file that is not a symbolic link resolves to its resolved directory
+/// joined with its name, so a scan resolves each directory once and checks each file once.
+#[derive(Default)]
+struct ResolvedDirs(RwLock<HashMap<PathBuf, Option<PathBuf>>>);
+
+impl ResolvedDirs {
+    /// The resolved form of an absolute `path` whose last component is an existing entry
+    /// other than a symbolic link, or `None` when only a full resolution decides it.
+    fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        let (dir, name) = (path.parent()?, path.file_name()?);
+        if !path.is_absolute()
+            || std::fs::symlink_metadata(path)
+                .ok()?
+                .file_type()
+                .is_symlink()
+        {
+            return None;
+        }
+        let cached = self.0.read().get(dir).cloned();
+        let resolved = match cached {
+            Some(resolved) => resolved,
+            None => {
+                let resolved = dir.canonicalize().ok();
+                self.0.write().insert(dir.to_path_buf(), resolved.clone());
+                resolved
+            }
+        };
+        Some(resolved?.join(name))
+    }
+}
+
+impl IcebergTableSource {
+    /// [`normalize_data_file_key`] of `location`, resolving each directory once per source.
+    fn data_file_key(&self, location: &str) -> String {
+        let resolved =
+            resolve_iceberg_location(&self.table_dir, Some(&self.table_location), location);
+        if crate::is_remote_uri(&resolved) {
+            return resolved;
+        }
+        let path = PathBuf::from(&resolved);
+        self.resolved_dirs
+            .resolve(&path)
+            .unwrap_or_else(|| path.canonicalize().unwrap_or(path))
+            .to_string_lossy()
+            .into_owned()
+    }
 }

@@ -188,6 +188,75 @@ fn fold_elided_join_projections(
     Ok((!needed.iter().copied().eq(0..spec.schema.len())).then_some(needed))
 }
 
+/// A whole file of a scan, placed like a storage range before the file is opened.
+#[derive(Debug)]
+struct WholeFile {
+    index: usize,
+    name: String,
+    bytes: u64,
+}
+
+impl goose_vector::CustomMorsel for WholeFile {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn estimated_storage_bytes(&self) -> Option<u64> {
+        Some(self.bytes)
+    }
+
+    fn locality_key(&self) -> Option<&str> {
+        Some(&self.name)
+    }
+}
+
+/// A whole file holds at most this fraction of one worker's bytes, so the 25% placement
+/// slack still balances owners that cannot split a file.
+const WHOLE_FILE_SHARE: u128 = 4;
+
+/// Which of `files` this worker owns, placed with the stage's range placement as ranges
+/// that are never subdivided. Every worker computes the same owners from the same listing,
+/// so the owners partition the files. Declines a listing with too few or too uneven files
+/// to balance whole.
+fn owned_whole_files(
+    files: &[(&str, u64)],
+    ring: &[u64],
+    shard: usize,
+    shared_cache: bool,
+    pool: Option<Arc<crate::memory_pool::MemoryPool>>,
+) -> exn::Result<Option<Vec<bool>>, ExecError> {
+    let bytes = |size: u64| u128::from(size.max(1));
+    let total: u128 = files.iter().map(|&(_, size)| bytes(size)).sum();
+    let largest = files.iter().map(|&(_, size)| bytes(size)).max();
+    if largest.is_none_or(|largest| largest * WHOLE_FILE_SHARE * ring.len() as u128 > total) {
+        return Ok(None);
+    }
+    let mut units: Vec<IoMorsel> = files
+        .iter()
+        .enumerate()
+        .map(|(index, &(name, bytes))| {
+            IoMorsel::custom(WholeFile {
+                index,
+                name: name.to_owned(),
+                bytes,
+            })
+        })
+        .collect();
+    let Some(placements) =
+        crate::engine::affinity::Placements::inventory(&units, 1, ring.len(), false, pool)?
+    else {
+        return Ok(None);
+    };
+    placements.retain(&mut units, ring, shard, shared_cache)?;
+    let mut owned = vec![false; files.len()];
+    for unit in &units {
+        if let Some(file) = unit.downcast_custom::<WholeFile>() {
+            owned[file.index] = true;
+        }
+    }
+    Ok(Some(owned))
+}
+
 pub(super) fn build_scan_source(
     spec: &TableScanSpec,
     steps: &mut Vec<StreamStep>,
@@ -239,17 +308,62 @@ pub(super) fn build_scan_source(
             ctx.config.num_drivers.max(1),
         ),
     };
-    let (mut morsels, scan_stats) =
-        if ctx.worker_shard.is_none() && ctx.stage_split_policy.is_none() {
-            ts.plan_local_morsels(
+    // A distributed worker places storage ranges on the stage's worker ring. With file
+    // owners chosen before any file opens, it plans only its own files and nothing remains
+    // to place.
+    let ring = ctx
+        .stage_split_policy
+        .as_ref()
+        .map(|p| p.worker_ring.as_ref())
+        .unwrap_or_default();
+    // On one host, native file owners share the kernel page cache. Scan-only
+    // stages have identical split lists and can stripe their morsels directly.
+    let shared_cache = ctx
+        .stage_split_policy
+        .as_ref()
+        .is_some_and(|p| p.all_loopback)
+        && ts.host_page_cache();
+    let places_ranges = (!shared_cache || !ctx.stage_can_subdivide_scan_ranges)
+        && !ring.is_empty()
+        && ts.prefers_cache_affinity();
+    let mut placement_error = None;
+    let owned_files = match ctx.worker_shard {
+        Some((shard, width)) if places_ranges && width > 1 && ring.len() == width => ts
+            .plan_worker_files(
+                projection,
+                &spec.filters,
+                &runtime_filters,
+                shared_count,
+                morsel_size,
+                target_drivers,
+                &mut |files| {
+                    owned_whole_files(files, ring, shard, shared_cache, ctx.memory_pool.clone())
+                        .unwrap_or_else(|error| {
+                            placement_error = Some(error);
+                            None
+                        })
+                },
+            )
+            .map_err(ExecError::from_io)?,
+        _ => None,
+    };
+    if let Some(error) = placement_error {
+        return Err(error);
+    }
+    let placed_files = owned_files.is_some();
+    let (mut morsels, scan_stats) = match owned_files {
+        Some((morsels, stats)) => (ScanMorsels::Fixed(morsels), stats),
+        None if ctx.worker_shard.is_none() && ctx.stage_split_policy.is_none() => ts
+            .plan_local_morsels(
                 projection,
                 &spec.filters,
                 &runtime_filters,
                 morsel_size,
                 target_drivers,
             )
-        } else {
-            ts.plan_morsels_for_drivers(
+            .map_err(ExecError::from_io)?,
+        None => ts
+            .plan_morsels_for_drivers(
                 projection,
                 &spec.filters,
                 &runtime_filters,
@@ -257,8 +371,8 @@ pub(super) fn build_scan_source(
                 target_drivers,
             )
             .map(|(morsels, stats)| (ScanMorsels::Fixed(morsels), stats))
-        }
-        .map_err(ExecError::from_io)?;
+            .map_err(ExecError::from_io)?,
+    };
     let mut name = format!("MorselScanExec ({})", spec.table_name);
     if !runtime_filters.is_empty() {
         let routed = runtime_filters
@@ -286,30 +400,12 @@ pub(super) fn build_scan_source(
         name.push_str(&format!(" [runtime filters: {routed}]"));
     }
     let rf_meta = RfMeta::applied(&runtime_filters);
-    if let Some((shard, width)) = ctx.worker_shard {
+    if let Some((shard, width)) = ctx.worker_shard.filter(|_| !placed_files) {
         let ScanMorsels::Fixed(fixed) = &mut morsels else {
             unreachable!("Distributed scans plan indexed morsels");
         };
-        let ring = ctx
-            .stage_split_policy
-            .as_ref()
-            .map(|p| p.worker_ring.as_ref())
-            .unwrap_or_default();
-        let shared_cache = ctx
-            .stage_split_policy
-            .as_ref()
-            .is_some_and(|p| p.all_loopback)
-            && ts.host_page_cache();
-        // On one host, native file owners share the kernel page cache. Scan-only
-        // stages have identical split lists and can stripe their morsels directly.
-        let needs_inventory = !shared_cache || !ctx.stage_can_subdivide_scan_ranges;
         let mut placements = None;
-        if needs_inventory
-            && width > 1
-            && !ring.is_empty()
-            && !fixed.is_empty()
-            && ts.prefers_cache_affinity()
-        {
+        if places_ranges && width > 1 && !fixed.is_empty() {
             if ring.len() != width {
                 return Err(exn::Exn::new(ExecError::internal(
                     "Scan affinity ring does not match the stage width",
@@ -387,7 +483,8 @@ pub(super) fn build_scan_source(
             },
         )
     });
-    let report_scan_stats = ctx.worker_shard.is_none_or(|(wid, _)| wid == 0);
+    // Workers that planned only their own files each report them.
+    let report_scan_stats = placed_files || ctx.worker_shard.is_none_or(|(wid, _)| wid == 0);
     if report_scan_stats {
         metrics.add_bytes_scanned(scan_stats.bytes_scanned);
         metrics.add_pruned_row_groups(scan_stats.pruned_row_groups as u64);
@@ -613,5 +710,78 @@ pub(super) fn build_pipeline_source<'plan>(
             };
             Ok(PipelineSource::replay(batches, other.schema(), child_prof))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each worker computes its whole files independently; together the owners partition
+    /// the listing, and each worker's bytes stay within the placement slack.
+    #[test]
+    fn whole_file_affinity_partitions_listing_across_workers() {
+        let names: Vec<String> = (0..256)
+            .map(|i| format!("s3://warehouse/t/data/{i:05}.goose"))
+            .collect();
+        let files: Vec<(&str, u64)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), 1_000 + (i as u64 * 7_919) % 9_000))
+            .collect();
+        let total: u128 = files.iter().map(|&(_, bytes)| u128::from(bytes)).sum();
+        let ring = [31, 26, 19, 63, 7, 12, 44, 90];
+        for shared_cache in [false, true] {
+            let mut owners = vec![0; files.len()];
+            let mut loads = vec![0_u128; ring.len()];
+            for (shard, load) in loads.iter_mut().enumerate() {
+                let owned = owned_whole_files(&files, &ring, shard, shared_cache, None)
+                    .unwrap()
+                    .expect("small files are placed whole");
+                for (index, _) in owned.iter().enumerate().filter(|(_, own)| **own) {
+                    owners[index] += 1;
+                    *load += u128::from(files[index].1);
+                }
+            }
+            assert!(owners.iter().all(|&count| count == 1), "{shared_cache}");
+            let ceiling = (total * 5).div_ceil(4 * ring.len() as u128);
+            assert!(
+                loads.iter().all(|&load| 0 < load && load <= ceiling),
+                "{shared_cache}: {loads:?} over {ceiling}"
+            );
+        }
+        // The owners follow the files, not their listing order.
+        let mut reversed = files.clone();
+        reversed.reverse();
+        let forward = owned_whole_files(&files, &ring, 3, false, None)
+            .unwrap()
+            .unwrap();
+        let backward = owned_whole_files(&reversed, &ring, 3, false, None)
+            .unwrap()
+            .unwrap();
+        assert!(forward.iter().eq(backward.iter().rev()));
+    }
+
+    /// A listing with fewer files than a balanced whole-file placement needs is declined.
+    #[test]
+    fn whole_file_affinity_declines_uneven_listings() {
+        let ring = [5, 9, 13];
+        assert!(owned_whole_files(&[], &ring, 0, false, None)
+            .unwrap()
+            .is_none());
+        let few = [("a", 10), ("b", 10), ("c", 10), ("d", 10)];
+        assert!(owned_whole_files(&few, &ring, 0, false, None)
+            .unwrap()
+            .is_none());
+        let names: Vec<String> = (0..64).map(|i| format!("f{i}")).collect();
+        let mut skewed: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), 10)).collect();
+        skewed[0].1 = 1_000;
+        assert!(owned_whole_files(&skewed, &ring, 0, false, None)
+            .unwrap()
+            .is_none());
+        skewed[0].1 = 10;
+        assert!(owned_whole_files(&skewed, &ring, 0, false, None)
+            .unwrap()
+            .is_some());
     }
 }
