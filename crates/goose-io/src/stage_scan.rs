@@ -316,15 +316,27 @@ pub(crate) struct WireDataFileEntry {
     pub(crate) partition: Vec<(String, Option<WireScalar>)>,
     pub(crate) record_count: i64,
     pub(crate) file_size_in_bytes: i64,
+    // Each worker receives every surviving entry, so empty metrics are omitted; a decoded
+    // entry without one has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) column_sizes: Vec<(i32, i64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) value_counts: Vec<(i32, i64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) null_value_counts: Vec<(i32, i64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) lower_bounds: Vec<(i32, Vec<u8>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) upper_bounds: Vec<(i32, Vec<u8>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) split_offsets: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) equality_ids: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) referenced_data_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) content_offset: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) content_size_in_bytes: Option<i64>,
 }
 
@@ -856,6 +868,40 @@ mod tests {
             assert!(matches!(payload, IoStageScanPayload::Range(_)));
             assert!(blobs.is_empty());
             assert_eq!(policy, http);
+        }
+    }
+
+    /// Empty file metrics are left out of the descriptor, and a descriptor that lists them
+    /// decodes to the same entry.
+    #[test]
+    fn iceberg_data_entries_omit_empty_metrics() {
+        let entry = WireDataFileEntry {
+            content: 0,
+            file_path: "s3://warehouse/t/data/a.parquet".into(),
+            file_format: "PARQUET".into(),
+            partition: vec![],
+            record_count: 10,
+            file_size_in_bytes: 4096,
+            column_sizes: vec![],
+            value_counts: vec![],
+            null_value_counts: vec![],
+            lower_bounds: vec![(1, vec![0, 1])],
+            upper_bounds: vec![],
+            split_offsets: vec![],
+            equality_ids: vec![],
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        assert_eq!(
+            json,
+            r#"{"content":0,"file_path":"s3://warehouse/t/data/a.parquet","file_format":"PARQUET","partition":[],"record_count":10,"file_size_in_bytes":4096,"lower_bounds":[[1,[0,1]]]}"#
+        );
+        let full = r#"{"content":0,"file_path":"s3://warehouse/t/data/a.parquet","file_format":"PARQUET","partition":[],"record_count":10,"file_size_in_bytes":4096,"column_sizes":[],"value_counts":[],"null_value_counts":[],"lower_bounds":[[1,[0,1]]],"upper_bounds":[],"split_offsets":[],"equality_ids":[],"referenced_data_file":null,"content_offset":null,"content_size_in_bytes":null}"#;
+        for encoded in [json.as_str(), full] {
+            let decoded: WireDataFileEntry = serde_json::from_str(encoded).unwrap();
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
         }
     }
 }
