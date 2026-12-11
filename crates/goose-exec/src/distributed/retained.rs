@@ -34,9 +34,10 @@ use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::spill_arbiter::SpillArbiter;
 
-/// Maximum number of concurrent coalesced spill files per producer attempt (single digits per
-/// worker per exchange, aligned with 1 file per downstream consumer worker up to 8).
-pub(super) const MAX_SPILL_SHARDS: usize = 8;
+/// Maximum number of coalesced spill files per producer attempt: one per downstream consumer
+/// up to 256 consumers, so replay reads one consumer's frames without interleaved neighbours.
+/// Shard files open lazily on their first spilled frame.
+pub(super) const MAX_SPILL_SHARDS: usize = 256;
 
 type FrameKey = (u64, u16, u64);
 type JobFrames = HashMap<FrameKey, Arc<Frame>>;
@@ -1305,6 +1306,50 @@ mod tests {
 
         store.clear(1);
         assert_eq!(std::fs::read_dir(disk.query_dir()).unwrap().count(), 0);
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(spill);
+        drop(disk);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn attempt_spill_writer_keeps_each_of_32_consumers_in_its_own_file() {
+        const CONSUMERS: usize = 32;
+        let root = std::env::temp_dir().join(goose_io::new_run_id());
+        let disk = Arc::new(goose_io::DiskSpillRuntime::new(&root));
+        let spill: Arc<dyn SpillRuntime> = disk.clone();
+        let pool = MemoryPool::new(64 << 20);
+        let store = RetainedFrames::new_with_force_spill(pool.clone(), true);
+        let cancelled = AtomicBool::new(false);
+        let writer = store.begin_attempt(1, 12, CONSUMERS, Some(spill.clone()), &cancelled);
+        assert_eq!(writer.shards.len(), CONSUMERS);
+        let mut created_files = 0usize;
+        for seq in 0..4u64 {
+            for shard in 0..CONSUMERS {
+                let outcome = writer
+                    .write(shard as u16, shard, seq, Arc::new(vec![shard as u8; 256]))
+                    .unwrap();
+                created_files += usize::from(outcome.created_file);
+            }
+        }
+        assert_eq!(created_files, CONSUMERS);
+        assert_eq!(spill.files_created(), CONSUMERS as u64);
+        for (shard, state) in writer.shards.iter().enumerate() {
+            let state = state.lock();
+            assert!(state
+                .staged
+                .iter()
+                .all(|((_, bucket, _), _, _)| { usize::from(*bucket) == shard }));
+            assert_eq!(state.staged.len(), 4);
+        }
+        writer.seal().unwrap();
+        for shard in 0..CONSUMERS as u16 {
+            let keys: Vec<FrameKey> = (0..4).map(|seq| (12, shard, seq)).collect();
+            for item in store.read_batch(1, &keys).unwrap() {
+                assert_eq!(&*item.unwrap(), &vec![shard as u8; 256][..]);
+            }
+        }
+        store.clear(1);
         assert_eq!(pool.reserved_bytes(), 0);
         drop(spill);
         drop(disk);

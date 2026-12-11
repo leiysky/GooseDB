@@ -2262,6 +2262,18 @@ pub(super) fn build_stage_exchange_stream_override(
                         .copied()
                         .filter(|run| seen.insert((run.attempt, run.fragment)))
                         .collect();
+                    // Each segment keeps only the index entries of the buckets read here.
+                    let mut read_buckets: HashMap<(u64, u32), Vec<u16>> = HashMap::new();
+                    for run in &spec.committed {
+                        read_buckets
+                            .entry((run.attempt, run.fragment))
+                            .or_default()
+                            .push(run.bucket);
+                    }
+                    for buckets in read_buckets.values_mut() {
+                        buckets.sort_unstable();
+                        buckets.dedup();
+                    }
                     let mut segments = HashMap::with_capacity(unique_runs.len());
                     if !unique_runs.is_empty() {
                         if cancelled_arc.load(Ordering::Acquire) {
@@ -2305,12 +2317,15 @@ pub(super) fn build_stage_exchange_stream_override(
                             }
                             segments.insert(
                                 (run.attempt, run.fragment),
-                                crate::distributed::packed::Segment::open_with_prefix(
+                                crate::distributed::packed::Segment::open_with_prefix_for_buckets(
                                     &observed,
                                     job_id,
                                     run,
                                     &directories,
                                     prefetched,
+                                    read_buckets
+                                        .get(&(run.attempt, run.fragment))
+                                        .map(Vec::as_slice),
                                 )?,
                             );
                         }
