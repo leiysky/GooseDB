@@ -47,7 +47,7 @@ pub(super) fn batch(
                 selected[base + j]
             };
             let h = hashes[*r];
-            let home = h as usize & mask;
+            let home = GenericAggTable::slot_key(h) as usize & mask;
             *g = u32::MAX;
             for slot in [home, (home + 1) & mask] {
                 let entry = table.slots[slot];

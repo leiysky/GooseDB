@@ -70,7 +70,7 @@ impl<'a> SpillWork<'a> {
     }
 }
 
-/// Bound repeated tiny evictions as well as their cumulative I/O. These limits
+/// Bound repeated tiny evictions as well as their unproductive I/O. These limits
 /// cover exceptional cross-operator reclamation only. Normal partition writes
 /// can process arbitrarily many multiples of the query's resident budget.
 const MAX_STALLED_SPILLS: usize = 64;
@@ -78,6 +78,9 @@ const MAX_STALLED_SPILLS: usize = 64;
 #[derive(Default, Debug)]
 struct SpillUsage {
     stalled_attempts: usize,
+    /// Forced writes not yet repaid by released reservations. An eviction that
+    /// returns at least the bytes it wrote leaves this unchanged, so a query can
+    /// stream through many times its budget. Thrashing accumulates it instead.
     written: u64,
 }
 
@@ -106,7 +109,8 @@ impl Drop for SpillRegistration {
 }
 
 impl SpillArbiter {
-    /// Permit up to one complete query memory budget of extra compressed writes.
+    /// Permit up to one complete query memory budget of compressed writes beyond
+    /// the reservations those writes released.
     pub(crate) fn new(query_limit: usize) -> Self {
         Self {
             consumers: Mutex::default(),
@@ -180,6 +184,9 @@ impl SpillArbiter {
             usage.written = usage.written.saturating_add(work.written);
             // An error may follow a partial write; the owner is now failed as well.
             let released = result?;
+            // Writes that returned memory made progress; only the excess counts.
+            let repaid = released.saturating_sub(work.writer_growth);
+            usage.written = usage.written.saturating_sub(repaid as u64);
             check_cancelled()?;
             match read() {
                 Err(error) if error.code == ErrorCode::MemoryLimitExceeded => {
@@ -288,12 +295,9 @@ mod tests {
         assert_eq!(arbiter.arbitration.lock().stalled_attempts, 0);
     }
 
-    #[test]
-    fn forced_io_is_bounded_across_distinct_replay_frames() {
-        let arbiter = Arc::new(SpillArbiter::new(80));
-        let victim = Arc::new(Victim::new(64, 1));
-        let _registration = arbiter.register(&victim);
-        for frame in 0..80 {
+    /// Admit one replay frame per spill of `victim`, stopping at the first error.
+    fn replay_frames(arbiter: &SpillArbiter, victim: &Victim, frames: usize) -> Option<String> {
+        (0..frames).find_map(|frame| {
             arbiter
                 .retry(
                     || {
@@ -305,14 +309,44 @@ mod tests {
                     },
                     || Ok(()),
                 )
-                .unwrap();
-        }
+                .err()
+                .map(|error| error.to_string())
+        })
+    }
+
+    #[test]
+    fn productive_evictions_stream_beyond_the_byte_budget() {
+        // Each eviction writes one byte and returns 64: far more than the budget
+        // passes through disk, but every write was repaid by released memory.
+        let arbiter = Arc::new(SpillArbiter::new(80));
+        let victim = Arc::new(Victim::new(64, 1));
+        let _registration = arbiter.register(&victim);
+        assert_eq!(replay_frames(&arbiter, &victim, 800), None);
+        let usage = arbiter.arbitration.lock();
+        assert_eq!((usage.stalled_attempts, usage.written), (0, 0));
+    }
+
+    #[test]
+    fn forced_io_is_bounded_across_distinct_replay_frames() {
+        // Each eviction writes 30 bytes to release one: the excess accumulates.
+        let arbiter = Arc::new(SpillArbiter::new(80));
+        let victim = Arc::new(Victim::new(1, 30));
+        let _registration = arbiter.register(&victim);
+        let error =
+            replay_frames(&arbiter, &victim, 80).expect("thrashing must exhaust the budget");
+        assert!(error.contains("forced spill"), "{error}");
+        assert!(victim.calls.load(Ordering::SeqCst) <= 3);
         assert_eq!(arbiter.arbitration.lock().stalled_attempts, 0);
-        assert!(arbiter
-            .retry(denied, || Ok(()))
-            .unwrap_err()
-            .to_string()
-            .contains("forced spill budget"));
+
+        // Writer growth that retains the released charge is not progress either.
+        let arbiter = Arc::new(SpillArbiter::new(80));
+        let victim = Arc::new(Victim {
+            growth: 64,
+            ..Victim::new(64, 30)
+        });
+        let _registration = arbiter.register(&victim);
+        let error = replay_frames(&arbiter, &victim, 80).expect("retained writes must count");
+        assert!(error.contains("forced spill"), "{error}");
     }
 
     #[test]

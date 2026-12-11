@@ -903,16 +903,17 @@ impl GenericAggTable {
         let previous = stored.len();
         let mut probe = |r: usize| {
             let h = hashes[r];
+            let slot_key = Self::slot_key(h);
             let key = keys[r];
             let mask = self.slots.len() - 1;
-            let mut idx = h as usize & mask;
+            let mut idx = slot_key as usize & mask;
             loop {
                 let gid = self.slots[idx];
                 if gid == u32::MAX {
                     if (self.num_groups + 1) * 10 >= self.slots.len() * 7 {
                         self.rehash();
                         let mask = self.slots.len() - 1;
-                        idx = h as usize & mask;
+                        idx = slot_key as usize & mask;
                         while self.slots[idx] != u32::MAX {
                             idx = (idx + 1) & mask;
                         }

@@ -178,19 +178,98 @@ pub(super) fn resolve_offset_target(
         .map_or(OffsetTarget::OutOfBounds, OffsetTarget::InBounds))
 }
 
+/// Sliding float sum that never subtracts, so rounding, infinities and NaN depend
+/// only on the values inside the frame. Values leave in arrival order through two
+/// stacks: each value moves from the back to the front stack at most once, so
+/// advancing both frame bounds costs amortized O(1) additions per row.
+#[derive(Default)]
+struct FloatWindow {
+    /// Older values as suffix sums; the last entry is the sum of all of them.
+    front: Vec<f64>,
+    back: Vec<f64>,
+    back_sum: f64,
+    /// A caller that restarts its frame can stop retaining values to bound memory.
+    unretained: bool,
+}
+
+impl FloatWindow {
+    fn push(&mut self, value: f64) {
+        self.back_sum += value;
+        if !self.unretained {
+            self.back.push(value);
+        }
+    }
+
+    /// Removes the oldest value.
+    fn pop(&mut self) {
+        debug_assert!(!self.unretained, "an unretained window must restart");
+        if self.front.is_empty() {
+            let mut sum = 0.0;
+            for value in self.back.drain(..).rev() {
+                sum += value;
+                self.front.push(sum);
+            }
+            self.back_sum = 0.0;
+        }
+        self.front.pop();
+    }
+
+    fn sum(&self) -> f64 {
+        self.front
+            .last()
+            .map_or(self.back_sum, |front| front + self.back_sum)
+    }
+
+    fn retained_bytes(&self) -> usize {
+        (self.front.capacity() + self.back.capacity()) * size_of::<f64>()
+    }
+}
+
 /// Exact sliding numeric accumulator shared by in-memory and spilled window frames.
 #[derive(Default)]
 pub(super) struct SlidingNumericAcc {
     count: i64,
     integer: i128,
     decimal: WideDecimal,
-    float: f64,
+    float: FloatWindow,
 }
 
 impl SlidingNumericAcc {
+    /// Empties a float frame so the caller can fold its next frame from the start.
     pub(super) fn reset_float(&mut self) {
         self.count = 0;
-        self.float = 0.0;
+        self.float = FloatWindow {
+            unretained: self.float.unretained,
+            ..FloatWindow::default()
+        };
+    }
+
+    /// Keeps the current float sum but releases the values retained to remove
+    /// them later. A frame that drops a value must then restart its fold.
+    pub(super) fn stop_retaining(&mut self) {
+        self.float = FloatWindow {
+            back_sum: self.float.sum(),
+            unretained: true,
+            ..FloatWindow::default()
+        };
+    }
+
+    /// Whether float values can leave the frame without restarting it.
+    pub(super) fn removes_floats(&self) -> bool {
+        !self.float.unretained
+    }
+
+    /// Bytes held to remove float values from the frame later.
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.float.retained_bytes()
+    }
+
+    fn add_float(&mut self, value: f64, sign: i64) {
+        if sign > 0 {
+            self.float.push(value);
+        } else {
+            self.float.pop();
+        }
     }
 
     fn add_flat(&mut self, func: WindowFunc, vals: Option<&FlatVector>, row: usize, sign: i64) {
@@ -210,10 +289,8 @@ impl SlidingNumericAcc {
             FlatVector::UInt16 { values, .. } => self.integer += i128::from(values[row]) * s,
             FlatVector::UInt32 { values, .. } => self.integer += i128::from(values[row]) * s,
             FlatVector::UInt64 { values, .. } => self.integer += i128::from(values[row]) * s,
-            FlatVector::Float32 { values, .. } => {
-                self.float += f64::from(values[row]) * sign as f64
-            }
-            FlatVector::Float64 { values, .. } => self.float += values[row] * sign as f64,
+            FlatVector::Float32 { values, .. } => self.add_float(f64::from(values[row]), sign),
+            FlatVector::Float64 { values, .. } => self.add_float(values[row], sign),
             _ => {}
         }
     }
@@ -229,8 +306,8 @@ impl SlidingNumericAcc {
         match value {
             ScalarValue::Decimal128(v, ..) if sign > 0 => self.decimal.add(v),
             ScalarValue::Decimal128(v, ..) => self.decimal.sub(v),
-            ScalarValue::Float32(v) => self.float += f64::from(v) * sign as f64,
-            ScalarValue::Float64(v) => self.float += v * sign as f64,
+            ScalarValue::Float32(v) => self.add_float(f64::from(v), sign),
+            ScalarValue::Float64(v) => self.add_float(v, sign),
             v => self.integer += v.as_integer().unwrap_or_default() * i128::from(sign),
         }
     }
@@ -265,7 +342,7 @@ impl SlidingNumericAcc {
             (WindowFunc::Avg, DataType::Decimal(_, scale)) => Ok(ScalarValue::Float64(
                 self.decimal.coefficient() / (self.count as f64 * 10f64.powi(i32::from(*scale))),
             )),
-            (WindowFunc::Sum, dt) if dt.is_float() => Ok(ScalarValue::Float64(self.float)),
+            (WindowFunc::Sum, dt) if dt.is_float() => Ok(ScalarValue::Float64(self.float.sum())),
             (WindowFunc::Sum, dt) if dt.is_unsigned_integer() => Ok(ScalarValue::UInt64(
                 u64::try_from(self.integer)
                     .map_err(|_| ExecError::overflow("Window unsigned SUM overflow"))?,
@@ -276,7 +353,7 @@ impl SlidingNumericAcc {
             )),
             (WindowFunc::Avg, dt) => {
                 let num = if dt.is_float() {
-                    self.float
+                    self.float.sum()
                 } else {
                     self.integer as f64
                 };
@@ -287,8 +364,8 @@ impl SlidingNumericAcc {
     }
 }
 
-/// Frame endpoints advance monotonically. Keep exact counts and a signed 192-bit accumulator for
-/// decimal sums, including bounded ROWS frames.
+/// Frame endpoints advance monotonically. Keep exact counts, a signed 192-bit accumulator for
+/// decimal sums, including bounded ROWS frames, and a two-stack window for float sums.
 pub(super) fn compute(
     w: &PreparedWindow,
     batch: &RowVector,
@@ -393,11 +470,6 @@ pub(super) fn compute(
             } else if func == WindowFunc::Count
                 || numeric && matches!(func, WindowFunc::Sum | WindowFunc::Avg)
             {
-                if spec.input_type.is_float() && a != start && func != WindowFunc::Count {
-                    acc.reset_float();
-                    end = a;
-                    start = a;
-                }
                 for &r in &rows[start..a.min(end)] {
                     let r = r as usize;
                     if valid(r) {
@@ -522,6 +594,95 @@ mod tests {
                 .unwrap(),
             ScalarValue::Float64(1.5)
         );
+    }
+
+    #[test]
+    fn float_sum_to_unbounded_following_is_linear_and_exact() {
+        use goose_ir::Field;
+        use goose_ir::Schema;
+        use goose_ir::SortExpr;
+
+        let rows = 200_000usize;
+        let input = Schema::new(vec![
+            Field::new("o", DataType::Int64, false),
+            Field::new("v", DataType::Float64, false),
+        ]);
+        let mut fields = input.fields.clone();
+        fields.push(Field::new("s", DataType::Float64, true));
+        let output = Schema::new(fields);
+        // Half-integers keep every partial sum exact. The leading NaN must not
+        // reach any frame that excludes it, as it would after a subtraction.
+        let value = |i: usize| {
+            if i == 0 {
+                f64::NAN
+            } else {
+                (i % 7) as f64 * 0.5
+            }
+        };
+        let schema = Arc::new(input.clone());
+        let batches: Vec<_> = (0..rows)
+            .step_by(4096)
+            .map(|start| {
+                let end = (start + 4096).min(rows);
+                RowVector::new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(Vector::Flat(FlatVector::Int64 {
+                            values: (start as i64..end as i64).collect::<Vec<_>>().into(),
+                            nulls: None,
+                        })),
+                        Arc::new(Vector::Flat(FlatVector::Float64 {
+                            values: (start..end).map(value).collect::<Vec<_>>().into(),
+                            nulls: None,
+                        })),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+        let exprs = [WindowExpr {
+            func: WindowFunc::Sum,
+            args: vec![goose_ir::col("v")],
+            partition_by: vec![],
+            order_by: vec![SortExpr::new(goose_ir::col("o"), true, false)],
+            frame: Some(goose_ir::WindowFrame {
+                units: WindowFrameUnits::Rows,
+                start: Bound::CurrentRow,
+                end: Bound::UnboundedFollowing,
+            }),
+            filter: None,
+            output_name: "s".into(),
+            data_type: DataType::Float64,
+        }];
+        let config = crate::config::ExecutionConfig::default().with_num_drivers(2);
+        let started = fastant::Instant::now();
+        let out = super::super::execute_batches(&batches, &input, &exprs, None, &output, &config)
+            .unwrap();
+        // Restarting the fold at every row would take 2 * 10^10 additions.
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs() < 20, "took {elapsed:?}");
+        let mut suffix = vec![0.0; rows + 1];
+        for i in (1..rows).rev() {
+            suffix[i] = suffix[i + 1] + value(i);
+        }
+        let mut checked = 0;
+        for batch in &out {
+            for row in batch.active_indices() {
+                let (ScalarValue::Int64(o), ScalarValue::Float64(s)) = (
+                    batch.column(0).get_scalar(row),
+                    batch.column(2).get_scalar(row),
+                ) else {
+                    panic!("unexpected window output")
+                };
+                if o == 0 {
+                    assert!(s.is_nan());
+                } else {
+                    assert_eq!(s, suffix[o as usize], "row {o}");
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, rows);
     }
 
     #[test]

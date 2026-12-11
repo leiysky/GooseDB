@@ -936,6 +936,9 @@ pub(crate) trait GroupKeyStore: Send + Sync + Sized {
     // reconstruct it from the stored value when merging or resizing the table.
     const CACHE_HASH: bool = true;
     const TAG_SLOTS: bool = false;
+    /// Derive the probe start and slot tag from [`slot_hash`]. Packed composite
+    /// keys probe [`AggHashTable::slots`] with the raw group hash directly.
+    const MIX_SLOTS: bool = true;
     /// Verify a hash match while counting new groups before a slot replacement.
     fn equals_input(&self, group: usize, columns: &[Arc<Vector>], row: usize) -> bool;
     fn static_packed_layout(&self) -> Option<super::packed::Layout> {
@@ -1013,6 +1016,17 @@ fn next_group_id(num_groups: &mut usize) -> u32 {
     gid
 }
 
+/// Group hashes also route rows to exchange buckets (their low bits) and to radix
+/// partitions (their high bits), so one table can receive keys that share both.
+/// Folding the halves and multiplying carries every hash bit into the high
+/// product bits that select the probe start, leaving the low ones for the tag.
+#[inline(always)]
+pub(super) fn slot_hash(hash: u64) -> u64 {
+    (hash ^ (hash >> 32))
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .rotate_right(32)
+}
+
 pub(crate) struct AggHashTable<K: GroupKeyStore> {
     pub(super) slots: Vec<u32>,
     pub(super) hashes: Vec<u64>,
@@ -1057,13 +1071,24 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         }
     }
 
+    /// The value whose low bits select a group's home slot. Every probe and
+    /// rehash of this table must derive both slot and tag from it.
+    #[inline(always)]
+    pub(super) fn slot_key(hash: u64) -> u64 {
+        if K::MIX_SLOTS {
+            slot_hash(hash)
+        } else {
+            hash
+        }
+    }
+
     // A group id always fits the current bucket mask at the table's load
     // factor. String keys use its remaining bits to reject a probe before
     // touching the out-of-line group hash or string descriptor.
     #[inline]
-    fn slot_bits(mask: usize, hash: u64) -> (u32, u32) {
+    fn slot_bits(mask: usize, key: u64) -> (u32, u32) {
         let ids = if K::TAG_SLOTS { mask as u32 } else { u32::MAX };
-        (ids, (hash >> 32) as u32 & !ids)
+        (ids, (key >> 32) as u32 & !ids)
     }
 
     fn indexed_groups(&self) -> usize {
@@ -1101,8 +1126,9 @@ impl<K: GroupKeyStore> AggHashTable<K> {
 
     pub(super) fn contains_key(&self, hash: u64, matches: impl Fn(usize) -> bool) -> bool {
         let mask = self.slots.len() - 1;
-        let (ids, tag) = Self::slot_bits(mask, hash);
-        let mut slot = hash as usize & mask;
+        let key = Self::slot_key(hash);
+        let (ids, tag) = Self::slot_bits(mask, key);
+        let mut slot = key as usize & mask;
         loop {
             let entry = self.slots[slot];
             if entry == u32::MAX {
@@ -1140,12 +1166,12 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             if self.keys.null_group() == Some(group as u32) {
                 continue;
             }
-            let hash = self.keys.hash_at(&self.hashes, group);
-            let mut idx = hash as usize & mask;
+            let key = Self::slot_key(self.keys.hash_at(&self.hashes, group));
+            let mut idx = key as usize & mask;
             while slots[idx] != u32::MAX {
                 idx = (idx + 1) & mask;
             }
-            slots[idx] = group as u32 | Self::slot_bits(mask, hash).1;
+            slots[idx] = group as u32 | Self::slot_bits(mask, key).1;
         }
         self.slots = slots;
     }
@@ -1158,15 +1184,16 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         insert_key: impl FnOnce(&mut K),
     ) -> u32 {
         let mask = self.slots.len() - 1;
-        let (ids, tag) = Self::slot_bits(mask, hash);
-        let mut idx = (hash as usize) & mask;
+        let key = Self::slot_key(hash);
+        let (ids, tag) = Self::slot_bits(mask, key);
+        let mut idx = (key as usize) & mask;
         loop {
             let entry = self.slots[idx];
             if entry == u32::MAX {
                 if self.needs_slots(1) {
                     self.rehash();
                     let new_mask = self.slots.len() - 1;
-                    idx = (hash as usize) & new_mask;
+                    idx = (key as usize) & new_mask;
                     while self.slots[idx] != u32::MAX {
                         idx = (idx + 1) & new_mask;
                     }
@@ -1177,7 +1204,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                     self.hashes.push(hash);
                 }
                 self.accs.push_group();
-                self.slots[idx] = gid | Self::slot_bits(self.slots.len() - 1, hash).1;
+                self.slots[idx] = gid | Self::slot_bits(self.slots.len() - 1, key).1;
                 return gid;
             }
             let gid = entry & ids;
@@ -1687,7 +1714,8 @@ impl I64AggTable {
     /// A cold key, including one further down a collision chain, can use the
     /// ordinary batch probe. The fast path only updates a known group's state.
     pub(super) fn primary_group(&self, key: i64, hash: u64) -> Option<usize> {
-        let group = *self.slots.get(hash as usize & (self.slots.len() - 1))? as usize;
+        let home = Self::slot_key(hash) as usize & (self.slots.len() - 1);
+        let group = *self.slots.get(home)? as usize;
         (self.keys.keys.get(group) == Some(&key)).then_some(group)
     }
 
@@ -2450,7 +2478,7 @@ impl GenericAggTable {
     #[inline]
     pub(super) fn probe_slot(&self, readers: &[KeyColReader<'_>], row: usize, hash: u64) -> usize {
         let mask = self.slots.len() - 1;
-        let mut idx = (hash as usize) & mask;
+        let mut idx = (Self::slot_key(hash) as usize) & mask;
         loop {
             let entry = self.slots[idx];
             if entry == u32::MAX
@@ -2539,5 +2567,74 @@ mod group_id_tests {
         let mut full = MAX_GROUPS;
         let insert = std::panic::catch_unwind(move || next_group_id(&mut full));
         assert!(insert.is_err(), "group u32::MAX must never be assigned");
+    }
+}
+
+#[cfg(test)]
+mod slot_hash_tests {
+    use super::*;
+
+    /// Mean distance from each group's home slot to the slot holding it.
+    fn mean_probe_length<K: GroupKeyStore>(
+        table: &AggHashTable<K>,
+        hash: impl Fn(usize) -> u64,
+    ) -> f64 {
+        let mask = table.slots.len() - 1;
+        let ids = if K::TAG_SLOTS { mask as u32 } else { u32::MAX };
+        let mut total = 0;
+        for (slot, &entry) in table.slots.iter().enumerate() {
+            if entry != u32::MAX {
+                let home =
+                    AggHashTable::<K>::slot_key(hash((entry & ids) as usize)) as usize & mask;
+                total += slot.wrapping_sub(home) & mask;
+            }
+        }
+        total as f64 / table.num_groups as f64
+    }
+
+    #[test]
+    fn keys_sharing_exchange_bucket_bits_spread_across_home_slots() {
+        // A 64-bucket exchange routes on the low six hash bits, so one worker
+        // can receive only keys that agree on them.
+        let keys: Vec<i64> = (0..)
+            .filter(|&k: &i64| goose_ir::hash::hash_u64(k as u64) & 63 == 0)
+            .take(10_000)
+            .collect();
+        let mut table = I64AggTable::with_config(&DataType::Int64, Arc::new(vec![]), 16);
+        for (gid, &k) in keys.iter().enumerate() {
+            let hash = goose_ir::hash::hash_u64(k as u64);
+            assert_eq!(table.find_or_insert(k, hash), gid as u32);
+        }
+        for (gid, &k) in keys.iter().enumerate() {
+            let hash = goose_ir::hash::hash_u64(k as u64);
+            assert_eq!(table.find_or_insert(k, hash), gid as u32);
+        }
+        assert_eq!(table.num_groups, keys.len());
+        let mask = table.slots.len() - 1;
+        let homes: goose_ir::hash::TableSet<usize> = keys
+            .iter()
+            .map(|&k| slot_hash(goose_ir::hash::hash_u64(k as u64)) as usize & mask)
+            .collect();
+        // The raw low bits would leave at most one home slot in 64 reachable.
+        assert!(
+            homes.len() > keys.len() / 2,
+            "{} distinct homes",
+            homes.len()
+        );
+        let mean = mean_probe_length(&table, |gid| goose_ir::hash::hash_u64(keys[gid] as u64));
+        assert!(mean < 2.0, "mean probe length {mean}");
+
+        // String keys also derive their slot tags from the mixed hash.
+        let mut strings = Utf8AggTable::new(Arc::new(vec![]), 16);
+        let names: Vec<String> = (0..).map(|i| format!("key-{i}")).take(4096).collect();
+        let hash = |gid: usize| goose_ir::hash::hash_u64(gid as u64) << 6;
+        for _ in 0..2 {
+            for (gid, name) in names.iter().enumerate() {
+                let view = StringView::new_inline(name.as_bytes());
+                let found = strings.find_or_insert_view(view, &[], hash(gid));
+                assert_eq!(found, gid as u32);
+            }
+        }
+        assert!(mean_probe_length(&strings, hash) < 2.0);
     }
 }

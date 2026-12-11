@@ -29,6 +29,7 @@ pub(super) struct FrameState<'a> {
     start: usize,
     end: usize,
     acc: SlidingNumericAcc,
+    float_memory: MemoryReservation,
     extremum: Option<(usize, ScalarValue)>,
     extremum_memory: MemoryReservation,
     sliding: Option<ExtremaQueue<'a>>,
@@ -78,6 +79,7 @@ impl<'a> FrameState<'a> {
             start: 0,
             end: 0,
             acc: SlidingNumericAcc::default(),
+            float_memory: stage.charge(),
             extremum: None,
             extremum_memory: stage.charge(),
             sliding,
@@ -179,9 +181,11 @@ impl<'a> FrameState<'a> {
     }
 
     fn aggregate(&mut self, lo: usize, hi: usize) -> exn::Result<ScalarValue, ExecError> {
-        // A floating frame that drops a value must restart the same ordered fold
-        // used by the in-memory path. Subtracting would change rounding and NaNs.
-        if self.input_type.is_float() && lo != self.start && self.expr.func != WindowFunc::Count {
+        // Float values leave the frame through the accumulator's retained stacks.
+        // Without memory for them, a frame that drops a value restarts its fold.
+        // Subtracting would change rounding and NaNs.
+        let float = self.input_type.is_float() && self.expr.func != WindowFunc::Count;
+        if float && lo != self.start && !self.acc.removes_floats() {
             self.acc.reset_float();
             self.end = lo;
         } else {
@@ -193,6 +197,16 @@ impl<'a> FrameState<'a> {
         for at in self.end.max(lo)..hi {
             let value = self.until.get(at)?;
             self.acc.add_scalar(self.expr.func, value, 1);
+        }
+        if float && self.acc.removes_floats() {
+            match self.float_memory.try_resize(self.acc.retained_bytes()) {
+                Ok(()) => {}
+                Err(error) if error.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                    self.acc.stop_retaining();
+                    self.float_memory.clear();
+                }
+                Err(error) => return Err(error),
+            }
         }
         self.start = lo;
         self.end = hi;
