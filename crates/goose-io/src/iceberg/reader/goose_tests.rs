@@ -27,12 +27,18 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_vector::MorselPoll;
 use goose_vector::RowVector;
+use goose_vector::ScanAggOp;
+use goose_vector::ScanAggSpec;
+use goose_vector::ScanAggStateKind;
 use goose_vector::Vector;
 
 use super::goose_file::IcebergGooseMorsel;
 use super::IcebergTableSource;
+use crate::goose_db::GooseDb;
 use crate::goose_db::GooseFragment;
+use crate::goose_db::GooseTableSource;
 use crate::goose_db::GooseWriteOptions;
 use crate::iceberg::manifest::decode_iceberg_bound;
 use crate::iceberg::manifest::encode_iceberg_bound;
@@ -357,7 +363,7 @@ fn mixed_parquet_and_goose_snapshot_reads_all_rows() {
 }
 
 /// v3 deletion vectors on a `.goose` data file skip a fully deleted 4096-row stripe without
-/// reading it and remove partially deleted rows; zone maps prune stripes on the adapted path.
+/// reading it and remove partially deleted rows, while the file keeps its own morsels.
 #[test]
 fn deletion_vectors_skip_whole_goose_stripes_and_filter_partial_ones() {
     let dir = temp_table("dv");
@@ -387,7 +393,7 @@ fn deletion_vectors_skip_whole_goose_stripes_and_filter_partial_ones() {
     assert_eq!(morsels.len(), 2);
     assert!(morsels.iter().all(|m| m
         .downcast_custom::<IcebergGooseMorsel>()
-        .is_some_and(|g| g.adapt.is_some())));
+        .is_some_and(|g| g.adapt.is_none())));
 
     let (rows, stats, _) = scan(&src, None, &[col("id").gte(lit(8990_i64))]);
     assert_eq!(stats.pruned_row_groups, 2);
@@ -727,5 +733,413 @@ fn existing_goose_table_append_options_and_bound_normalization() {
         IcebergDataFormat::Parquet
     );
 
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Drains a split through its cursor, which a local `.goose` file serves without waiting.
+fn drain_cursor(src: &dyn TableSource, morsel: &IoMorsel) -> Vec<RowVector> {
+    let mut cursor = src
+        .open_morsel_cursor(morsel, 1024, usize::MAX)
+        .unwrap()
+        .expect("unadapted Goose split has a cursor");
+    let mut batches = Vec::new();
+    loop {
+        match cursor.poll_next_batch().unwrap() {
+            MorselPoll::Batch(batch) => batches.push(batch.compact()),
+            MorselPoll::PendingIo { .. } => panic!("local Goose cursor waited for I/O"),
+            MorselPoll::Done => return batches,
+        }
+    }
+}
+
+fn cursor_ids(src: &dyn TableSource, morsels: &[IoMorsel]) -> Vec<i64> {
+    let mut ids: Vec<i64> = morsels
+        .iter()
+        .flat_map(|m| drain_cursor(src, m))
+        .flat_map(|batch| {
+            (0..batch.num_rows)
+                .map(|r| match batch.columns[0].get_scalar(r) {
+                    ScalarValue::Int64(v) => v,
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Sums the first partial column of each split's pushed `COUNT(*)`, read through both the
+/// cursor and the streaming path.
+fn pushed_count(src: &IcebergTableSource, morsels: &[IoMorsel]) -> (i64, i64) {
+    let partial = Arc::new(Schema::new(vec![Field::new("cnt", DataType::Int64, false)]));
+    let aggs = [ScanAggSpec {
+        op: ScanAggOp::CountStar,
+        state_kind: ScanAggStateKind::CountI64,
+    }];
+    let sum = |batches: Vec<RowVector>| -> i64 {
+        batches
+            .iter()
+            .map(|batch| {
+                let batch = batch.compact();
+                (0..batch.num_rows)
+                    .map(|r| match batch.columns[0].get_scalar(r) {
+                        ScalarValue::Int64(n) => n,
+                        other => panic!("unexpected {other:?}"),
+                    })
+                    .sum::<i64>()
+            })
+            .sum()
+    };
+    let mut via_cursor = 0;
+    let mut via_stream = 0;
+    for morsel in morsels {
+        let pushed = morsel
+            .with_pushed_aggregates(&aggs, Arc::clone(&partial))
+            .expect("unadapted Goose split accepts pushed aggregates");
+        assert!(pushed.downcast_custom::<IcebergGooseMorsel>().is_some());
+        via_cursor += sum(drain_cursor(src, &pushed));
+        via_stream += sum(src.read_morsel(&pushed, 1024).unwrap());
+    }
+    (via_cursor, via_stream)
+}
+
+/// Deletion vectors and v2 position deletes keep `.goose` files on their own morsels:
+/// filters prune stripes and pages, the cursor never blocks, and `COUNT(*)` subtracts
+/// deleted rows from stripe metadata.
+#[test]
+fn deletes_keep_goose_files_on_cursor_fast_path() {
+    for version in [2, 3] {
+        let dir = temp_table(&format!("fast_dv{version}"));
+        let schema = Schema::new(schema().fields[..2].to_vec());
+        let mut deleted: Vec<u64> = (4096..8192).collect();
+        deleted.extend([0, 5, 9000, 12_000]);
+        IcebergTableWriter::write_table_with_data_format(
+            &dir,
+            &schema,
+            &[batch(&schema, 0..12_288)],
+            None,
+            8192,
+            &[(0, deleted.clone())],
+            version,
+            IcebergDataFormat::Goose,
+        )
+        .unwrap();
+        let src = IcebergTableSource::open("t", &dir, None).unwrap();
+        let live = |range: std::ops::Range<i64>| -> Vec<i64> {
+            range.filter(|&i| !deleted.contains(&(i as u64))).collect()
+        };
+
+        let (morsels, _) = src.plan_morsels(Some(&[0]), &[], 1024).unwrap();
+        assert!(morsels.iter().all(|m| m
+            .downcast_custom::<IcebergGooseMorsel>()
+            .is_some_and(|g| g.adapt.is_none())));
+        assert_eq!(cursor_ids(&src, &morsels), live(0..12_288), "v{version}");
+        let expected = live(0..12_288).len() as i64;
+        assert_eq!(
+            pushed_count(&src, &morsels),
+            (expected, expected),
+            "v{version}"
+        );
+
+        let filter = col("id").gte(lit(8990_i64));
+        let (rows, stats, morsels) = scan(&src, Some(&[0]), std::slice::from_ref(&filter));
+        assert_eq!(ids_of(&rows), live(8990..12_288), "v{version}");
+        assert_eq!(stats.pruned_row_groups, 1, "v{version}");
+        assert_eq!(cursor_ids(&src, &morsels), live(8990..12_288), "v{version}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Narrow decimal outputs pass through to the stored file of an unadapted split.
+#[test]
+fn goose_splits_forward_narrow_decimal_outputs() {
+    let dir = temp_table("narrow");
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("price", DataType::Decimal(15, 2), false),
+    ]);
+    let ids: Vec<ScalarValue> = (0..5000).map(ScalarValue::Int64).collect();
+    let prices: Vec<ScalarValue> = (0..5000)
+        .map(|i| ScalarValue::Decimal128(i128::from(i) * 100 + 1, 15, 2))
+        .collect();
+    let rows = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![
+            Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
+            Arc::new(Vector::from_scalars(&DataType::Decimal(15, 2), &prices).unwrap()),
+        ],
+    )
+    .unwrap();
+    IcebergTableWriter::write_table_with_data_format(
+        &dir,
+        &schema,
+        &[rows],
+        None,
+        8192,
+        &[(0, vec![7])],
+        3,
+        IcebergDataFormat::Goose,
+    )
+    .unwrap();
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    assert!(!morsels.is_empty());
+    for morsel in &morsels {
+        let narrow = morsel
+            .with_narrow_decimal_outputs(&[1])
+            .expect("unadapted Goose split narrows its decimal outputs");
+        assert!(narrow
+            .downcast_custom::<IcebergGooseMorsel>()
+            .is_some_and(|g| g.adapt.is_none()));
+        let rows: usize = drain_cursor(&src, &narrow).iter().map(|b| b.num_rows).sum();
+        assert_eq!(rows, 4999);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A renamed column stored at its position with its type keeps the file's own morsels,
+/// which filter and emit it under the table's name.
+#[test]
+fn renamed_goose_column_stays_on_fast_path() {
+    let dir = temp_table("rename_fast");
+    let schema = Schema::new(schema().fields[..2].to_vec());
+    let create = iceberg_config(&dir, SinkWriteMode::Overwrite)
+        .with_iceberg_data_format(IcebergDataFormat::Goose);
+    sink_write(&dir, create, &schema, &[batch(&schema, 0..50)]);
+
+    let (version, _, mut meta) = crate::iceberg::writer::load_existing_metadata_version(&dir)
+        .unwrap()
+        .unwrap();
+    let mut evolved = meta.current_schema().unwrap().clone();
+    evolved.schema_id += 1;
+    evolved.fields[1].name = "full_name".into();
+    meta.current_schema_id = evolved.schema_id;
+    meta.schemas.push(evolved);
+    crate::iceberg::writer::write_metadata_and_hint(
+        &dir.join("metadata"),
+        version + 1,
+        &meta,
+        None,
+    )
+    .unwrap();
+
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(None, &[col("full_name").eq(lit("n7"))], 1024)
+        .unwrap();
+    assert!(morsels.iter().all(|m| m
+        .downcast_custom::<IcebergGooseMorsel>()
+        .is_some_and(|g| g.adapt.is_none())));
+    let batches: Vec<RowVector> = morsels.iter().flat_map(|m| drain_cursor(&src, m)).collect();
+    let rows: Vec<Vec<ScalarValue>> = batches
+        .iter()
+        .flat_map(|b| (0..b.num_rows).map(|r| b.get_row(r)).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(
+        rows,
+        vec![vec![ScalarValue::Int64(7), ScalarValue::Utf8("n7".into())]]
+    );
+    assert!(batches
+        .iter()
+        .all(|b| b.schema.field(1).name == "full_name"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Remote `.goose` files of one scan share one prefetch hub, which sizes its cache bypass
+/// from the bytes planned across every file, and one filter feedback.
+#[test]
+fn goose_files_of_one_scan_share_prefetch_hub_and_filter_feedback() {
+    let dir = temp_table("shared_hub");
+    let schema = schema();
+    IcebergTableWriter::write_table_with_data_format(
+        &dir,
+        &schema,
+        &[batch(&schema, 0..1000), batch(&schema, 5000..9000)],
+        Some(PartitionConfig {
+            source_col: "region".into(),
+            partition_field_name: "region".into(),
+            transform: PartitionTransform::Identity,
+        }),
+        8192,
+        &[],
+        3,
+        IcebergDataFormat::Goose,
+    )
+    .unwrap();
+    let local = IcebergTableSource::open("t", &dir, None).unwrap();
+    let remote = IcebergTableSource::open_with_store(
+        "t",
+        local.metadata_location.as_deref().unwrap(),
+        None,
+        Arc::new(crate::LocalFileStore::default()),
+        Default::default(),
+    )
+    .unwrap();
+    let filter = col("id").gte(lit(0_i64));
+    let (morsels, _) = remote
+        .plan_morsels(None, std::slice::from_ref(&filter), 1024)
+        .unwrap();
+    let inner: Vec<&IoMorsel> = morsels
+        .iter()
+        .map(|m| &m.downcast_custom::<IcebergGooseMorsel>().unwrap().inner)
+        .collect();
+    let files: BTreeSet<&str> = inner.iter().map(|m| m.locality_key().unwrap().0).collect();
+    assert_eq!(files.len(), 2);
+    let planned: BTreeSet<u64> = inner
+        .iter()
+        .map(|m| GooseTableSource::hub_planned_bytes(m).expect("prefetch ticket"))
+        .collect();
+    assert_eq!(planned.len(), 1, "{planned:?}");
+    let feedback: Vec<_> = inner
+        .iter()
+        .map(|m| GooseTableSource::morsel_filter_feedback(m).expect("filter feedback"))
+        .collect();
+    assert!(feedback.iter().all(|f| Arc::ptr_eq(f, &feedback[0])));
+
+    let (rows, _, _) = scan(&remote, None, std::slice::from_ref(&filter));
+    assert_eq!(rows.len(), 5000);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Idle drivers split an unread `.goose` split at a 4096-row page boundary. The halves
+/// cover every live row exactly once and keep the file's position deletes.
+#[test]
+fn goose_scan_tail_splits_at_page_boundaries() {
+    let dir = temp_table("tail");
+    let schema = Schema::new(schema().fields[..2].to_vec());
+    let deleted = vec![0, 5000, 9999];
+    IcebergTableWriter::write_table_with_data_format(
+        &dir,
+        &schema,
+        &[batch(&schema, 0..10_000)],
+        None,
+        16_384,
+        &[(0, deleted.clone())],
+        3,
+        IcebergDataFormat::Goose,
+    )
+    .unwrap();
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    let (morsels, _) = src.plan_morsels(Some(&[0, 1]), &[], 1024).unwrap();
+    assert_eq!(morsels.len(), 1);
+    let whole = &morsels[0];
+    assert_eq!(src.scan_tail_rows(whole), 10_000);
+    let (left, right) = src.split_scan_tail(whole, 1024).unwrap().expect("split");
+    assert_eq!(
+        (left.estimated_rows(), right.estimated_rows()),
+        (4096, 5904)
+    );
+    assert_eq!(src.scan_tail_rows(&right), 5904);
+    let (middle, last) = src.split_scan_tail(&right, 1024).unwrap().expect("split");
+    assert_eq!(
+        (middle.estimated_rows(), last.estimated_rows()),
+        (4096, 1808)
+    );
+    assert!(src.split_scan_tail(&last, 1024).unwrap().is_none());
+    assert!(src.split_scan_tail(&middle, 4096).unwrap().is_none());
+
+    let expected: Vec<i64> = (0..10_000)
+        .filter(|&i| !deleted.contains(&(i as u64)))
+        .collect();
+    let parts = [left, middle, last];
+    assert_eq!(cursor_ids(&src, &parts), expected);
+    let mut streamed: Vec<i64> = parts
+        .iter()
+        .flat_map(|m| src.read_morsel(m, 1000).unwrap())
+        .flat_map(|b| {
+            let b = b.compact();
+            (0..b.num_rows)
+                .map(|r| match b.columns[0].get_scalar(r) {
+                    ScalarValue::Int64(v) => v,
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    streamed.sort_unstable();
+    assert_eq!(streamed, expected);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A `.goose` stage payload carries the summaries of its surviving stripes, so a worker
+/// sizes projected reads without metadata from the coordinator.
+#[test]
+fn goose_stage_payload_preserves_column_summaries() {
+    let dir = temp_table("stage");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("t.goose");
+    let schema = Schema::new(schema().fields[..2].to_vec());
+    GooseDb::append_batches(&path, "t", &schema, &[batch(&schema, 0..5000)]).unwrap();
+    GooseDb::append_batches(&path, "t", &schema, &[batch(&schema, 5000..9000)]).unwrap();
+    let local = GooseDb::open_or_create_local(&path)
+        .unwrap()
+        .open_table("t", None)
+        .unwrap();
+    let full = local
+        .estimated_scan_input_bytes(Some(&[0, 1]), &[])
+        .unwrap();
+    let ids = local.estimated_scan_input_bytes(Some(&[0]), &[]).unwrap();
+    assert!(0 < ids && ids < full);
+
+    let encoded = local.encode_stage_source(&[]).unwrap().unwrap();
+    let worker = crate::stage_scan::decode_stage_source("t", &schema, &encoded, vec![]).unwrap();
+    assert_eq!(
+        worker.estimated_scan_input_bytes(Some(&[0]), &[]),
+        Some(ids)
+    );
+    assert_eq!(worker.estimated_scan_input_bytes(None, &[]), Some(full));
+    assert_eq!(
+        worker.estimated_decoded_column_bytes(1),
+        local.estimated_decoded_column_bytes(1)
+    );
+    assert!(worker.estimated_decoded_column_bytes(1).unwrap() > 0);
+
+    let pruned = local
+        .encode_stage_source(&[col("id").gte(lit(5000_i64))])
+        .unwrap()
+        .unwrap();
+    let worker = crate::stage_scan::decode_stage_source("t", &schema, &pruned, vec![]).unwrap();
+    let kept = worker.estimated_scan_input_bytes(Some(&[0]), &[]).unwrap();
+    assert!(0 < kept && kept < ids);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Iceberg scan input bytes cover only projected columns of files that survive pruning.
+#[test]
+fn iceberg_scan_input_bytes_follow_projection_and_pruning() {
+    let dir = temp_table("input_bytes");
+    let schema = schema();
+    IcebergTableWriter::write_table_with_data_format(
+        &dir,
+        &schema,
+        &[batch(&schema, 0..1000), batch(&schema, 5000..9000)],
+        Some(PartitionConfig {
+            source_col: "region".into(),
+            partition_field_name: "region".into(),
+            transform: PartitionTransform::Identity,
+        }),
+        8192,
+        &[],
+        3,
+        IcebergDataFormat::Goose,
+    )
+    .unwrap();
+    let src = IcebergTableSource::open("t", &dir, None).unwrap();
+    src.plan_morsels(None, &[], 1024).unwrap();
+    let all = src.estimated_scan_input_bytes(None, &[]).unwrap();
+    let files: u64 = src
+        .try_data_files()
+        .unwrap()
+        .iter()
+        .map(|f| f.file_size_in_bytes as u64)
+        .sum();
+    assert_eq!(all, files);
+    let ids = src.estimated_scan_input_bytes(Some(&[0]), &[]).unwrap();
+    assert!(0 < ids && ids < all, "{ids} of {all}");
+    let eu = src
+        .estimated_scan_input_bytes(Some(&[0]), &[col("region").eq(lit("eu"))])
+        .unwrap();
+    assert!(0 < eu && eu < ids, "{eu} of {ids}");
     std::fs::remove_dir_all(dir).unwrap();
 }

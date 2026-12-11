@@ -14,16 +14,26 @@
 
 //! Scans of `.goose` data files listed in Apache Iceberg manifests.
 //!
-//! A file whose columns match the scanned schema exactly and that has no deletes is scanned by
-//! its own [`GooseTableSource`] morsels, keeping stripe and page pruning, remote prefetch and
-//! filter evaluation. Any other file reads its stripes in row order and adapts each batch:
+//! A file that stores the scanned columns at their positions with their types, under the
+//! table's names or renamed ones, and that has no equality deletes is scanned by its own
+//! [`GooseTableSource`] morsels, keeping stripe and page pruning, remote prefetch, filter
+//! evaluation and pushed aggregates. Its position deletes and deletion vectors skip deleted
+//! pages and mask deleted rows inside the morsel cursor. Any other file adapts each batch:
 //! position deletes and deletion vectors, evolved, promoted, partition, default and row
-//! lineage columns, then filters and equality deletes. Stripes whose rows are all deleted or
-//! whose bounds exclude the filters are skipped before they are read.
+//! lineage columns, then filters and equality deletes. When no adapted value depends on a
+//! row's file position, filters on unchanged columns are evaluated by the stored file and
+//! its stripes may split across drivers; otherwise its stripes are read whole in row order.
+//! Stripes whose rows are all deleted or whose bounds exclude the filters are skipped before
+//! they are read.
+//!
+//! The `.goose` files of one scan join one remote prefetch hub, so the scan holds one byte
+//! budget, and files that keep the table's column positions share one filter feedback.
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::Weak;
 
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -49,14 +59,18 @@ use super::TrackedFile;
 use crate::error::IoError;
 use crate::goose_db::GooseDb;
 use crate::goose_db::GooseTableSource;
+use crate::object_store::ObjectStore;
 use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_decoder::EarlyPredicate;
 use crate::parquet_reader::collect_table_early_predicates;
+use crate::prefetch::MorselPrefetchHub;
 use crate::prefetch::ObjectStoreScanOptions;
+use crate::prefetch::RgPrefetchPlan;
 use crate::runtime_filter::RuntimeFilter;
 use crate::runtime_filter::RuntimeFilterKind;
 use crate::stats::can_prune_with_filters;
 use crate::stats::ColumnStats;
+use crate::table_source::AdaptiveFilterFeedback;
 use crate::table_source::IoMorsel;
 use crate::table_source::ScanPlanStats;
 use crate::table_source::TableSource;
@@ -96,6 +110,48 @@ impl GooseDataFile {
     }
 }
 
+/// Number of most recently opened `.goose` data files a table source keeps resident.
+/// Older files stay reachable while a planned scan still holds them.
+const RESIDENT_GOOSE_FILES: usize = 256;
+
+/// The opened `.goose` data files of one table source, bounded to
+/// [`RESIDENT_GOOSE_FILES`] resident files.
+#[derive(Default)]
+pub(super) struct GooseFileCache {
+    files: HashMap<String, Weak<GooseDataFile>>,
+    resident: VecDeque<Arc<GooseDataFile>>,
+}
+
+impl GooseFileCache {
+    pub(super) fn get(&self, key: &str) -> Option<Arc<GooseDataFile>> {
+        self.files.get(key)?.upgrade()
+    }
+
+    /// Every file still reachable, with its key.
+    pub(super) fn live(&self) -> impl Iterator<Item = (&String, Arc<GooseDataFile>)> {
+        self.files
+            .iter()
+            .filter_map(|(key, file)| Some((key, file.upgrade()?)))
+    }
+
+    /// Caches `file` unless `key` is already open. Returns the cached file and whether
+    /// `file` was inserted.
+    fn insert(&mut self, key: String, file: Arc<GooseDataFile>) -> (Arc<GooseDataFile>, bool) {
+        if let Some(existing) = self.get(&key) {
+            return (existing, false);
+        }
+        if self.files.len() >= 2 * RESIDENT_GOOSE_FILES {
+            self.files.retain(|_, file| file.strong_count() > 0);
+        }
+        self.files.insert(key, Arc::downgrade(&file));
+        self.resident.push_back(Arc::clone(&file));
+        if self.resident.len() > RESIDENT_GOOSE_FILES {
+            self.resident.pop_front();
+        }
+        (file, true)
+    }
+}
+
 /// Per-file work that turns stored `.goose` batches into rows of the scanned schema.
 pub(super) struct GooseAdaptPlan {
     full_schema: Schema,
@@ -108,6 +164,9 @@ pub(super) struct GooseAdaptPlan {
     eq_deletes: Vec<BoundEqualityDelete>,
     predicates: Vec<(usize, Vec<EarlyPredicate>)>,
     runtime_filters: Arc<Vec<RuntimeFilter>>,
+    /// Whether an adapted value depends on a row's file position. Such files are read whole
+    /// and unfiltered in row order.
+    positional: bool,
 }
 
 /// A scan split over one `.goose` data file of an Iceberg table. `inner` is a split of the
@@ -181,6 +240,111 @@ impl CustomMorsel for IcebergGooseMorsel {
     fn locality_sub_id(&self) -> u64 {
         self.inner().map_or(0, CustomMorsel::locality_sub_id)
     }
+
+    fn with_narrow_decimal_outputs(&self, output_slots: &[usize]) -> Option<Arc<dyn CustomMorsel>> {
+        if self.adapt.is_some() {
+            return None;
+        }
+        let inner = self.inner.with_narrow_decimal_outputs(output_slots)?;
+        Some(Arc::new(Self {
+            inner,
+            ..self.clone()
+        }))
+    }
+
+    /// The stored file computes the aggregates of an unadapted split. Its morsel cursor
+    /// subtracts deleted rows from metadata counts and masks them in page aggregates.
+    fn with_pushed_aggregates(
+        &self,
+        aggs: &[goose_vector::ScanAggSpec],
+        partial_schema: Arc<Schema>,
+    ) -> Option<Arc<dyn CustomMorsel>> {
+        if self.adapt.is_some() {
+            return None;
+        }
+        let inner = self.inner.with_pushed_aggregates(aggs, partial_schema)?;
+        Some(Arc::new(Self {
+            inner,
+            ..self.clone()
+        }))
+    }
+}
+
+/// Smallest gap between remote `.goose` column ranges that one prefetch request spans.
+/// Paged columns of a stripe are adjacent, so a wider gap merges more of them per request.
+const GOOSE_REMOTE_COALESCE_GAP_BYTES: usize = 1 << 20;
+
+/// A planned `.goose` split awaiting its prefetch ticket.
+struct PendingGooseSplit {
+    file: Arc<GooseDataFile>,
+    inner: IoMorsel,
+    slot: Option<usize>,
+    /// Position deletes the stored file's cursor applies to an unadapted split.
+    delete_positions: Option<Arc<RoaringTreemap>>,
+    adapt: Option<Arc<GooseAdaptPlan>>,
+    first_row: u64,
+}
+
+/// The `.goose` splits of one scan. Their remote prefetch plans are served by one hub, and
+/// files that keep the table's column positions share the scan's filter feedback.
+pub(super) struct GooseScanPlanner {
+    filter_feedback: Option<Arc<AdaptiveFilterFeedback>>,
+    prefetch_plans: Vec<RgPrefetchPlan>,
+    pending: Vec<PendingGooseSplit>,
+}
+
+impl GooseScanPlanner {
+    pub(super) fn new(filter_feedback: Option<Arc<AdaptiveFilterFeedback>>) -> Self {
+        Self {
+            filter_feedback,
+            prefetch_plans: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    /// Number of splits planned so far.
+    pub(super) fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Starts one prefetch hub over every planned split and returns the splits in planning
+    /// order.
+    pub(super) fn finish(
+        self,
+        store: Option<&Arc<dyn ObjectStore>>,
+        opts: &ObjectStoreScanOptions,
+    ) -> exn::Result<Vec<IoMorsel>, IoError> {
+        let hub = store
+            .filter(|_| !self.prefetch_plans.is_empty())
+            .map(|store| {
+                let mut opts = opts.clone();
+                opts.coalesce.max_gap_bytes = opts
+                    .coalesce
+                    .max_gap_bytes
+                    .max(GOOSE_REMOTE_COALESCE_GAP_BYTES);
+                MorselPrefetchHub::new_deferred(Arc::clone(store), opts, self.prefetch_plans)
+            });
+        self.pending
+            .into_iter()
+            .map(|split| {
+                let ticket = hub
+                    .as_ref()
+                    .zip(split.slot)
+                    .map(|(hub, slot)| hub.new_ticket(slot));
+                let inner = GooseTableSource::finish_planned_morsel(
+                    &split.inner,
+                    ticket,
+                    split.delete_positions.as_ref(),
+                )?;
+                Ok(IoMorsel::custom(IcebergGooseMorsel {
+                    file: split.file,
+                    inner,
+                    adapt: split.adapt,
+                    first_row: split.first_row,
+                }))
+            })
+            .collect()
+    }
 }
 
 /// The scan inputs shared by every data file of one plan.
@@ -191,7 +355,6 @@ pub(super) struct GooseScanRequest<'a> {
     pub(super) runtime_filters: &'a [RuntimeFilter],
     pub(super) zone_filters: &'a [Expr],
     pub(super) rf_arc: &'a Arc<Vec<RuntimeFilter>>,
-    pub(super) morsel_size: usize,
     pub(super) drivers: usize,
 }
 
@@ -243,15 +406,12 @@ impl IcebergTableSource {
         resolved_key: String,
         file: Arc<GooseDataFile>,
     ) -> Arc<GooseDataFile> {
-        let mut guard = self.goose_cache.write();
-        match guard.entry(resolved_key) {
-            std::collections::hash_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                self.footer_reads
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Arc::clone(slot.insert(file))
-            }
+        let (file, inserted) = self.goose_cache.write().insert(resolved_key, file);
+        if inserted {
+            self.footer_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        file
     }
 
     /// Opens a `.goose` data file once per source. A manifest length opens a remote file
@@ -262,7 +422,7 @@ impl IcebergTableSource {
         known_len: Option<u64>,
     ) -> exn::Result<Arc<GooseDataFile>, IoError> {
         if let Some(file) = self.goose_cache.read().get(resolved_key) {
-            return Ok(Arc::clone(file));
+            return Ok(file);
         }
         let db = match (&self.store, known_len) {
             (Some(store), Some(len)) => {
@@ -275,7 +435,7 @@ impl IcebergTableSource {
         Ok(self.store_goose_file(resolved_key.to_owned(), file))
     }
 
-    /// Plans the splits of one surviving `.goose` data file.
+    /// Plans the splits of one surviving `.goose` data file into `planner`.
     #[expect(
         clippy::too_many_arguments,
         reason = "carries the per-file manifest, delete and lineage inputs of the scan"
@@ -288,8 +448,9 @@ impl IcebergTableSource {
         lineage: (Option<i64>, i64),
         delete_positions: Option<Arc<RoaringTreemap>>,
         raw_eq_deletes: Option<&Arc<Vec<Arc<EqualityDeleteSet>>>>,
+        planner: &mut GooseScanPlanner,
         stats: &mut ScanPlanStats,
-    ) -> exn::Result<Vec<IoMorsel>, IoError> {
+    ) -> exn::Result<(), IoError> {
         let df = &tracked.file;
         let known_len = (df.file_size_in_bytes > 0).then_some(df.file_size_in_bytes as u64);
         let file = self.load_goose_cached(resolved_key, known_len)?;
@@ -308,30 +469,55 @@ impl IcebergTableSource {
         )?;
         let delete_positions = delete_positions.filter(|d| !d.is_empty());
 
-        if is_identity && eq_deletes.is_empty() && delete_positions.is_none() {
-            let (inner, inner_stats) = file.source.plan_morsels_for_drivers(
+        let mut add_stats = |inner: &ScanPlanStats| {
+            stats.total_row_groups += inner.total_row_groups;
+            stats.pruned_row_groups += inner.pruned_row_groups;
+            stats.bytes_scanned = stats.bytes_scanned.saturating_add(inner.bytes_scanned);
+        };
+
+        if is_identity && eq_deletes.is_empty() {
+            // Renamed columns are read through a view named like the table, so filters and
+            // output batches use the table's names.
+            let renamed = file_schema
+                .fields
+                .iter()
+                .zip(&target_schema.fields)
+                .any(|(stored, table)| stored.name != table.name);
+            let view = if renamed {
+                let names: Vec<&str> = target_schema
+                    .fields
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect();
+                Some(file.source.with_field_names(&names)?)
+            } else {
+                None
+            };
+            let source = view.as_ref().unwrap_or(&file.source);
+            let deleted = delete_positions.as_deref();
+            let (inner, inner_stats) = source.plan_morsels_with_shared_state(
                 request.projection,
                 request.filters,
                 request.runtime_filters,
-                request.morsel_size,
                 request.drivers,
+                planner.filter_feedback.as_ref(),
+                &mut planner.prefetch_plans,
+                &mut |_, first_row, rows| {
+                    Ok(deleted.is_some_and(|d| deleted_in_range(d, first_row, rows) >= rows))
+                },
             )?;
-            stats.total_row_groups += inner_stats.total_row_groups;
-            stats.pruned_row_groups += inner_stats.pruned_row_groups;
-            stats.bytes_scanned = stats
-                .bytes_scanned
-                .saturating_add(inner_stats.bytes_scanned);
-            return Ok(inner
-                .into_iter()
-                .map(|inner| {
-                    IoMorsel::custom(IcebergGooseMorsel {
-                        file: Arc::clone(&file),
-                        inner,
-                        adapt: None,
-                        first_row: 0,
-                    })
-                })
-                .collect());
+            add_stats(&inner_stats);
+            planner
+                .pending
+                .extend(inner.into_iter().map(|(inner, slot)| PendingGooseSplit {
+                    file: Arc::clone(&file),
+                    inner,
+                    slot,
+                    delete_positions: delete_positions.clone(),
+                    adapt: None,
+                    first_row: 0,
+                }));
+            return Ok(());
         }
 
         let predicates = collect_table_early_predicates(
@@ -367,6 +553,29 @@ impl IcebergTableSource {
                 .project(request.proj_indices)
                 .map_err(IoError::from)?,
         );
+        let positional = delete_positions.is_some()
+            || column_sources.iter().any(|source| {
+                matches!(
+                    source,
+                    FileColumnSource::Lineage {
+                        add_position: true,
+                        ..
+                    }
+                )
+            });
+        // Filters on columns stored unchanged also run inside the file, under its names,
+        // when rows need no file position.
+        let (file_filters, file_runtime_filters) = if positional {
+            (Vec::new(), Vec::new())
+        } else {
+            file_column_filters(
+                &target_schema,
+                &column_sources,
+                file_schema,
+                request.filters,
+                request.runtime_filters,
+            )
+        };
         let plan = Arc::new(GooseAdaptPlan {
             full_schema: target_schema,
             projection: request.proj_indices.to_vec(),
@@ -377,59 +586,117 @@ impl IcebergTableSource {
             eq_deletes,
             predicates,
             runtime_filters: Arc::clone(request.rf_arc),
+            positional,
         });
 
-        // One split per stripe, in row order, without predicates: every stored row is read so
-        // its file position is known.
-        let (inner, _) = file.source.plan_morsels_for_drivers(
-            Some(&plan.file_columns),
-            &[],
-            &[],
-            request.morsel_size,
-            1,
-        )?;
-        let mut morsels = Vec::with_capacity(inner.len());
-        for inner in inner {
-            let (_, stripe_id) = inner
-                .locality_key()
-                .ok_or_else(|| IoError::internal("Goose split has no stripe identity"))?;
-            let &(first_row, rows, stripe_idx) = file.stripes.get(&stripe_id).ok_or_else(|| {
-                IoError::data_corruption(format!("Unknown Goose stripe {stripe_id}"))
-            })?;
-            stats.total_row_groups += 1;
-            let all_deleted = plan
-                .delete_positions
-                .as_deref()
-                .is_some_and(|deleted| deleted_in_range(deleted, first_row, rows) >= rows);
-            if rows == 0 || all_deleted {
-                stats.pruned_row_groups += 1;
-                continue;
-            }
-            if !request.zone_filters.is_empty() {
+        // A positional plan reads one split per stripe, in row order, without predicates, so
+        // every stored row's file position is known.
+        let mut skip =
+            |stripe_idx: usize, first_row: u64, rows: u64| -> exn::Result<bool, IoError> {
+                let all_deleted = plan
+                    .delete_positions
+                    .as_deref()
+                    .is_some_and(|deleted| deleted_in_range(deleted, first_row, rows) >= rows);
+                if rows == 0 || all_deleted {
+                    return Ok(true);
+                }
+                if request.zone_filters.is_empty() {
+                    return Ok(false);
+                }
                 let stored = file.source.stripe_column_stats(stripe_idx)?;
                 let bounds =
                     adapted_stripe_stats(&plan.column_sources, &self.schema, &stored, rows);
-                if can_prune_with_filters(request.zone_filters, &self.schema, &bounds) {
-                    stats.pruned_row_groups += 1;
-                    continue;
-                }
-            }
-            let bytes = match &inner {
-                IoMorsel::Custom(split) => split
-                    .planned_scan_bytes()
-                    .or_else(|| split.estimated_storage_bytes()),
-                IoMorsel::Memory(_) => None,
+                Ok(can_prune_with_filters(
+                    request.zone_filters,
+                    &self.schema,
+                    &bounds,
+                ))
             };
-            stats.bytes_scanned = stats.bytes_scanned.saturating_add(bytes.unwrap_or(0));
-            morsels.push(IoMorsel::custom(IcebergGooseMorsel {
+        let (inner, inner_stats) = file.source.plan_morsels_with_shared_state(
+            Some(&plan.file_columns),
+            &file_filters,
+            &file_runtime_filters,
+            if positional { 1 } else { request.drivers },
+            None,
+            &mut planner.prefetch_plans,
+            &mut skip,
+        )?;
+        add_stats(&inner_stats);
+        planner.pending.reserve(inner.len());
+        for (inner, slot) in inner {
+            let first_row = if positional {
+                let (_, stripe_id) = inner
+                    .locality_key()
+                    .ok_or_else(|| IoError::internal("Goose split has no stripe identity"))?;
+                file.stripes
+                    .get(&stripe_id)
+                    .ok_or_else(|| {
+                        IoError::data_corruption(format!("Unknown Goose stripe {stripe_id}"))
+                    })?
+                    .0
+            } else {
+                0
+            };
+            planner.pending.push(PendingGooseSplit {
                 file: Arc::clone(&file),
                 inner,
+                slot,
+                delete_positions: None,
                 adapt: Some(Arc::clone(&plan)),
                 first_row,
-            }));
+            });
         }
-        Ok(morsels)
+        Ok(())
     }
+}
+
+/// The scan filters and runtime filters whose columns are all stored unchanged in the file,
+/// renamed to the file's column names.
+fn file_column_filters(
+    table_schema: &Schema,
+    sources: &[FileColumnSource],
+    file_schema: &Schema,
+    filters: &[Expr],
+    runtime_filters: &[RuntimeFilter],
+) -> (Vec<Expr>, Vec<RuntimeFilter>) {
+    let file_name = |name: &str| -> Option<&str> {
+        match sources.get(table_schema.index_of(name)?)? {
+            FileColumnSource::Direct { file_col_idx } => {
+                Some(file_schema.field(*file_col_idx).name.as_str())
+            }
+            _ => None,
+        }
+    };
+    let filters = filters
+        .iter()
+        .filter(|filter| {
+            let mut columns = std::collections::HashSet::new();
+            filter.referenced_columns(&mut columns);
+            columns.iter().all(|name| file_name(name).is_some())
+        })
+        .map(|filter| {
+            goose_ir::transform_expr_up_infallible(filter.clone(), &mut |mut expr| {
+                if let Expr::Column { name, .. } = &mut expr {
+                    if let Some(mapped) = file_name(name).filter(|mapped| *mapped != name) {
+                        *name = mapped.to_owned();
+                        return goose_ir::Transformed::yes(expr);
+                    }
+                }
+                goose_ir::Transformed::no(expr)
+            })
+            .data
+        })
+        .collect();
+    let runtime_filters = runtime_filters
+        .iter()
+        .filter_map(|filter| {
+            let mapped = file_name(&filter.column_name)?;
+            let mut filter = filter.clone();
+            mapped.clone_into(&mut filter.column_name);
+            Some(filter)
+        })
+        .collect();
+    (filters, runtime_filters)
 }
 
 /// Streams the rows of a `.goose` split in the scanned schema. Adapted splits read at most
@@ -453,11 +720,15 @@ pub(super) fn stream_goose_morsel(
     }
     let mut position = morsel.first_row;
     source.read_morsel_streaming(&morsel.inner, batch_size, max_window_bytes, &mut |batch| {
-        if batch.active_rows() != batch.num_rows {
+        let batch = if batch.active_rows() == batch.num_rows {
+            batch
+        } else if plan.positional {
             exn::bail!(IoError::internal(
                 "Unfiltered Goose split returned a filtered batch"
             ));
-        }
+        } else {
+            batch.compact()
+        };
         let start = position;
         position = position.saturating_add(batch.num_rows as u64);
         match adapt_goose_batch(plan, &batch, start)? {

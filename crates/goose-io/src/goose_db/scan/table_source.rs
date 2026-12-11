@@ -14,22 +14,29 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use exn::Result;
 use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::IoMorsel;
+use goose_vector::IoSignalWaker;
+use goose_vector::IoWakeSignal;
+use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
 use goose_vector::ScanPlanStats;
 use goose_vector::TableSource;
 use goose_vector::WireGrantEntry;
+use roaring::RoaringTreemap;
 
 use super::extract_ordered_i128_bounds;
 use super::prefetch::check_coalesce_whole_col;
 use super::prefetch::estimate_col_selectivity;
+use super::with_goose_delete_positions;
 use super::GooseFilterStage;
 use super::GooseMorsel;
 use super::GooseMorselLease;
@@ -43,6 +50,7 @@ use crate::goose_db::catalog::MergedColumnSummary;
 use crate::goose_db::catalog::OwnedCatalog;
 use crate::goose_db::catalog::OwnedTableEntry;
 use crate::goose_db::catalog::StripeRun;
+use crate::goose_db::paged::V2_PAGE_ROWS;
 use crate::goose_db::root::LocationReader;
 use crate::goose_db::skip_index::bloom_excludes;
 use crate::goose_db::stripe::DistinctCount;
@@ -50,9 +58,11 @@ use crate::goose_db::write::GooseWriteOptions;
 use crate::parquet_decoder::EarlyPredicate;
 use crate::prefetch::MorselPrefetchHub;
 use crate::prefetch::ObjectStoreScanMode;
+use crate::prefetch::PrefetchMorselTicket;
 use crate::prefetch::RgPrefetchPlan;
 use crate::stage_scan::encode_io_stage_scan;
 use crate::stage_scan::IoStageScanPayload;
+use crate::table_source::AdaptiveFilterFeedback;
 use crate::IoError;
 
 impl TableSource for GooseTableSource {
@@ -84,13 +94,15 @@ impl TableSource for GooseTableSource {
             .map(<[usize]>::to_vec)
             .unwrap_or_else(|| (0..self.schema.len()).collect());
         if filters.is_empty() {
-            let mut bytes = 0u64;
-            for &idx in &cols {
-                if let Some(sum) = tv.loc.column_summaries.get(idx) {
-                    bytes = bytes.saturating_add(sum.storage_bytes);
-                }
+            // A table with rows but no recorded column bytes falls back to its stripes.
+            let summed = cols.iter().try_fold(0u64, |bytes, &idx| {
+                let sum = tv.loc.column_summaries.get(idx)?;
+                (sum.storage_bytes > 0 || tv.loc.total_rows == 0)
+                    .then(|| bytes.saturating_add(sum.storage_bytes))
+            });
+            if summed.is_some() {
+                return summed;
             }
-            return Some(bytes);
         }
         let mut bytes = 0u64;
         for s_idx in 0..tv.num_stripes() {
@@ -155,14 +167,9 @@ impl TableSource for GooseTableSource {
 
     fn estimated_decoded_column_bytes(&self, index: usize) -> Option<u64> {
         self.schema.fields.get(index)?;
-        Some(
-            self.table_view()
-                .ok()?
-                .loc
-                .column_summaries
-                .get(index)?
-                .logical_bytes,
-        )
+        let loc = self.table_view().ok()?.loc;
+        let bytes = loc.column_summaries.get(index)?.logical_bytes;
+        (bytes > 0 || loc.total_rows == 0).then_some(bytes)
     }
 
     fn column_stats(&self, name: &str) -> Option<goose_ir::ColumnStatistics> {
@@ -254,6 +261,7 @@ impl TableSource for GooseTableSource {
         let mut pre_pruned = self.pre_pruned;
         let mut total_rows = 0u64;
         let mut total_storage_bytes = 0u64;
+        let mut column_summaries = vec![MergedColumnSummary::default(); self.schema.len()];
         for s_idx in 0..tv.num_stripes() {
             let sv = tv.stripe(s_idx)?;
             if self.prune(sv, filters)? {
@@ -261,11 +269,16 @@ impl TableSource for GooseTableSource {
             } else {
                 let owned = sv.to_owned_meta(&self.schema)?;
                 total_rows = total_rows.saturating_add(owned.num_rows);
-                for c in &owned.columns {
+                for (summary, c) in column_summaries.iter_mut().zip(&owned.columns) {
                     total_storage_bytes = total_storage_bytes.saturating_add(c.storage_bytes());
+                    summary.record_stripe_col(c, owned.num_rows, None);
                 }
                 kept_stripes.push(owned);
             }
+        }
+        // Unpruned stages keep the table summaries, including their distinct-count sketches.
+        if pre_pruned == self.pre_pruned && tv.loc.column_summaries.len() == self.schema.len() {
+            column_summaries.clone_from(&tv.loc.column_summaries);
         }
         let mut mini = OwnedCatalog::default();
         let entry = OwnedTableEntry {
@@ -275,7 +288,7 @@ impl TableSource for GooseTableSource {
             total_rows,
             total_storage_bytes,
             stripes: kept_stripes,
-            column_summaries: vec![MergedColumnSummary::default(); self.schema.len()],
+            column_summaries,
             options: GooseWriteOptions::default(),
             metadata: BTreeMap::new(),
             sort_keys: Vec::new(),
@@ -334,6 +347,337 @@ impl TableSource for GooseTableSource {
         _morsel_size: usize,
         drivers: usize,
     ) -> Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        let mut prefetch_plans = Vec::new();
+        let (planned, stats) = self.plan_morsels_with_shared_state(
+            projection,
+            filters,
+            runtime_filters,
+            drivers,
+            None,
+            &mut prefetch_plans,
+            &mut |_, _, _| Ok(false),
+        )?;
+        let hub = match &self.reader {
+            LocationReader::Remote(store) if !prefetch_plans.is_empty() => {
+                Some(MorselPrefetchHub::new_deferred(
+                    Arc::clone(store),
+                    self.scan_options.clone(),
+                    prefetch_plans,
+                ))
+            }
+            _ => None,
+        };
+        let morsels = planned
+            .into_iter()
+            .map(|(morsel, slot)| {
+                let ticket = hub
+                    .as_ref()
+                    .zip(slot)
+                    .map(|(hub, slot)| hub.new_ticket(slot));
+                Self::finish_planned_morsel(&morsel, ticket, None)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok((morsels, stats))
+    }
+
+    fn arm_morsels(&self, morsels: &[IoMorsel]) {
+        for morsel in morsels {
+            if let Some(gm) = morsel.downcast_custom::<GooseMorsel>() {
+                if let Some(ticket) = gm.prefetch() {
+                    ticket.arm();
+                }
+            }
+        }
+    }
+
+    fn release_morsel(&self, morsel: &IoMorsel) {
+        if let Some(gm) = morsel.downcast_custom::<GooseMorsel>() {
+            gm.release_resources();
+        }
+    }
+
+    fn open_morsel_cursor(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        max_window_bytes: usize,
+    ) -> Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, IoError> {
+        super::cursor::open_goose_morsel_cursor(morsel, None, None, batch_size, max_window_bytes)
+    }
+
+    fn create_local_prefetchers(
+        &self,
+        num_drivers: usize,
+    ) -> Vec<Box<dyn goose_vector::LocalScanPrefetcher>> {
+        super::local_uring::create_goose_local_prefetchers(&self.reader, num_drivers)
+    }
+
+    fn read_morsel(&self, morsel: &IoMorsel, batch_size: usize) -> Result<Vec<RowVector>, IoError> {
+        crate::table_source::collect_morsel(self, morsel, batch_size)
+    }
+
+    fn read_morsel_streaming(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        max_window_bytes: usize,
+        on_batch: &mut dyn FnMut(RowVector) -> Result<bool, IoError>,
+    ) -> Result<(), IoError> {
+        let gm = morsel
+            .downcast_custom::<GooseMorsel>()
+            .ok_or_else(|| IoError::data_corruption("Expected a Goose morsel"))?;
+        if gm.delete_positions.is_some() || gm.pushed_agg.is_some() {
+            // Position deletes and pushed aggregates are applied by the morsel cursor.
+            let mut cursor = super::cursor::open_goose_morsel_cursor(
+                morsel,
+                None,
+                None,
+                batch_size,
+                max_window_bytes,
+            )?
+            .ok_or_else(|| IoError::internal("Goose morsel has no cursor"))?;
+            loop {
+                match cursor.poll_next_batch()? {
+                    MorselPoll::Batch(batch) => {
+                        if !on_batch(batch)? {
+                            return Ok(());
+                        }
+                    }
+                    MorselPoll::PendingIo { signal, observed } => wait_for_io(&signal, observed)?,
+                    MorselPoll::Done => return Ok(()),
+                }
+            }
+        }
+        let columns = self.morsel_columns(gm)?;
+        self.read_v2_stripe_streaming(gm, &columns, batch_size, max_window_bytes, on_batch)
+    }
+
+    fn scan_tail_rows(&self, split: &IoMorsel) -> usize {
+        let Some(gm) = split.downcast_custom::<GooseMorsel>() else {
+            return 0;
+        };
+        self.tail_pages(gm).map_or(0, |(page_rows, start, end)| {
+            page_start_row(gm, page_rows, end) - page_start_row(gm, page_rows, start)
+        })
+    }
+
+    fn split_scan_tail(
+        &self,
+        split: &IoMorsel,
+        grain: usize,
+    ) -> Result<Option<(IoMorsel, IoMorsel)>, IoError> {
+        let Some(gm) = split.downcast_custom::<GooseMorsel>() else {
+            return Ok(None);
+        };
+        let Some((page_rows, start, end)) = self.tail_pages(gm) else {
+            return Ok(None);
+        };
+        let grain = grain.max(1);
+        let row = |page: usize| page_start_row(gm, page_rows, page);
+        let middle = (row(start) + row(end)) / 2;
+        let Some(at) = (start + 1..end)
+            .filter(|&page| row(page) - row(start) >= grain && row(end) - row(page) >= grain)
+            .min_by_key(|&page| row(page).abs_diff(middle))
+        else {
+            return Ok(None);
+        };
+        // Both halves share the stripe's decoded metadata. The split morsel's own lease
+        // releases its count when it is dropped.
+        let shared = gm.shared_meta.clone().unwrap_or_else(|| {
+            Arc::new(SharedStripeMeta {
+                cols: parking_lot::Mutex::new(vec![None; gm.needed_cols.len()]),
+                remaining_morsels: AtomicUsize::new(0),
+            })
+        });
+        shared.remaining_morsels.fetch_add(2, Ordering::AcqRel);
+        let left_bytes = u64::try_from(
+            u128::from(gm.estimated_bytes) * (at - start) as u128 / (end - start) as u128,
+        )
+        .unwrap_or(gm.estimated_bytes);
+        let child = |pages: (usize, usize), estimated_bytes: u64| {
+            let mut child = gm.clone();
+            child.page_range = Some(pages);
+            child.estimated_rows = row(pages.1) - row(pages.0);
+            child.estimated_bytes = estimated_bytes;
+            child.shared_meta = Some(Arc::clone(&shared));
+            child.lease = GooseMorselLease::new(Some(Arc::clone(&shared)), None);
+            IoMorsel::custom(child)
+        };
+        Ok(Some((
+            child((start, at), left_bytes),
+            child((at, end), gm.estimated_bytes - left_bytes),
+        )))
+    }
+}
+
+/// A split planned by [`GooseTableSource::plan_morsels_with_shared_state`] and the index of
+/// its remote prefetch plan.
+pub(crate) type PlannedGooseMorsel = (IoMorsel, Option<usize>);
+
+/// Selectivity below which a remote prefetch of a stripe whose payload spans more than one
+/// coalesced request reads filter columns first and fetches payload pages with surviving rows.
+const SELECTIVE_PAYLOAD_DEFERRAL: f64 = 0.30;
+
+/// First row of `page` in `gm`'s stripe when every page holds `page_rows` rows except the last.
+fn page_start_row(gm: &GooseMorsel, page_rows: usize, page: usize) -> usize {
+    page.saturating_mul(page_rows).min(gm.num_rows)
+}
+
+/// Parks a thread reading a split outside the executor until its pending read completes.
+#[derive(Default)]
+struct IoWaiter {
+    woken: parking_lot::Mutex<bool>,
+    changed: parking_lot::Condvar,
+}
+
+impl IoSignalWaker for IoWaiter {
+    fn wake(&self) {
+        *self.woken.lock() = true;
+        self.changed.notify_all();
+    }
+}
+
+fn wait_for_io(signal: &Arc<dyn IoWakeSignal>, observed: u64) -> Result<(), IoError> {
+    let waiter = Arc::new(IoWaiter::default());
+    if !signal.subscribe(Arc::clone(&waiter) as Arc<dyn IoSignalWaker>, observed) {
+        return Ok(());
+    }
+    let deadline = crate::object_store::io_deadline();
+    let mut woken = waiter.woken.lock();
+    while !*woken {
+        match deadline.remaining_ms() {
+            Some(0) => exn::bail!(IoError::new(
+                goose_ir::ErrorCode::Cancelled,
+                "Goose read deadline expired"
+            )),
+            Some(ms) => {
+                waiter
+                    .changed
+                    .wait_for(&mut woken, std::time::Duration::from_millis(ms));
+            }
+            None => waiter.changed.wait(&mut woken),
+        }
+    }
+    Ok(())
+}
+
+impl GooseTableSource {
+    /// Completes a split planned by [`Self::plan_morsels_with_shared_state`] with its
+    /// prefetch ticket and the Iceberg position deletes of its file.
+    pub(crate) fn finish_planned_morsel(
+        morsel: &IoMorsel,
+        ticket: Option<Arc<PrefetchMorselTicket>>,
+        delete_positions: Option<&Arc<RoaringTreemap>>,
+    ) -> Result<IoMorsel, IoError> {
+        let gm = morsel
+            .downcast_custom::<GooseMorsel>()
+            .ok_or_else(|| IoError::internal("Expected a planned Goose morsel"))?;
+        let mut next = gm.clone();
+        next.lease = GooseMorselLease::new(next.shared_meta.clone(), ticket);
+        let next = IoMorsel::custom(next);
+        Ok(match delete_positions {
+            Some(deleted) => {
+                with_goose_delete_positions(&next, Arc::clone(deleted)).unwrap_or(next)
+            }
+            None => next,
+        })
+    }
+
+    /// A view of this table whose columns are named `names`, for a scan that addresses the
+    /// stored columns by other names. Splits planned through the view read through either.
+    pub(crate) fn with_field_names(&self, names: &[&str]) -> Result<Self, IoError> {
+        if names.len() != self.schema.len() {
+            exn::bail!(IoError::internal(
+                "Goose column names do not match the schema"
+            ));
+        }
+        let schema = Schema::new(
+            self.schema
+                .fields
+                .iter()
+                .zip(names)
+                .map(|(field, &name)| {
+                    let mut field = field.clone();
+                    field.name = name.to_owned();
+                    field
+                })
+                .collect(),
+        );
+        let col_count = schema.len();
+        Ok(Self {
+            name: self.name.clone(),
+            table_name: self.table_name.clone(),
+            location: self.location.clone(),
+            data_end: self.data_end,
+            pre_pruned: self.pre_pruned,
+            schema,
+            catalog: Arc::clone(&self.catalog),
+            write_options: self.write_options.clone(),
+            scan_options: self.scan_options.clone(),
+            reader: self.reader.clone(),
+            credentials: self.credentials.clone(),
+            scan_metrics: Arc::clone(&self.scan_metrics),
+            stats_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
+            ndv_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
+            sorted_bounds_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
+            scratch_pool: parking_lot::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Rows per page and the page range of a split whose unread pages drivers can divide:
+    /// its needed columns share one page layout, no prefetch ticket holds its bytes, and
+    /// stripe metadata does not answer it.
+    fn tail_pages(&self, gm: &GooseMorsel) -> Option<(usize, usize, usize)> {
+        if gm.location != self.location
+            || gm.prefetch().is_some()
+            || gm.is_instant_count_star()
+            || gm.needed_cols.is_empty()
+            || (gm.stages.is_empty()
+                && gm.pushed_agg.is_none()
+                && gm.active_output_local_cols().is_empty())
+        {
+            return None;
+        }
+        let sv = gm
+            .catalog
+            .stripe_by_loc(gm.stripe_run, gm.stripe_local_idx)
+            .ok()?;
+        let mut page_count = None;
+        for &col in &gm.needed_cols {
+            let pages = sv.column(col).ok()?.paged_meta().ok()?.page_count as usize;
+            if *page_count.get_or_insert(pages) != pages {
+                return None;
+            }
+        }
+        let page_count = page_count?;
+        let page_rows = self.write_options.page_rows.unwrap_or(V2_PAGE_ROWS);
+        if page_rows == 0 || gm.num_rows.div_ceil(page_rows) != page_count {
+            return None;
+        }
+        let (start, end) = gm.page_range.unwrap_or((0, page_count));
+        (start + 1 < end && end <= page_count).then_some((page_rows, start, end))
+    }
+
+    /// Plans the splits of this table as one file of a larger scan. Remote prefetch plans are
+    /// appended to `prefetch_plans`, which the caller serves from one hub; each split carries
+    /// the index of its plan and must be completed by [`Self::finish_planned_morsel`].
+    /// `filter_feedback` is shared with the scan's other files when their column indices
+    /// match this table's. `skip_stripe(stripe_idx, first_row, rows)` prunes stripes the
+    /// caller proves empty, such as stripes whose rows are all deleted.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries the scan inputs and the state shared across the scan's files"
+    )]
+    pub(crate) fn plan_morsels_with_shared_state(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        drivers: usize,
+        filter_feedback: Option<&Arc<AdaptiveFilterFeedback>>,
+        prefetch_plans: &mut Vec<RgPrefetchPlan>,
+        skip_stripe: &mut dyn FnMut(usize, u64, u64) -> Result<bool, IoError>,
+    ) -> Result<(Vec<PlannedGooseMorsel>, ScanPlanStats), IoError> {
         let tv = self.table_view()?;
         let mut combined = filters.to_vec();
         combined.extend(
@@ -477,7 +821,10 @@ impl TableSource for GooseTableSource {
                         })
                 })
             };
-            if self.prune(sv, &combined)? || bloom_pruned() {
+            if self.prune(sv, &combined)?
+                || bloom_pruned()
+                || skip_stripe(s_idx, stripe_row_offset, sv.num_rows())?
+            {
                 stats.pruned_files += 1;
                 for c_idx in 0..sv.num_columns() {
                     if let Ok(p) = sv.column(c_idx).and_then(|c| c.paged_meta()) {
@@ -567,32 +914,22 @@ impl TableSource for GooseTableSource {
         };
 
         let mut morsels = Vec::with_capacity(surviving.len().max(target_morsels));
-        let remote_store = match &self.reader {
-            LocationReader::Remote(store)
-                if self.scan_options.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced
-                    && !needed.is_empty()
-                    && !(surviving.len() == 1 && is_single_stripe_eq_lookup) =>
-            {
-                Some(Arc::clone(store))
-            }
-            _ => None,
-        };
-        let mut prefetch_plans: Vec<RgPrefetchPlan> = if remote_store.is_some() {
-            Vec::with_capacity(surviving.len())
-        } else {
-            Vec::new()
-        };
-        let mut morsel_slot_ids: Vec<Option<usize>> = if remote_store.is_some() {
-            Vec::with_capacity(surviving.len().max(target_morsels))
-        } else {
-            Vec::new()
-        };
+        let remote_prefetch = matches!(self.reader, LocationReader::Remote(_))
+            && self.scan_options.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced
+            && !needed.is_empty()
+            && !(surviving.len() == 1 && is_single_stripe_eq_lookup);
+        let mut morsel_slot_ids: Vec<Option<usize>> =
+            Vec::with_capacity(surviving.len().max(target_morsels));
         let mut projected_local_set = vec![false; needed.len()];
         for &p in &projection {
             projected_local_set[p] = true;
         }
-        let filter_feedback = (!predicates.is_empty())
-            .then(|| crate::table_source::AdaptiveFilterFeedback::new(self.schema.len()));
+        let filter_feedback = (!predicates.is_empty()).then(|| {
+            filter_feedback.map_or_else(
+                || AdaptiveFilterFeedback::new(self.schema.len()),
+                Arc::clone,
+            )
+        });
         let source_ctx = Arc::new(GooseMorselSourceCtx {
             reader: self.reader.clone(),
             scan_options: self.scan_options.clone(),
@@ -600,8 +937,6 @@ impl TableSource for GooseTableSource {
             scratch_pool: Arc::new(parking_lot::Mutex::new(Vec::new())),
         });
         let max_col_prefetch_bytes = self.scan_options.max_prefetch_bytes.max(16 << 20);
-        let mut morsel_shared_metas: Vec<Option<Arc<SharedStripeMeta>>> =
-            Vec::with_capacity(surviving.len().max(target_morsels));
 
         for s in surviving {
             let sv = self.catalog.stripe_by_loc(s.run, s.local_idx)?;
@@ -649,7 +984,7 @@ impl TableSource for GooseTableSource {
                     _ => 1,
                 }
             };
-            let slot_id = if remote_store.is_some() {
+            let slot_id = if remote_prefetch {
                 let mut active_local_cols = Vec::with_capacity(needed.len());
                 for st in &stripe_stages {
                     if !active_local_cols.contains(&st.local_col) {
@@ -661,15 +996,27 @@ impl TableSource for GooseTableSource {
                         active_local_cols.push(p);
                     }
                 }
-                let expected_surviving = if stripe_stages.is_empty() {
-                    s.num_rows as f64
-                } else {
-                    stripe_stages
-                        .iter()
-                        .map(|st| st.est_selectivity)
-                        .product::<f64>()
-                        * (s.num_rows as f64)
-                };
+                let selectivity = stripe_stages
+                    .iter()
+                    .map(|st| st.est_selectivity)
+                    .product::<f64>();
+                let expected_surviving = selectivity * (s.num_rows as f64);
+                // Selective filters read their columns first; payload pages are fetched
+                // once rows survive, or with the slot when observed pass rates predict
+                // surviving rows. Withholding payload costs another request, so a stripe
+                // expected to keep rows withholds it only when the payload spans more than
+                // one coalesced request anyway.
+                let payload_bytes = projection
+                    .iter()
+                    .filter(|&&lc| !stripe_stages.iter().any(|st| st.local_col == lc))
+                    .filter_map(|&lc| sv.column(needed[lc]).ok()?.paged_meta().ok())
+                    .map(|p| p.storage_bytes())
+                    .fold(0u64, u64::saturating_add);
+                let large_payload =
+                    payload_bytes > self.scan_options.coalesce.max_coalesced_bytes as u64;
+                let defer_payload = !stripe_stages.is_empty()
+                    && (expected_surviving < 1.0
+                        || (selectivity < SELECTIVE_PAYLOAD_DEFERRAL && large_payload));
                 let mut plan_cols: Vec<(usize, u64, usize)> = Vec::new();
                 let mut deferred_cols: Vec<(usize, u64, usize)> = Vec::new();
                 let push_col = |local_i: usize, dst: &mut Vec<(usize, u64, usize)>| {
@@ -685,7 +1032,7 @@ impl TableSource for GooseTableSource {
                         }
                     }
                 };
-                if stripe_stages.is_empty() || expected_surviving >= 1.0 {
+                if !defer_payload {
                     for &lc in &active_local_cols {
                         push_col(lc, &mut plan_cols);
                     }
@@ -752,10 +1099,7 @@ impl TableSource for GooseTableSource {
                             .max(1) as usize;
                         let sub_bytes =
                             ((u128::from(s.est_bytes) * frac_pages as u128) / p_cnt as u128) as u64;
-                        if remote_store.is_some() {
-                            morsel_slot_ids.push(slot_id);
-                        }
-                        morsel_shared_metas.push(Some(Arc::clone(&shared_meta)));
+                        morsel_slot_ids.push(slot_id);
                         let raw_preds: Vec<_> = stripe_stages
                             .iter()
                             .map(|st| (st.local_col, st.preds.clone()))
@@ -790,10 +1134,7 @@ impl TableSource for GooseTableSource {
                     continue;
                 }
             }
-            if remote_store.is_some() {
-                morsel_slot_ids.push(slot_id);
-            }
-            morsel_shared_metas.push(None);
+            morsel_slot_ids.push(slot_id);
             let raw_preds: Vec<_> = stripe_stages
                 .iter()
                 .map(|st| (st.local_col, st.preds.clone()))
@@ -825,72 +1166,30 @@ impl TableSource for GooseTableSource {
             });
         }
 
-        let hub = remote_store
-            .filter(|_| !prefetch_plans.is_empty())
-            .map(|store| {
-                MorselPrefetchHub::new_deferred(store, self.scan_options.clone(), prefetch_plans)
-            });
-        for (idx, gm) in morsels.iter_mut().enumerate() {
-            let shared = morsel_shared_metas[idx].take();
-            let ticket = match (&hub, morsel_slot_ids.get(idx).copied().flatten()) {
-                (Some(h), Some(slot_id)) => Some(h.new_ticket(slot_id)),
-                _ => None,
-            };
-            gm.lease = GooseMorselLease::new(shared, ticket);
-        }
-        let morsels: Vec<IoMorsel> = morsels.into_iter().map(IoMorsel::custom).collect();
         stats.total_row_groups = stats.total_files;
         stats.pruned_row_groups = stats.pruned_files;
+        let morsels = morsels
+            .into_iter()
+            .map(IoMorsel::custom)
+            .zip(morsel_slot_ids)
+            .collect();
         Ok((morsels, stats))
     }
+}
 
-    fn arm_morsels(&self, morsels: &[IoMorsel]) {
-        for morsel in morsels {
-            if let Some(gm) = morsel.downcast_custom::<GooseMorsel>() {
-                if let Some(ticket) = gm.prefetch() {
-                    ticket.arm();
-                }
-            }
-        }
+#[cfg(test)]
+impl GooseTableSource {
+    /// Scan-wide bytes planned by the prefetch hub serving `morsel`.
+    pub(crate) fn hub_planned_bytes(morsel: &IoMorsel) -> Option<u64> {
+        let gm = morsel.downcast_custom::<GooseMorsel>()?;
+        Some(gm.prefetch()?.planned_bytes())
     }
 
-    fn release_morsel(&self, morsel: &IoMorsel) {
-        if let Some(gm) = morsel.downcast_custom::<GooseMorsel>() {
-            gm.release_resources();
-        }
-    }
-
-    fn open_morsel_cursor(
-        &self,
-        morsel: &IoMorsel,
-        batch_size: usize,
-        max_window_bytes: usize,
-    ) -> Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, IoError> {
-        super::cursor::open_goose_morsel_cursor(morsel, None, None, batch_size, max_window_bytes)
-    }
-
-    fn create_local_prefetchers(
-        &self,
-        num_drivers: usize,
-    ) -> Vec<Box<dyn goose_vector::LocalScanPrefetcher>> {
-        super::local_uring::create_goose_local_prefetchers(&self.reader, num_drivers)
-    }
-
-    fn read_morsel(&self, morsel: &IoMorsel, batch_size: usize) -> Result<Vec<RowVector>, IoError> {
-        crate::table_source::collect_morsel(self, morsel, batch_size)
-    }
-
-    fn read_morsel_streaming(
-        &self,
-        morsel: &IoMorsel,
-        batch_size: usize,
-        max_window_bytes: usize,
-        on_batch: &mut dyn FnMut(RowVector) -> Result<bool, IoError>,
-    ) -> Result<(), IoError> {
-        let gm = morsel
-            .downcast_custom::<GooseMorsel>()
-            .ok_or_else(|| IoError::data_corruption("Expected a Goose morsel"))?;
-        let columns = self.morsel_columns(gm)?;
-        self.read_v2_stripe_streaming(gm, &columns, batch_size, max_window_bytes, on_batch)
+    /// The filter feedback `morsel` reports to.
+    pub(crate) fn morsel_filter_feedback(morsel: &IoMorsel) -> Option<Arc<AdaptiveFilterFeedback>> {
+        morsel
+            .downcast_custom::<GooseMorsel>()?
+            .filter_feedback
+            .clone()
     }
 }
