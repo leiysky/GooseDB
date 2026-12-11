@@ -12,35 +12,137 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(test)]
 use std::io::Seek;
 use std::io::Write;
 
 use exn::Result;
+#[cfg(test)]
 use goose_ir::DataType;
+#[cfg(test)]
 use goose_vector::Bitmap;
+#[cfg(test)]
 use goose_vector::StringView;
 
+#[cfg(test)]
 use super::bitpack::compress_page;
+#[cfg(test)]
 use super::bitpack::encode_null_header;
 use super::encode::page_len;
+#[cfg(test)]
 use super::encode::write_block_span;
 use super::encode::PageSink;
+#[cfg(test)]
 use super::encode::PagedColumnWriteResult;
+#[cfg(test)]
 use super::encode_bytes::encode_utf8_plain_body;
 use super::index::PageEntry;
 use super::index::PageMinMax;
 use super::PageCodec;
 use super::PageEncoding;
+#[cfg(test)]
 use super::PagedColumnMeta;
+#[cfg(test)]
 use crate::goose_db::catalog_generated::goose::format as fb;
+#[cfg(test)]
 use crate::goose_db::codec::DEFAULT_ZSTD_LEVEL;
+#[cfg(test)]
 use crate::goose_db::encoding::fixed_bytes;
 use crate::goose_db::io_error;
 use crate::IoError;
 
+/// Capacity of a trained column dictionary. It is stored once per column chunk as the `zstd_dict`
+/// sidecar, so it stays small next to the pages it primes.
+const TRAINED_ZSTD_DICT_BYTES: usize = 8 << 10;
+/// Fewer sampled payload bytes than this do not train a dictionary that generalizes past them.
+const MIN_ZSTD_DICT_TRAINING_BYTES: usize = 16 << 10;
+/// Bounds the training cost per column chunk.
+const MAX_ZSTD_DICT_TRAINING_BYTES: usize = 128 << 10;
+
+/// Trains a Zstd dictionary of at most `TRAINED_ZSTD_DICT_BYTES` from row samples, each row being
+/// one training sample. Returns `None` when the rows hold fewer than
+/// `MIN_ZSTD_DICT_TRAINING_BYTES` or training finds no useful content.
+pub(super) fn train_zstd_dict<'a>(rows: impl IntoIterator<Item = &'a [u8]>) -> Option<Vec<u8>> {
+    let mut data = Vec::with_capacity(MAX_ZSTD_DICT_TRAINING_BYTES);
+    let mut sizes = Vec::new();
+    for row in rows {
+        if row.is_empty() {
+            continue;
+        }
+        if data.len() + row.len() > MAX_ZSTD_DICT_TRAINING_BYTES {
+            break;
+        }
+        data.extend_from_slice(row);
+        sizes.push(row.len());
+    }
+    if data.len() < MIN_ZSTD_DICT_TRAINING_BYTES {
+        return None;
+    }
+    zstd::dict::from_continuous(&data, &sizes, TRAINED_ZSTD_DICT_BYTES)
+        .ok()
+        .filter(|dict| !dict.is_empty())
+}
+
+/// Compresses the pages of one column chunk against a trained dictionary, reusing one context.
+pub(super) struct ZstdDictPageCompressor {
+    inner: zstd::bulk::Compressor<'static>,
+}
+
+impl ZstdDictPageCompressor {
+    pub(super) fn new(level: i32, dictionary: &[u8]) -> Result<Self, IoError> {
+        let inner = zstd::bulk::Compressor::with_dictionary(level, dictionary)
+            .map_err(|e| IoError::internal(format!("Failed to init Zstd dict compressor: {e}")))?;
+        Ok(Self { inner })
+    }
+
+    pub(super) fn compress(&mut self, raw: &[u8]) -> Result<Vec<u8>, IoError> {
+        self.inner
+            .compress(raw)
+            .map_err(|e| IoError::internal(format!("Failed to compress ZstdDict page: {e}")).into())
+    }
+
+    /// Appends `raw` as one `ZstdDict` page, or uncompressed when compression does not shrink it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One argument per fixed PGI1 page entry field"
+    )]
+    pub(super) fn push_page(
+        &mut self,
+        sink: &mut PageSink,
+        out: &mut impl Write,
+        raw: &[u8],
+        encoding: PageEncoding,
+        num_rows: usize,
+        null_count: u32,
+        min_max: PageMinMax,
+    ) -> Result<(), IoError> {
+        let compressed = self.compress(raw)?;
+        let (bytes, codec) = if compressed.len() < raw.len() {
+            (compressed.as_slice(), PageCodec::ZstdDict)
+        } else {
+            (raw, PageCodec::None)
+        };
+        out.write_all(bytes).map_err(io_error)?;
+        sink.record(PageEntry {
+            rel_offset: sink.rel_offset,
+            compressed_len: page_len(bytes.len())?,
+            uncompressed_len: page_len(raw.len())?,
+            crc32: crc32fast::hash(bytes),
+            num_rows: num_rows as u32,
+            null_count,
+            encoding,
+            codec,
+            min_max,
+            sub_blocks: Vec::new(),
+        })
+    }
+}
+
 /// Writes a nullable `Utf8` column as `Plain` pages compressed with `PageCodec::ZstdDict` against
-/// `dictionary`, which is stored as the column's `zstd_dict` sidecar. The automatic writer does not
-/// choose `ZstdDict`; the compatibility corpus uses this to freeze the reader's support for it.
+/// a fixed `dictionary`, which is stored as the column's `zstd_dict` sidecar. The compatibility
+/// corpus uses this to freeze the reader's support for `ZstdDict` pages independently of the
+/// automatic writer's codec choice.
+#[cfg(test)]
 pub(in crate::goose_db) fn write_zstd_dict_utf8_column(
     out: &mut (impl Seek + Write),
     rows: &[Option<&str>],

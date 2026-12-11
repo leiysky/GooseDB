@@ -16,7 +16,10 @@
 //!
 //! - Page-level dictionary inverted bitmaps map each dictionary code of a `DictBitPack` column
 //!   chunk to the set of pages that contain it, so an equality or `IN` predicate reads only the
-//!   pages holding a matching code.
+//!   pages holding a matching code. A dictionary too large for one bitmap row per code maps each
+//!   code to row `code & (buckets - 1)` of a power-of-two bucket count instead; a bucket row is the
+//!   union of its codes' pages, so it can only over-select pages. A reader tells the two layouts
+//!   apart by the bitmap length alone.
 //! - Stripe-level Split-Block Bloom Filters over the non-null values of a high-cardinality,
 //!   non-dictionary column let planning skip a whole stripe when every probed literal misses.
 //!
@@ -40,6 +43,9 @@ pub(super) const MAX_PAGE_DICT_MASK_CODES: usize = 4_096;
 /// Upper bound on one column chunk's page-level dictionary bitmap. The bitmap lives in the
 /// catalog, so it stays a few KiB next to the chunk's other metadata.
 pub(super) const MAX_PAGE_DICT_MASK_BYTES: usize = 4 << 10;
+/// Fewest bucket rows a bucketed page-level bitmap has. With fewer, each row unions so many codes
+/// that it rarely skips a page, so no bitmap is written.
+const MIN_PAGE_DICT_MASK_BUCKETS: usize = 64;
 /// Upper bound on the skip-index bytes one encoded catalog segment carries. The catalog segment
 /// itself is capped at 64 MiB; later chunks omit their indexes once this share is spent.
 pub(super) const MAX_SKIP_INDEX_CATALOG_BYTES: usize = 8 << 20;
@@ -73,8 +79,34 @@ const BLOOM_SALT: [u32; BLOOM_WORDS_PER_BLOCK] = [
     0x5c6b_fb31,
 ];
 
-/// Builds the code-major page bitmap for a dictionary-encoded column chunk, or `None` when the
-/// chunk has one page, its dictionary is too large, or the bitmap would exceed its size bound.
+/// Number of bitmap rows for a dictionary of `dict_len` codes over pages of `stride` bitmap bytes:
+/// one row per code when that fits the size bounds, otherwise the largest power-of-two bucket
+/// count that does, or `None` when that leaves fewer than `MIN_PAGE_DICT_MASK_BUCKETS` buckets.
+fn page_dict_mask_rows(dict_len: usize, stride: usize) -> Option<usize> {
+    if dict_len <= MAX_PAGE_DICT_MASK_CODES
+        && dict_len.checked_mul(stride)? <= MAX_PAGE_DICT_MASK_BYTES
+    {
+        return Some(dict_len);
+    }
+    let fit = MAX_PAGE_DICT_MASK_CODES.min(MAX_PAGE_DICT_MASK_BYTES / stride);
+    let buckets = 1usize << fit.checked_ilog2()?;
+    (buckets >= MIN_PAGE_DICT_MASK_BUCKETS && buckets < dict_len).then_some(buckets)
+}
+
+/// Bitmap row that holds `code` when the bitmap has `rows` rows for `dict_len` codes.
+#[inline]
+fn page_dict_mask_row(code: usize, rows: usize, dict_len: usize) -> usize {
+    if rows == dict_len {
+        code
+    } else {
+        code & (rows - 1)
+    }
+}
+
+/// Builds the code-major page bitmap for a dictionary-encoded column chunk, bucketing codes when
+/// the dictionary is too large for one row per code. Returns `None` when the chunk has one page,
+/// its dictionary is empty, a code is out of range, or even the bucketed bitmap would be too
+/// coarse to skip pages.
 pub(super) fn build_page_dict_masks(
     codes: &[u32],
     nulls: Option<&Bitmap>,
@@ -83,15 +115,12 @@ pub(super) fn build_page_dict_masks(
 ) -> Option<Bytes> {
     let page_rows = page_rows.max(1);
     let num_pages = codes.len().div_ceil(page_rows);
-    if num_pages < 2 || dict_len == 0 || dict_len > MAX_PAGE_DICT_MASK_CODES {
+    if num_pages < 2 || dict_len == 0 {
         return None;
     }
     let stride = num_pages.div_ceil(8);
-    let len = dict_len.checked_mul(stride)?;
-    if len > MAX_PAGE_DICT_MASK_BYTES {
-        return None;
-    }
-    let mut out = vec![0u8; len];
+    let rows = page_dict_mask_rows(dict_len, stride)?;
+    let mut out = vec![0u8; rows * stride];
     for (row, &code) in codes.iter().enumerate() {
         if nulls.is_some_and(|b| !b.is_set(row)) {
             continue;
@@ -101,29 +130,39 @@ pub(super) fn build_page_dict_masks(
             return None;
         }
         let page = row / page_rows;
-        out[code * stride + page / 8] |= 1 << (page % 8);
+        out[page_dict_mask_row(code, rows, dict_len) * stride + page / 8] |= 1 << (page % 8);
     }
     Some(Bytes::from(out))
 }
 
-/// Returns, per page, whether the page holds any dictionary code selected by `dict_mask`.
-/// Returns `None` when the bitmap length is not `dict_mask.len() * ceil(num_pages / 8)`.
+/// Returns, per page, whether the page may hold any dictionary code selected by `dict_mask`.
+/// Returns `None` when the bitmap length is neither `dict_mask.len() * ceil(num_pages / 8)` nor a
+/// bucketed layout: a power-of-two count of at least `MIN_PAGE_DICT_MASK_BUCKETS` rows that is
+/// smaller than the dictionary.
 pub(super) fn pages_with_selected_codes(
     masks: &[u8],
     dict_mask: &[bool],
     num_pages: usize,
 ) -> Option<Vec<bool>> {
     let stride = num_pages.div_ceil(8);
-    if stride == 0 || masks.len() != dict_mask.len().checked_mul(stride)? {
+    if stride == 0 || !masks.len().is_multiple_of(stride) {
+        return None;
+    }
+    let rows = masks.len() / stride;
+    let dict_len = dict_mask.len();
+    if rows != dict_len
+        && !(rows >= MIN_PAGE_DICT_MASK_BUCKETS && rows.is_power_of_two() && rows < dict_len)
+    {
         return None;
     }
     let mut union = vec![0u8; stride];
-    for (pages, _) in masks
-        .chunks_exact(stride)
-        .zip(dict_mask)
+    for (code, _) in dict_mask
+        .iter()
+        .enumerate()
         .filter(|(_, &selected)| selected)
     {
-        for (acc, &bits) in union.iter_mut().zip(pages) {
+        let start = page_dict_mask_row(code, rows, dict_len) * stride;
+        for (acc, &bits) in union.iter_mut().zip(&masks[start..start + stride]) {
             *acc |= bits;
         }
     }
@@ -351,10 +390,9 @@ mod tests {
         let pages = pages_with_selected_codes(&masks, &[false, true, false], 3).unwrap();
         assert_eq!(pages, vec![false, false, true]);
 
-        // One page, empty, oversized, or out-of-range dictionaries produce no bitmap.
+        // One page, empty, or out-of-range dictionaries produce no bitmap.
         assert!(build_page_dict_masks(&codes, None, 16, 3).is_none());
         assert!(build_page_dict_masks(&codes, None, 4, 0).is_none());
-        assert!(build_page_dict_masks(&codes, None, 4, MAX_PAGE_DICT_MASK_CODES + 1).is_none());
         assert!(build_page_dict_masks(&codes, None, 4, 2).is_none());
 
         // Lengths that disagree with the dictionary or page count are rejected.
@@ -362,6 +400,67 @@ mod tests {
         assert!(pages_with_selected_codes(&masks[..2], &[true, true, true], 3).is_none());
         assert!(pages_with_selected_codes(&masks, &[true, true, true], 9).is_none());
         assert!(pages_with_selected_codes(&masks, &[true, true, true], 0).is_none());
+    }
+
+    #[test]
+    fn bucketed_page_dict_masks_over_select_without_false_negatives() {
+        // 8 pages of 1,000 rows over 6,000 codes: row `r` holds code `r % 6,000`, so code `c`
+        // sits in page `c / 1,000` and, for `c < 2,000`, also in page `6 + c / 1,000`.
+        let (page_rows, dict_len) = (1_000, 6_000);
+        let codes: Vec<u32> = (0..8_000u32).map(|r| r % 6_000).collect();
+        let masks = build_page_dict_masks(&codes, None, page_rows, dict_len).unwrap();
+        // One bitmap byte per bucket; 4,096 buckets is the largest power of two within the bound.
+        assert_eq!(masks.len(), MAX_PAGE_DICT_MASK_CODES);
+        let true_pages = |code: usize| -> Vec<usize> {
+            let mut pages = vec![code / 1_000];
+            if code < 2_000 {
+                pages.push(6 + code / 1_000);
+            }
+            pages
+        };
+        let select = |selected: &[usize]| -> Vec<bool> {
+            let mut mask = vec![false; dict_len];
+            for &c in selected {
+                mask[c] = true;
+            }
+            mask
+        };
+        for code in (0..dict_len).step_by(97) {
+            let pages = pages_with_selected_codes(&masks, &select(&[code]), 8).unwrap();
+            for p in true_pages(code) {
+                assert!(pages[p], "code {code} page {p}");
+            }
+            // Each bucket holds at most two codes, so at most four of eight pages are read.
+            assert!(pages.iter().filter(|&&p| p).count() <= 4, "code {code}");
+        }
+        // Code 10 shares bucket 10 with code 4,106 (page 4).
+        let pages = pages_with_selected_codes(&masks, &select(&[10]), 8).unwrap();
+        assert_eq!(pages, [true, false, false, false, true, false, true, false]);
+        // NULL rows do not mark their placeholder code's page.
+        let nulls = Bitmap::from_bools(&(0..8_000).map(|r| r != 4_106).collect::<Vec<_>>());
+        let masks_nulls = build_page_dict_masks(&codes, Some(&nulls), page_rows, dict_len).unwrap();
+        let pages = pages_with_selected_codes(&masks_nulls, &select(&[10]), 8).unwrap();
+        assert_eq!(
+            pages,
+            [true, false, false, false, false, false, true, false]
+        );
+
+        // Lengths that are neither the exact nor a bucketed layout are rejected, as is a bucket
+        // count that is not smaller than the dictionary.
+        assert!(pages_with_selected_codes(&masks[..4_095], &select(&[10]), 8).is_none());
+        assert!(pages_with_selected_codes(&masks[..32], &select(&[10]), 8).is_none());
+        assert!(pages_with_selected_codes(&masks, &vec![true; 3_000], 8).is_none());
+        // A reader that only knows the exact layout sees a length mismatch.
+        assert_ne!(masks.len(), dict_len * 8usize.div_ceil(8));
+
+        // 1,024 pages leave room for only 32 bucket rows, which is too coarse to write.
+        let wide: Vec<u32> = (0..1_024).collect();
+        assert!(build_page_dict_masks(&wide, None, 1, 5_000).is_none());
+        // A dictionary over the exact-layout byte bound is bucketed even under 4,096 codes:
+        // 16 pages need two bytes per row, so 3,000 codes use 2,048 buckets.
+        let mid: Vec<u32> = (0..16_000u32).map(|r| r % 3_000).collect();
+        let mid_masks = build_page_dict_masks(&mid, None, 1_000, 3_000).unwrap();
+        assert_eq!(mid_masks.len(), 2_048 * 2);
     }
 
     #[test]

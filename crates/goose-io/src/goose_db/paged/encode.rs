@@ -31,6 +31,8 @@ use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
+use super::alp::try_encode_alp_f32_body;
+use super::alp::try_encode_alp_f64_body;
 use super::bitpack::bit_width_u64;
 use super::bitpack::compress_page;
 use super::bitpack::encode_null_header;
@@ -39,9 +41,11 @@ use super::bitpack::write_varint_u32;
 use super::bitpack::zigzag_encode;
 use super::encode_bytes::encode_dict_codes_body;
 use super::encode_bytes::write_bytes_column;
+use super::fastlanes::FL_BLOCK;
 use super::index::PageEntry;
 use super::index::PageIndex;
 use super::index::PageMinMax;
+use super::pfor::encode_pfor_body;
 use super::PageCodec;
 use super::PageEncoding;
 use super::PagedColumnMeta;
@@ -173,6 +177,7 @@ fn encode_i64_rle_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: 
     }
 }
 
+#[derive(Clone, Copy, Debug)]
 pub(super) enum IntLikeKind {
     Int8,
     Int16,
@@ -206,8 +211,8 @@ impl IntLikeKind {
         fb::PhysicalType::Int64
     }
 
-    pub(super) fn to_scalar(&self, v: i64) -> ScalarValue {
-        match *self {
+    pub(super) fn to_scalar(self, v: i64) -> ScalarValue {
+        match self {
             Self::Int8 => ScalarValue::Int8(v as i8),
             Self::Int16 => ScalarValue::Int16(v as i16),
             Self::Int32 => ScalarValue::Int32(v as i32),
@@ -329,6 +334,77 @@ impl IntLikeKind {
                 })
             }
         }
+    }
+}
+
+/// A page's integer values, written by the decoder straight into a typed output buffer.
+pub(super) trait IntLikeFill {
+    /// Writes `conv(value)` into every slot of `out`, in order.
+    fn fill<T: Copy>(&self, out: &mut [T], conv: impl Fn(i64) -> T + Copy) -> Result<(), IoError>;
+}
+
+impl IntLikeKind {
+    /// Builds a `len`-row flat vector whose values `src` writes directly into the output
+    /// buffer of this kind, without an intermediate `i64` buffer.
+    pub(super) fn vector_from_fill(
+        self,
+        len: usize,
+        nulls: Option<Bitmap>,
+        src: &impl IntLikeFill,
+    ) -> Result<Vector, IoError> {
+        fn values<T: Copy + Default + Send + Sync + 'static>(
+            len: usize,
+            src: &impl IntLikeFill,
+            conv: impl Fn(i64) -> T + Copy,
+        ) -> Result<AlignedBuffer<T>, IoError> {
+            let mut buf = MutableBuffer::<T>::zeroed(len);
+            src.fill(buf.as_mut_slice(), conv)?;
+            Ok(buf.freeze())
+        }
+        Ok(Vector::Flat(match self {
+            Self::Int8 => FlatVector::Int8 {
+                values: values(len, src, |v| v as i8)?,
+                nulls,
+            },
+            Self::Int16 => FlatVector::Int16 {
+                values: values(len, src, |v| v as i16)?,
+                nulls,
+            },
+            Self::Int32 => FlatVector::Int32 {
+                values: values(len, src, |v| v as i32)?,
+                nulls,
+            },
+            Self::Date32 => FlatVector::Date32 {
+                values: values(len, src, |v| v as i32)?,
+                nulls,
+            },
+            Self::Int64 => FlatVector::Int64 {
+                values: values(len, src, |v| v)?,
+                nulls,
+            },
+            Self::TimestampMicros => FlatVector::TimestampMicros {
+                values: values(len, src, nanos_to_micros)?,
+                nulls,
+            },
+            Self::UInt8 => FlatVector::UInt8 {
+                values: values(len, src, |v| v as u8)?,
+                nulls,
+            },
+            Self::UInt16 => FlatVector::UInt16 {
+                values: values(len, src, |v| v as u16)?,
+                nulls,
+            },
+            Self::UInt32 => FlatVector::UInt32 {
+                values: values(len, src, |v| v as u32)?,
+                nulls,
+            },
+            Self::NarrowDecimal(precision, scale) => FlatVector::Decimal128 {
+                values: values(len, src, i128::from)?,
+                precision,
+                scale,
+                nulls,
+            },
+        }))
     }
 }
 
@@ -532,7 +608,7 @@ pub(super) struct WriteColOpts {
 
 /// Writes a single column of a stripe using the `.goose` v1 paged format (configurable `page_rows`,
 /// default `4,096`, with extensible `PGI1` per-page zone maps, Pareto-3page adaptive encoding,
-/// byte-capped `SubBlocks` for large binary/string pages, and optional Dict/FSST).
+/// byte-capped `SubBlocks` for large binary/string pages, and optional Dict/FSST/PFOR/ALP).
 pub(in crate::goose_db) fn write_paged_column(
     out: &mut (impl Seek + Write),
     field: &Field,
@@ -586,8 +662,6 @@ pub(in crate::goose_db) fn write_paged_column(
             zone_maps,
         );
     }
-    let split = encoding_choice == EncodingChoice::ByteStreamSplit;
-
     // Dispatch by flat storage family.
     let mut res = match &flat {
         FlatVector::Int8 { values, .. } => {
@@ -687,23 +761,23 @@ pub(in crate::goose_db) fn write_paged_column(
             write_f64_column(
                 out,
                 &widened,
-                true,
+                Some(values.as_slice()),
                 nulls.as_ref(),
                 logical_bytes,
                 codec_choice,
                 page_rows,
-                split,
+                encoding_choice,
             )
         }
         FlatVector::Float64 { values, .. } => write_f64_column(
             out,
             values.as_slice(),
-            false,
+            None,
             nulls.as_ref(),
             logical_bytes,
             codec_choice,
             page_rows,
-            split,
+            encoding_choice,
         ),
         FlatVector::Boolean { values, len, .. } => write_bool_column(
             out,
@@ -785,6 +859,9 @@ fn write_int_like_column(
         page_rows,
     } = opts;
     let num_rows = vals.len();
+    // Patched frame-of-reference is a candidate once a page holds a full 1,024-value transposed
+    // block; smaller chunks use sequential FOR/Delta/RLE/Dict pages.
+    let pfor_allowed = num_rows.min(page_rows) >= FL_BLOCK;
     let sample_ranges = sample_page_ranges(num_rows, page_rows);
     let explicit_codec = match codec_choice {
         CodecChoice::Explicit(_) => Some(codec_choice_to_page_codec(codec_choice, PageCodec::None)),
@@ -885,11 +962,18 @@ fn write_int_like_column(
                     explicit_codec.unwrap_or(PageCodec::None),
                 ),
                 (
+                    PageEncoding::PforFastLanes1024,
+                    explicit_codec.unwrap_or(PageCodec::None),
+                ),
+                (
                     PageEncoding::DeltaBitPack,
                     explicit_codec.unwrap_or(PageCodec::None),
                 ),
                 (PageEncoding::Rle, explicit_codec.unwrap_or(PageCodec::None)),
             ];
+            if !pfor_allowed {
+                candidates.retain(|&(enc, _)| enc != PageEncoding::PforFastLanes1024);
+            }
             if dict_codes.is_some() {
                 candidates.push((
                     PageEncoding::DictBitPack,
@@ -919,6 +1003,9 @@ fn write_int_like_column(
                         PageEncoding::ForBitPack => {
                             encode_i64_for_body(&vals[st..st + ln], nulls, st, &mut buf)
                         }
+                        PageEncoding::PforFastLanes1024 => {
+                            encode_pfor_body(&vals[st..st + ln], nulls, st, &mut buf)
+                        }
                         PageEncoding::DeltaBitPack => {
                             encode_i64_delta_body(&vals[st..st + ln], nulls, st, &mut buf)
                         }
@@ -938,8 +1025,11 @@ fn write_int_like_column(
                     };
                     total += sz as u64;
                 }
-                // Slight tie-break preference for ForBitPack (fastest SIMD decode).
-                let score = if enc == PageEncoding::ForBitPack {
+                // Slight tie-break preferences for the frame-of-reference encodings, strongest
+                // for PFOR: its 1,024-lane decode vectorizes and outliers only cost patches.
+                let score = if enc == PageEncoding::PforFastLanes1024 {
+                    total.saturating_mul(97) / 100
+                } else if enc == PageEncoding::ForBitPack {
                     total.saturating_mul(98) / 100
                 } else if enc == PageEncoding::Rle && profile == EncoderProfile::FastQuery {
                     total.saturating_mul(103) / 100
@@ -1007,6 +1097,9 @@ fn write_int_like_column(
                     }
                 }
                 PageEncoding::ForBitPack => encode_i64_for_body(slice, nulls, page_start, &mut raw),
+                PageEncoding::PforFastLanes1024 => {
+                    encode_pfor_body(slice, nulls, page_start, &mut raw)
+                }
                 PageEncoding::DeltaBitPack => {
                     encode_i64_delta_body(slice, nulls, page_start, &mut raw)
                 }
@@ -1303,20 +1396,24 @@ pub(super) fn write_u64_column(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Float writer takes the shared column write options plus the f32 and split switches"
+    reason = "Float writer takes the shared column write options plus the optional f32 slice"
 )]
 fn write_f64_column(
     out: &mut (impl Seek + Write),
     vals: &[f64],
-    is_f32: bool,
+    f32_vals: Option<&[f32]>,
     nulls: Option<&Bitmap>,
     logical_bytes: u64,
     codec_choice: CodecChoice,
     page_rows: usize,
-    split: bool,
+    encoding_choice: EncodingChoice,
 ) -> Result<PagedColumnWriteResult, IoError> {
+    let is_f32 = f32_vals.is_some();
+    let split = encoding_choice == EncodingChoice::ByteStreamSplit;
+    let try_alp = encoding_choice == EncodingChoice::Auto;
     let num_rows = vals.len();
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::Lz4);
+    let alp_codec = codec_choice_to_page_codec(codec_choice, PageCodec::None);
     let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
     let mut stripe_min: Option<f64> = None;
     let mut stripe_max: Option<f64> = None;
@@ -1373,6 +1470,18 @@ fn write_f64_column(
         } else if split {
             encode_byte_stream_split_body(slice.iter().map(|v| v.to_le_bytes()), &mut raw);
             (PageEncoding::ByteStreamSplit, page_codec)
+        } else if try_alp
+            && match f32_vals {
+                Some(f32s) => try_encode_alp_f32_body(
+                    &f32s[page_start..page_start + len],
+                    nulls,
+                    page_start,
+                    &mut raw,
+                ),
+                None => try_encode_alp_f64_body(slice, nulls, page_start, &mut raw),
+            }
+        {
+            (PageEncoding::AlpFloat, alp_codec)
         } else {
             for &v in slice {
                 raw.extend_from_slice(&v.to_bits().to_le_bytes());
