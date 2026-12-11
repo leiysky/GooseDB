@@ -1476,10 +1476,47 @@ impl DriverSinkWriter {
         Ok(true)
     }
 
+    fn reserve_part_memory(&mut self) -> exn::Result<Option<PartMemory>, IoError> {
+        if self.memory_reservations.is_none() || self.custom_driver.is_some() {
+            return Ok(None);
+        }
+        let is_goose =
+            self.config.format == SinkFormat::Goose || self.iceberg_goose_field_ids().is_some();
+        if is_goose {
+            loop {
+                let make = self
+                    .memory_reservations
+                    .as_ref()
+                    .expect("checked memory_reservations");
+                match GooseMemory::new(make, &self.schema) {
+                    Ok(memory) => return Ok(Some(PartMemory::Goose(memory))),
+                    Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
+                        if !self.relieve_memory_pressure()? {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        if self.config.is_text_format() {
+            return Ok(None);
+        }
+        let make = self
+            .memory_reservations
+            .as_ref()
+            .expect("checked memory_reservations");
+        Ok(Some(PartMemory::Parquet(ParquetMemory::new(
+            make,
+            &self.schema,
+        )?)))
+    }
+
     fn open_part_writer(
         &mut self,
         key: &[Option<String>],
     ) -> exn::Result<ActivePartWriter, IoError> {
+        let memory = self.reserve_part_memory()?;
         let seq = self.file_seq;
         self.file_seq += 1;
 
@@ -1571,15 +1608,6 @@ impl DriverSinkWriter {
                     self.iceberg_field_ids.as_deref(),
                 )?))
             }
-        };
-        let memory = match (&writer, &self.memory_reservations) {
-            (PartWriterInner::Parquet(_), Some(make)) => {
-                Some(PartMemory::Parquet(ParquetMemory::new(make, &self.schema)?))
-            }
-            (PartWriterInner::GooseFile(..) | PartWriterInner::GooseBytes(_), Some(make)) => {
-                Some(PartMemory::Goose(GooseMemory::new(make, &self.schema)?))
-            }
-            _ => None,
         };
         Ok(ActivePartWriter {
             writer,
@@ -2479,5 +2507,50 @@ mod goose_memory_tests {
         );
         let summary = commit_sink(&config, &schema, vec![outcome]).unwrap();
         assert_eq!(summary.rows_written, 4 * 8 * 8_192);
+    }
+
+    #[test]
+    fn open_part_writer_relieves_pressure_when_headroom_is_below_goose_fixed_charge() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("table");
+        let schema = schema();
+        let mut config = SinkConfig::new(&target);
+        config.format = SinkFormat::Iceberg;
+        config.partition_by = vec!["p".into()];
+        let config = config.with_iceberg_data_format(IcebergDataFormat::Goose);
+
+        let (probe_make, _) = pool(64 << 20, 64 << 20);
+        let fixed = GooseMemory::new(&probe_make, &schema).unwrap().fixed;
+        // Leave strictly less than `fixed` bytes of headroom after partition 0 buffers one batch.
+        let one_part_charge = fixed + 8_192 * 16 * GOOSE_STRIPE_ENCODE_COPIES;
+        let limit = one_part_charge + fixed / 2;
+        let (make, used) = pool(limit, 64 << 20);
+
+        let stage = staging_dir_for(&target, &new_run_id());
+        let mut writer =
+            DriverSinkWriter::new(config.clone(), schema.clone(), stage.clone(), 0, 0).unwrap();
+        writer.set_memory_reservations(make);
+
+        writer.write_batch(&rows(0, 1)).unwrap();
+        assert_eq!(used.load(Ordering::Acquire), one_part_charge);
+        assert!(limit - used.load(Ordering::Acquire) < fixed);
+
+        // Opening partition 1 must close partition 0 first rather than failing or leaking a file.
+        writer.write_batch(&rows(1, 2)).unwrap();
+        assert!(used.load(Ordering::Acquire) <= limit);
+
+        let outcome = writer.finish().unwrap();
+        assert_eq!(used.load(Ordering::Acquire), 0);
+        assert_eq!(outcome.rows_written, 2 * 8_192);
+        assert_eq!(outcome.staged_files.len(), 2);
+        for staged in &outcome.staged_files {
+            assert!(
+                staged.bytes_written > 0,
+                "no empty local part file should be created"
+            );
+        }
+
+        let summary = commit_sink(&config, &schema, vec![outcome]).unwrap();
+        assert_eq!(summary.rows_written, 2 * 8_192);
     }
 }
