@@ -577,6 +577,7 @@ fn write_encodings(path: &Path) -> Result<(), IoError> {
                 min: column.min,
                 max: column.max,
                 paged: column.meta,
+                bloom: None,
                 metadata: BTreeMap::new(),
             });
             hlls.push(None);

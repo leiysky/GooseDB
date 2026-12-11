@@ -52,7 +52,9 @@ use crate::goose_db::catalog::OwnedTableEntry;
 use crate::goose_db::catalog::StripeRun;
 use crate::goose_db::paged::V2_PAGE_ROWS;
 use crate::goose_db::root::LocationReader;
+use crate::goose_db::skip_index::bloom_can_prune;
 use crate::goose_db::skip_index::bloom_excludes;
+use crate::goose_db::stripe::BlockSpan;
 use crate::goose_db::stripe::DistinctCount;
 use crate::goose_db::write::GooseWriteOptions;
 use crate::parquet_decoder::EarlyPredicate;
@@ -518,6 +520,10 @@ pub(crate) type PlannedGooseMorsel = (IoMorsel, Option<usize>);
 /// coalesced request reads filter columns first and fetches payload pages with surviving rows.
 const SELECTIVE_PAYLOAD_DEFERRAL: f64 = 0.30;
 
+/// Largest total of Bloom filter bytes one planning read requests, which bounds the filter bytes
+/// held at once while a scan with many stripes is planned.
+const MAX_BLOOM_READ_BATCH_BYTES: usize = 8 << 20;
+
 /// First row of `page` in `gm`'s stripe when every page holds `page_rows` rows except the last.
 fn page_start_row(gm: &GooseMorsel, page_rows: usize, page: usize) -> usize {
     page.saturating_mul(page_rows).min(gm.num_rows)
@@ -581,6 +587,55 @@ impl GooseTableSource {
             }
             None => next,
         })
+    }
+
+    /// Reads the Bloom filters named by `probes` (`(stripe position, span, local column,
+    /// predicates)`) and returns, for each of `stripes` positions, whether a filter proves that
+    /// no row of the stripe matches. Ranges are read in batches of at most
+    /// `MAX_BLOOM_READ_BATCH_BYTES`, merging a stripe's adjacent filters into one request. A
+    /// filter whose bytes do not match their checksum or format prunes nothing.
+    fn probe_bloom_filters(
+        &self,
+        probes: &[(usize, BlockSpan, usize, &[EarlyPredicate])],
+        stripes: usize,
+        schema: &Schema,
+    ) -> Result<Vec<bool>, IoError> {
+        let mut pruned = vec![false; stripes];
+        let mut rest = probes;
+        while !rest.is_empty() {
+            let mut batch_bytes = 0usize;
+            let count = rest
+                .iter()
+                .take_while(|(_, span, ..)| {
+                    batch_bytes = batch_bytes.saturating_add(span.compressed_len as usize);
+                    batch_bytes <= MAX_BLOOM_READ_BATCH_BYTES
+                })
+                .count()
+                .max(1);
+            let (batch, tail) = rest.split_at(count);
+            rest = tail;
+            let ranges: Vec<(u64, usize)> = batch
+                .iter()
+                .map(|(_, span, ..)| (span.offset, span.compressed_len as usize))
+                .collect();
+            // Only touching ranges merge: bridging a gap would read the column data between
+            // stripes, which can outweigh the filters themselves.
+            let (filters, bytes_read) =
+                self.reader
+                    .read_ranges_coalesced_with_gap(&self.location, &ranges, 0)?;
+            self.scan_metrics
+                .bytes_read
+                .fetch_add(bytes_read, Ordering::Relaxed);
+            for ((pos, span, local_col, preds), filter) in batch.iter().zip(&filters) {
+                if !pruned[*pos]
+                    && span.verify(filter).is_ok()
+                    && bloom_excludes(filter, &schema.field(*local_col).data_type, preds)
+                {
+                    pruned[*pos] = true;
+                }
+            }
+        }
+        Ok(pruned)
     }
 
     /// A view of this table whose columns are named `names`, for a scan that addresses the
@@ -801,28 +856,37 @@ impl GooseTableSource {
             }
         }
 
-        let mut surviving = Vec::with_capacity(stripe_hi.saturating_sub(stripe_lo));
-        for (s_idx, &stripe_row_offset) in stripe_row_offsets
+        // Zone maps first; stripes they keep read the Bloom filters of columns with equality or
+        // `IN` predicates, in batches, and only then.
+        let bloom_cols: Vec<_> = predicates
             .iter()
-            .enumerate()
-            .take(stripe_hi)
-            .skip(stripe_lo)
-        {
+            .filter(|(local_col, preds)| {
+                bloom_can_prune(&schema.field(*local_col).data_type, preds)
+            })
+            .collect();
+        let mut kept = Vec::with_capacity(stripe_hi.saturating_sub(stripe_lo));
+        let mut bloom_probes = Vec::new();
+        for s_idx in stripe_lo..stripe_hi {
             let (run, local_idx) = tv.locate_stripe(s_idx)?;
             let sv = self.catalog.stripe_by_loc(run, local_idx)?;
-            // A stripe Bloom filter proves that no row equals any probed literal.
-            let bloom_pruned = || {
-                predicates.iter().any(|(local_col, preds)| {
-                    sv.column(needed[*local_col])
-                        .ok()
-                        .and_then(|c| c.bloom_filter())
-                        .is_some_and(|f| {
-                            bloom_excludes(f, &schema.field(*local_col).data_type, preds)
-                        })
-                })
-            };
-            if self.prune(sv, &combined)?
-                || bloom_pruned()
+            let zone_pruned = self.prune(sv, &combined)?;
+            if !zone_pruned {
+                for &(local_col, preds) in &bloom_cols {
+                    if let Some(span) = sv.column(needed[*local_col])?.bloom_span() {
+                        bloom_probes.push((kept.len(), span, *local_col, preds.as_slice()));
+                    }
+                }
+            }
+            kept.push((s_idx, run, local_idx, zone_pruned));
+        }
+        let bloom_pruned = self.probe_bloom_filters(&bloom_probes, kept.len(), &schema)?;
+
+        let mut surviving = Vec::with_capacity(kept.len());
+        for (pos, &(s_idx, run, local_idx, zone_pruned)) in kept.iter().enumerate() {
+            let stripe_row_offset = stripe_row_offsets[s_idx];
+            let sv = self.catalog.stripe_by_loc(run, local_idx)?;
+            if zone_pruned
+                || bloom_pruned[pos]
                 || skip_stripe(s_idx, stripe_row_offset, sv.num_rows())?
             {
                 stats.pruned_files += 1;
