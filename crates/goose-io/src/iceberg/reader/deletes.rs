@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -27,6 +28,10 @@ use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_vector::FlatVector;
+use goose_vector::MutableBitmap;
+use goose_vector::SelectivityVector;
+use goose_vector::Vector;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
 use roaring::RoaringTreemap;
@@ -67,7 +72,7 @@ pub(super) struct ResolvedDeletes {
 /// Canonical equality-delete key value supporting `Eq` + `Hash` across all Goose scalar
 /// types, with Iceberg equality-delete semantics (`Null == Null`, canonical float bit equality).
 #[derive(Debug, Clone)]
-pub(super) enum EqKeyValue {
+pub(super) enum EqKeyValue<'a> {
     Null,
     Bool(bool),
     Int32(i32),
@@ -75,13 +80,13 @@ pub(super) enum EqKeyValue {
     Float32(u32),
     Float64(u64),
     Decimal((i128, i8)),
-    Utf8(String),
-    Binary(Vec<u8>),
+    Utf8(Cow<'a, str>),
+    Binary(Cow<'a, [u8]>),
     Integer(i128),
     Variant(goose_ir::VariantValue),
 }
 
-impl PartialEq for EqKeyValue {
+impl PartialEq for EqKeyValue<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Decimal(a), Self::Decimal(b)) => a == b,
@@ -100,9 +105,9 @@ impl PartialEq for EqKeyValue {
     }
 }
 
-impl Eq for EqKeyValue {}
+impl Eq for EqKeyValue<'_> {}
 
-impl Hash for EqKeyValue {
+impl Hash for EqKeyValue<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
         match self {
@@ -121,7 +126,38 @@ impl Hash for EqKeyValue {
     }
 }
 
-impl EqKeyValue {
+#[cfg(test)]
+thread_local! {
+    pub(super) static ROW_KEY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> EqKeyValue<'a> {
+    fn from_row(vector: &'a Vector, row: usize) -> Self {
+        #[cfg(test)]
+        ROW_KEY_READS.set(ROW_KEY_READS.get() + 1);
+        if let Vector::Flat(flat) = vector {
+            if flat.is_null(row) {
+                return Self::Null;
+            }
+            match flat {
+                FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
+                    return Self::Int32(values[row]);
+                }
+                FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
+                    return Self::Int64(values[row]);
+                }
+                FlatVector::Utf8 { views, buffers, .. } => {
+                    return Self::Utf8(Cow::Borrowed(views[row].as_str(buffers)));
+                }
+                FlatVector::Binary { views, buffers, .. } => {
+                    return Self::Binary(Cow::Borrowed(views[row].0.as_bytes(buffers)));
+                }
+                _ => {}
+            }
+        }
+        Self::from_scalar(&vector.get_scalar(row))
+    }
+
     pub(super) fn from_scalar(sv: &ScalarValue) -> Self {
         match sv {
             ScalarValue::Decimal128(v, _, s) => Self::Decimal(goose_ir::decimal::normalize(*v, *s)),
@@ -131,8 +167,8 @@ impl EqKeyValue {
             ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v) => Self::Int64(*v),
             ScalarValue::Float32(v) => Self::Float32(canonical_f32_bits(*v)),
             ScalarValue::Float64(v) => Self::Float64(canonical_f64_bits(*v)),
-            ScalarValue::Utf8(s) => Self::Utf8(s.clone()),
-            ScalarValue::Binary(b) => Self::Binary(b.clone()),
+            ScalarValue::Utf8(s) => Self::Utf8(Cow::Owned(s.clone())),
+            ScalarValue::Binary(b) => Self::Binary(Cow::Owned(b.clone())),
             ScalarValue::Int8(n) => Self::Integer(i128::from(*n)),
             ScalarValue::Int16(n) => Self::Integer(i128::from(*n)),
             ScalarValue::UInt8(n) => Self::Integer(i128::from(*n)),
@@ -149,7 +185,7 @@ enum CanonicalPartitionValue {
     None,
     Int64(i64),
     Float64(u64),
-    Other(EqKeyValue),
+    Other(EqKeyValue<'static>),
 }
 
 impl CanonicalPartitionValue {
@@ -306,13 +342,124 @@ impl<'a> SurvivingDataIndex<'a> {
 #[derive(Debug)]
 pub(crate) struct EqualityDeleteSet {
     pub(super) equality_ids: Vec<i32>,
-    pub(super) deleted_keys: TableSet<Vec<EqKeyValue>>,
+    pub(super) deleted_keys: TableSet<Vec<EqKeyValue<'static>>>,
 }
 
 #[derive(Debug)]
 pub(crate) struct BoundEqualityDelete {
     pub(super) table_col_indices: Vec<usize>,
-    pub(super) set: Arc<EqualityDeleteSet>,
+    sets: Vec<Arc<EqualityDeleteSet>>,
+}
+
+impl BoundEqualityDelete {
+    fn new(table_col_indices: Vec<usize>, sets: Vec<Arc<EqualityDeleteSet>>) -> Self {
+        Self {
+            table_col_indices,
+            sets: collapse_same_id_delete_sets(sets),
+        }
+    }
+
+    pub(super) fn filter(
+        &self,
+        columns: &[Arc<Vector>],
+        rows: usize,
+        selection: &mut Option<SelectivityVector>,
+    ) -> bool {
+        let mut keep = MutableBitmap::with_capacity(rows);
+        let mut key = Vec::with_capacity(columns.len());
+        let mut changed = false;
+        for row in 0..rows {
+            if selection.as_ref().is_some_and(|s| !s.is_selected(row)) {
+                keep.push(false);
+                continue;
+            }
+            key.clear();
+            key.extend(columns.iter().map(|v| EqKeyValue::from_row(v, row)));
+            let deleted = self
+                .sets
+                .iter()
+                .any(|s| s.deleted_keys.contains(key.as_slice()));
+            keep.push(!deleted);
+            changed |= deleted;
+        }
+        if changed {
+            *selection = Some(SelectivityVector::from_bitmap(keep.freeze()));
+        }
+        selection.as_ref().is_none_or(|s| s.active_count() != 0)
+    }
+}
+
+/// Collapses multiple equality-delete sets sharing identical `equality_ids` into at most two sets:
+/// if one dominant set holds more than twice the remaining keys combined, keep that `Arc`
+/// zero-copy and merge only the smaller trickle sets into one union `EqualityDeleteSet`; otherwise
+/// merge all sets into one union `EqualityDeleteSet`.
+fn collapse_same_id_delete_sets(sets: Vec<Arc<EqualityDeleteSet>>) -> Vec<Arc<EqualityDeleteSet>> {
+    if sets.len() <= 1 {
+        return sets;
+    }
+    let total_keys: usize = sets.iter().map(|s| s.deleted_keys.len()).sum();
+    let (largest_idx, largest_len) = sets
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| (idx, s.deleted_keys.len()))
+        .max_by_key(|&(_, len)| len)
+        .unwrap_or((0, 0));
+    let rest_keys = total_keys.saturating_sub(largest_len);
+    let equality_ids = sets[0].equality_ids.clone();
+    if largest_len > rest_keys.saturating_mul(2) {
+        if sets.len() == 2 {
+            return sets;
+        }
+        let mut merged = TableSet::default();
+        merged.reserve(rest_keys);
+        for (idx, set) in sets.iter().enumerate() {
+            if idx != largest_idx {
+                merged.extend(set.deleted_keys.iter().cloned());
+            }
+        }
+        let mut out = Vec::with_capacity(2);
+        out.push(Arc::clone(&sets[largest_idx]));
+        if !merged.is_empty() {
+            out.push(Arc::new(EqualityDeleteSet {
+                equality_ids,
+                deleted_keys: merged,
+            }));
+        }
+        out
+    } else {
+        let mut merged = TableSet::default();
+        merged.reserve(total_keys);
+        for set in &sets {
+            merged.extend(set.deleted_keys.iter().cloned());
+        }
+        vec![Arc::new(EqualityDeleteSet {
+            equality_ids,
+            deleted_keys: merged,
+        })]
+    }
+}
+
+fn collapse_file_equality_deletes(
+    sets: Vec<Arc<EqualityDeleteSet>>,
+) -> Vec<Arc<EqualityDeleteSet>> {
+    if sets.len() <= 1 {
+        return sets;
+    }
+    let mut groups: Vec<(Vec<i32>, Vec<Arc<EqualityDeleteSet>>)> = Vec::new();
+    let mut group_idx: HashMap<Vec<i32>, usize> = HashMap::new();
+    for set in sets {
+        let idx = *group_idx
+            .entry(set.equality_ids.clone())
+            .or_insert_with(|| {
+                groups.push((set.equality_ids.clone(), Vec::new()));
+                groups.len() - 1
+            });
+        groups[idx].1.push(set);
+    }
+    groups
+        .into_iter()
+        .flat_map(|(_, group)| collapse_same_id_delete_sets(group))
+        .collect()
 }
 
 impl EqualityDeleteSet {
@@ -342,7 +489,8 @@ pub(super) fn bind_equality_deletes(
     let mut scan_schema = source.schema.clone();
     let mut scan_fields = source.ice_fields.clone();
     let mut scan_indices = source.id_to_col_idx.clone();
-    let mut bound_list = Vec::with_capacity(eq_list.len());
+    let mut grouped_sets: Vec<(Vec<usize>, Vec<Arc<EqualityDeleteSet>>)> = Vec::new();
+    let mut groups = HashMap::new();
     for eq_set in eq_list.iter() {
         let mut col_indices = Vec::with_capacity(eq_set.equality_ids.len());
         for &eq_id in &eq_set.equality_ids {
@@ -362,11 +510,16 @@ pub(super) fn bind_equality_deletes(
             };
             col_indices.push(idx);
         }
-        bound_list.push(BoundEqualityDelete {
-            table_col_indices: col_indices,
-            set: Arc::clone(eq_set),
+        let index = *groups.entry(col_indices.clone()).or_insert_with(|| {
+            grouped_sets.push((col_indices, Vec::new()));
+            grouped_sets.len() - 1
         });
+        grouped_sets[index].1.push(Arc::clone(eq_set));
     }
+    let bound_list = grouped_sets
+        .into_iter()
+        .map(|(col_indices, sets)| BoundEqualityDelete::new(col_indices, sets))
+        .collect();
     Ok((scan_schema, scan_fields, bound_list))
 }
 
@@ -567,12 +720,22 @@ impl IcebergTableSource {
             }
         }
 
+        let mut collapsed_cache: HashMap<Vec<usize>, Arc<Vec<Arc<EqualityDeleteSet>>>> =
+            HashMap::new();
+        let eq = eq_per_file
+            .into_iter()
+            .map(|(k, sets)| {
+                let sig: Vec<usize> = sets.iter().map(|s| Arc::as_ptr(s) as usize).collect();
+                let shared = collapsed_cache
+                    .entry(sig)
+                    .or_insert_with(|| Arc::new(collapse_file_equality_deletes(sets)));
+                (k, Arc::clone(shared))
+            })
+            .collect();
+
         Ok(ResolvedDeletes {
             pos: pos_map.into_iter().map(|(k, v)| (k, Arc::new(v))).collect(),
-            eq: eq_per_file
-                .into_iter()
-                .map(|(k, v)| (k, Arc::new(v)))
-                .collect(),
+            eq,
         })
     }
 

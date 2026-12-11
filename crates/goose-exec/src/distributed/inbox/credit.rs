@@ -282,8 +282,23 @@ impl WorkerInbox {
         } else {
             configured
         };
-        let window =
-            (total / usize::from(owners.max(1))).clamp(1, super::super::transport::MAX_FRAME_BYTES);
+        // Leave room for two target-sized frames including their wire charges.
+        // Small configured windows and the aggregate backing pool still bound grants.
+        let owners = usize::from(owners.max(1));
+        let pipeline = (2 * wire_chunk_cost(512 << 10)).min(total);
+        // Nonspill streams reserve on demand, so an active producer can use
+        // an idle peer's share. Spill streams advertise their grants up front.
+        let limit = pool.as_ref().map_or(usize::MAX, |p| {
+            if job.spill_runtime.is_some() {
+                p.limit_bytes() / owners
+            } else {
+                p.limit_bytes()
+            }
+        });
+        let window = (total / owners)
+            .max(pipeline)
+            .min(limit)
+            .clamp(1, super::super::transport::MAX_FRAME_BYTES);
         let receiver = Arc::new(ReceiveWindow {
             profile: job.shuffle_profile.as_ref().map(|profile| {
                 profile.peer(shuffle::ShuffleEdge {
@@ -380,6 +395,37 @@ impl WorkerInbox {
 mod tests {
     use super::*;
     use crate::distributed::retained::RetainedFrames;
+
+    #[test]
+    fn wide_exchange_funds_two_frames_per_producer() {
+        let frame = wire_chunk_cost(512 << 10);
+        let pool = MemoryPool::new(64 * 2 * frame);
+        let inbox = WorkerInbox::with_pool(pool.clone());
+        inbox.open(1);
+        inbox.open_stream_exchange(1, 2, 64, 32 << 20).unwrap();
+        let mut streams = Vec::new();
+        for producer in 0..64 {
+            let stream = inbox
+                .mux_open(
+                    ShuffleStreamId {
+                        job: 1,
+                        exchange: 2,
+                        producer,
+                    },
+                    64,
+                    32 << 20,
+                    |_| {},
+                )
+                .unwrap();
+            stream.request(frame as u64, (2 * frame) as u64).unwrap();
+            assert!(!stream.fund(&inbox).unwrap());
+            assert_eq!(stream.funded_bytes().0, 2 * frame);
+            streams.push(stream);
+        }
+        assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+        drop(streams);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 
     #[test]
     fn unfunded_frame_waits_for_another_streams_prepaid_frame() {

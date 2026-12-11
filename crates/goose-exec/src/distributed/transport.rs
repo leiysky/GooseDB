@@ -41,7 +41,7 @@ const MAX_SPLIT_FRAME_BYTES: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 const STAGE_TIMEOUT: Duration = Duration::from_secs(600);
-const MAX_QUEUED_CONNECTIONS: usize = 512;
+const MAX_QUEUED_CONNECTIONS: usize = 2048;
 const MAX_QUEUED_STAGES: usize = 1024;
 const INITIAL_FRAME_MAX_WAIT: Duration = Duration::from_secs(5);
 pub(crate) mod mux;
@@ -234,6 +234,7 @@ impl TimeoutCache {
                     while n > 0 && idx < slices.len() {
                         if n >= slices[idx].len() {
                             n -= slices[idx].len();
+                            slices[idx] = &[];
                             idx += 1;
                         } else {
                             slices[idx] = &slices[idx][n..];
@@ -552,6 +553,7 @@ impl TimeoutCache {
         stream: &mut TcpStream,
         prefix: &[u8],
         body: &[u8],
+        disconnected_before_write: &mut bool,
     ) -> exn::Result<(), DistributedError> {
         let length = prefix.len().saturating_add(body.len());
         if length > MAX_FRAME_BYTES {
@@ -564,7 +566,18 @@ impl TimeoutCache {
             let len = (length as u32).to_le_bytes();
             let mut slices: [&[u8]; 3] = [&len, prefix, body];
             self.write_slices_before(stream, &mut slices, deadline)
-                .map_err(|e| Exn::new(frame_error("TCP write payload error", e)))
+                .map_err(|e| {
+                    *disconnected_before_write = slices[0].len() == len.len()
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::NotConnected
+                                | io::ErrorKind::WriteZero
+                        );
+                    Exn::new(frame_error("TCP write payload error", e))
+                })
         })
     }
 
@@ -603,7 +616,7 @@ impl TimeoutCache {
         };
         let start = peer.and_then(|_| shuffle::cpu_now());
         let (prefix, body) = msg.payload_parts();
-        self.write_payload_parts(stream, &prefix, body)?;
+        self.write_payload_parts(stream, &prefix, body, &mut false)?;
         if let Some(peer) = peer {
             shuffle::record(
                 peer,
@@ -616,14 +629,6 @@ impl TimeoutCache {
             );
         }
         Ok(())
-    }
-
-    fn write_payload(
-        &mut self,
-        stream: &mut TcpStream,
-        payload: &[u8],
-    ) -> exn::Result<(), DistributedError> {
-        self.write_payload_parts(stream, payload, &[])
     }
 }
 
@@ -895,17 +900,13 @@ impl std::ops::DerefMut for PooledStream {
 type IdleEntry<T> = (String, ConnectionScope, Instant, T);
 type IdleConnection = IdleEntry<PooledStream>;
 
-/// Idle keep-alive sockets retained for one peer and scope.
+/// Idle keep-alive sockets retained for one peer in a small cluster.
 const MAX_IDLE_PER_PEER: usize = 8;
-/// Idle keep-alive sockets retained across all peers. Four sockets for each
-/// peer of a 256-worker cluster fit without evicting another peer's socket.
-const MAX_IDLE_CONNECTIONS: usize = 1024;
+/// Total idle budget across peers and authentication scopes.
+const MAX_IDLE_CONNECTIONS: usize = 256;
 /// An idle socket older than this is closed rather than reused.
 const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(30);
 
-/// Drops expired entries, then keeps `conn` unless its peer and scope already
-/// hold [`MAX_IDLE_PER_PEER`] sockets. At [`MAX_IDLE_CONNECTIONS`] the oldest
-/// entry is evicted. Returns whether `conn` was retained.
 fn retain_idle<T>(
     idle: &mut Vec<IdleEntry<T>>,
     addr: &str,
@@ -914,14 +915,38 @@ fn retain_idle<T>(
     conn: T,
 ) -> bool {
     idle.retain(|(_, _, since, _)| now.saturating_duration_since(*since) < IDLE_CONNECTION_TTL);
-    let same_peer = idle
-        .iter()
-        .filter(|(peer, job, _, _)| peer == addr && job.matches(&scope))
-        .count();
-    if same_peer >= MAX_IDLE_PER_PEER {
-        return false;
-    }
-    if idle.len() >= MAX_IDLE_CONNECTIONS {
+    let same_peer = idle.iter().filter(|entry| entry.0 == addr).count();
+    // A return below either cap needs no census of the other endpoints.
+    let wide = same_peer >= 4
+        && idle.len() >= 32
+        && idle
+            .iter()
+            .map(|entry| entry.0.as_str())
+            .collect::<goose_ir::hash::TableSet<_>>()
+            .len()
+            > 32;
+    let cap = if wide { 4 } else { MAX_IDLE_PER_PEER };
+    if same_peer >= cap {
+        // Retire excess sockets as a formerly small cluster grows. Keep a
+        // socket for a new scope even if the peer was full of another scope.
+        let mut excess = same_peer - cap;
+        idle.retain(|entry| {
+            if entry.0 == addr && excess != 0 {
+                excess -= 1;
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(i) = idle
+            .iter()
+            .position(|entry| entry.0 == addr && !entry.1.matches(&scope))
+        {
+            idle.remove(i);
+        } else {
+            return false;
+        }
+    } else if idle.len() >= MAX_IDLE_CONNECTIONS {
         idle.remove(0);
     }
     idle.push((addr.to_owned(), scope, now, conn));
@@ -959,13 +984,7 @@ impl ConnectionPool {
                     .map(|i| idle.swap_remove(i))
             };
             let Some((_, _, since, pooled)) = cached else {
-                let context = format!("Failed to connect to worker {addr}");
-                let mut stream = connect(addr).map_err(|error| frame_error(&context, error))?;
-                let mut timeouts = TimeoutCache::default();
-                if let Some(token) = &scope.auth {
-                    authenticate_stream(&mut stream, &mut timeouts, token)?;
-                }
-                return Ok((PooledStream { stream, timeouts }, false));
+                return Self::connect_fresh(addr, scope).map(|conn| (conn, false));
             };
             if since.elapsed() < IDLE_CONNECTION_TTL && pooled.stream.set_nonblocking(true).is_ok()
             {
@@ -973,6 +992,47 @@ impl ConnectionPool {
                 if healthy && pooled.stream.set_nonblocking(false).is_ok() {
                     return Ok((pooled, true));
                 }
+            }
+        }
+    }
+
+    fn connect_fresh(
+        addr: &str,
+        scope: &ConnectionScope,
+    ) -> exn::Result<PooledStream, DistributedError> {
+        let context = format!("Failed to connect to worker {addr}");
+        let mut stream = connect(addr).map_err(|error| frame_error(&context, error))?;
+        let mut timeouts = TimeoutCache::default();
+        if let Some(token) = &scope.auth {
+            authenticate_stream(&mut stream, &mut timeouts, token)?;
+        }
+        Ok(PooledStream { stream, timeouts })
+    }
+
+    fn send_request(
+        &self,
+        addr: &str,
+        scope: &ConnectionScope,
+        prefix: &[u8],
+        body: &[u8],
+    ) -> exn::Result<(PooledStream, bool, Instant), DistributedError> {
+        let (mut conn, mut reused) = self.checkout_with_status(addr, scope)?;
+        loop {
+            let started = Instant::now();
+            let mut disconnected = false;
+            match conn.timeouts.write_payload_parts(
+                &mut conn.stream,
+                prefix,
+                body,
+                &mut disconnected,
+            ) {
+                Ok(()) => return Ok((conn, reused, started)),
+                Err(_) if reused && disconnected => {
+                    drop(conn);
+                    conn = Self::connect_fresh(addr, scope)?;
+                    reused = false;
+                }
+                Err(err) => return Err(prefix_worker_error(addr, err)),
             }
         }
     }
@@ -1171,42 +1231,35 @@ fn exchange_payload_typed_timed(
     // Never replay a partially written request. A checkout error precedes every byte.
     let scope = ConnectionScope::current(credit_scope);
     let pool = crate::ExecGlobalContext::current().rpc_pool();
-    let (mut pooled, reused) = pool.checkout_with_status(addr, &scope)?;
     let reply_pool = receive_pool.or_else(|| output.as_ref().map(|(_, pool)| pool));
-    let since = Instant::now();
-    let result = (|| {
+    let (mut pooled, reused, since) = pool.send_request(addr, &scope, payload, &[])?;
+    let result = (|| loop {
+        let reply = pooled
+            .timeouts
+            .read_frame_bounded_in(
+                &mut pooled.stream,
+                MAX_FRAME_BYTES,
+                goose_vector::QueryDeadline::current().cap(timeout),
+                reply_pool,
+            )
+            .map_err(|e| prefix_worker_error(addr, e))?;
+        let WireMessage::StageResultBatch { bytes } = reply else {
+            return Ok(reply);
+        };
+        let Some((sink, pool)) = output.as_ref() else {
+            exn::bail!(DistributedError::data_corruption(
+                "Unrequested result stream"
+            ));
+        };
+        if let Err(err) = super::result_stream::deliver(sink, pool.clone(), bytes) {
+            let _ = pooled
+                .timeouts
+                .write_frame(&mut pooled.stream, &WireMessage::StopResultStream);
+            return Err(err);
+        }
         pooled
             .timeouts
-            .write_payload(&mut pooled.stream, payload)
-            .map_err(|e| prefix_worker_error(addr, e))?;
-        loop {
-            let reply = pooled
-                .timeouts
-                .read_frame_bounded_in(
-                    &mut pooled.stream,
-                    MAX_FRAME_BYTES,
-                    goose_vector::QueryDeadline::current().cap(timeout),
-                    reply_pool,
-                )
-                .map_err(|e| prefix_worker_error(addr, e))?;
-            let WireMessage::StageResultBatch { bytes } = reply else {
-                return Ok(reply);
-            };
-            let Some((sink, pool)) = output.as_ref() else {
-                exn::bail!(DistributedError::data_corruption(
-                    "Unrequested result stream"
-                ));
-            };
-            if let Err(err) = super::result_stream::deliver(sink, pool.clone(), bytes) {
-                let _ = pooled
-                    .timeouts
-                    .write_frame(&mut pooled.stream, &WireMessage::StopResultStream);
-                return Err(err);
-            }
-            pooled
-                .timeouts
-                .write_frame(&mut pooled.stream, &WireMessage::ResultCredit)?;
-        }
+            .write_frame(&mut pooled.stream, &WireMessage::ResultCredit)?;
     })();
     let rpc_ns = since.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     let kernel_rtt_ns = if result.is_ok() {
@@ -1348,34 +1401,16 @@ pub(crate) fn push_chunk_vectored(
             "TCP frame exceeds {MAX_FRAME_BYTES} bytes"
         )));
     }
-    let mut header = [0u8; 4 + PUSH_SHUFFLE_HEADER_BYTES];
-    header[0..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
-    header[4] = WireMessage::PUSH_SHUFFLE_CHUNK_TAG;
-    header[5..13].copy_from_slice(&job_id.to_le_bytes());
-    header[13..21].copy_from_slice(&exchange_id.to_le_bytes());
-    header[21..23].copy_from_slice(&bucket_id.to_le_bytes());
-    header[23..27].copy_from_slice(&(chunk_bytes.len() as u32).to_le_bytes());
+    let mut header = [0u8; PUSH_SHUFFLE_HEADER_BYTES];
+    header[0] = WireMessage::PUSH_SHUFFLE_CHUNK_TAG;
+    header[1..9].copy_from_slice(&job_id.to_le_bytes());
+    header[9..17].copy_from_slice(&exchange_id.to_le_bytes());
+    header[17..19].copy_from_slice(&bucket_id.to_le_bytes());
+    header[19..23].copy_from_slice(&(chunk_bytes.len() as u32).to_le_bytes());
 
     let scope = ConnectionScope::current(None);
     let pool = crate::ExecGlobalContext::current().rpc_pool();
-    let mut pooled = pool.checkout(addr, &scope)?;
-    with_scheduled_write(
-        Some(WireMessage::PUSH_SHUFFLE_CHUNK_TAG),
-        payload_len,
-        || {
-            let deadline = Instant::now() + rpc_timeout(FRAME_TIMEOUT)?;
-            pooled
-                .timeouts
-                .write_vectored_before(&mut pooled.stream, &header, chunk_bytes, deadline)
-                .map_err(|error| {
-                    frame_error(
-                        &format!("Worker {addr}: TCP write shuffle chunk error"),
-                        error,
-                    )
-                })?;
-            Ok(())
-        },
-    )?;
+    let (mut pooled, _, _) = pool.send_request(addr, &scope, &header, chunk_bytes)?;
     let resp = pooled
         .timeouts
         .read_frame_bounded(&mut pooled.stream, MAX_FRAME_BYTES, FRAME_TIMEOUT)
@@ -2208,6 +2243,28 @@ mod tests {
     }
 
     #[test]
+    fn reused_socket_closed_for_writing_retries_on_a_fresh_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let scope = ConnectionScope::default();
+        let pool = ConnectionPool::default();
+        let old = pool.checkout(&addr, &scope).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        old.shutdown(std::net::Shutdown::Write).unwrap();
+        pool.release(&addr, scope.clone(), old);
+        let ping = WireMessage::ping();
+        let (prefix, body) = ping.payload_parts();
+        let (_fresh, reused, _) = pool.send_request(&addr, &scope, &prefix, body).unwrap();
+        assert!(!reused);
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        let (mut peer, _) = listener.accept().unwrap();
+        assert!(matches!(
+            read_frame(&mut peer).unwrap(),
+            WireMessage::Ping { .. }
+        ));
+    }
+
+    #[test]
     fn checkout_reuses_live_socket_and_discards_clean_eof() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -3005,8 +3062,8 @@ mod tests {
     }
 
     #[test]
-    fn idle_pool_retains_four_sockets_per_peer_across_256_peers() {
-        const PEERS: usize = 256;
+    fn idle_pool_retains_four_sockets_per_peer_across_64_peers() {
+        const PEERS: usize = 64;
         let now = Instant::now();
         let scope = ConnectionScope::default;
         let mut idle: Vec<IdleEntry<usize>> = Vec::new();
@@ -3022,15 +3079,15 @@ mod tests {
                 ));
             }
         }
-        // Rotating through every peer keeps all 1024 sockets without FIFO eviction.
+        // Rotating through every peer keeps all 256 sockets without FIFO eviction.
         assert_eq!(idle.len(), MAX_IDLE_CONNECTIONS);
         assert!(idle.iter().enumerate().all(|(i, entry)| entry.3 == i));
         for peer in 0..PEERS {
             let addr = format!("w{peer}:7000");
             assert_eq!(idle.iter().filter(|entry| entry.0 == addr).count(), 4);
         }
-        // Only the next socket past the global cap evicts the oldest entry.
-        assert!(retain_idle(&mut idle, "w0:7000", scope(), now, usize::MAX));
+        // A new endpoint evicts the oldest socket at the global cap.
+        assert!(retain_idle(&mut idle, "new:7000", scope(), now, usize::MAX));
         assert_eq!(idle.len(), MAX_IDLE_CONNECTIONS);
         assert_eq!(idle[0].3, 1);
         assert_eq!(idle.last().map(|entry| entry.3), Some(usize::MAX));
@@ -3063,7 +3120,7 @@ mod tests {
             start,
             100
         ));
-        assert_eq!(idle.len(), MAX_IDLE_PER_PEER + 1);
+        assert_eq!(idle.len(), MAX_IDLE_PER_PEER);
         let later = start + IDLE_CONNECTION_TTL + Duration::from_millis(1);
         assert!(retain_idle(
             &mut idle,

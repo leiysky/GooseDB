@@ -19,6 +19,8 @@ use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::Weak;
 
 use goose_ir::ErrorCode;
 use parking_lot::Mutex;
@@ -30,7 +32,9 @@ use crate::distributed::protocol::BucketStat;
 use crate::distributed::protocol::ChunkRun;
 use crate::distributed::protocol::IncomingExchangeSpec;
 use crate::distributed::protocol::WireMessage;
+use crate::distributed::transport::probe_worker;
 use crate::distributed::transport::send_rpc_typed;
+use crate::distributed::transport::spawn_rpc;
 use crate::distributed::DistributedError;
 
 struct Members {
@@ -103,6 +107,7 @@ pub(super) struct StageRoster<'a> {
     pub(super) restart_required: AtomicBool,
     membership: Option<StageMembership<'a>>,
     members: Mutex<Members>,
+    health_check: Mutex<Weak<OnceLock<()>>>,
     fragments: Mutex<HashMap<u64, Arc<Mutex<Fragment>>>>,
 }
 
@@ -118,6 +123,7 @@ impl<'a> StageRoster<'a> {
                 affinity: HashMap::new(),
                 lost: HashSet::new(),
             }),
+            health_check: Mutex::default(),
             fragments: Mutex::default(),
         }
     }
@@ -267,18 +273,39 @@ impl<'a> StageRoster<'a> {
     }
 
     fn check_members(&self) {
-        let addrs = self.opened();
-        for addr in addrs {
-            if self.members.lock().lost.contains(&addr) {
-                continue;
+        let check = {
+            let mut current = self.health_check.lock();
+            current.upgrade().unwrap_or_else(|| {
+                let check = Arc::new(OnceLock::new());
+                *current = Arc::downgrade(&check);
+                check
+            })
+        };
+        check.get_or_init(|| {
+            let candidates = {
+                let members = self.members.lock();
+                members
+                    .opened
+                    .iter()
+                    .filter(|addr| !members.lost.contains(*addr))
+                    .map(|addr| (addr.clone(), members.instances.get(addr).copied()))
+                    .collect::<Vec<_>>()
+            };
+            for batch in candidates.chunks(64) {
+                std::thread::scope(|scope| {
+                    for (addr, instance) in batch {
+                        spawn_rpc(scope, || {
+                            if probe_worker(addr).is_err() {
+                                let mut members = self.members.lock();
+                                if members.instances.get(addr).copied() == *instance {
+                                    members.lost.insert(addr.clone());
+                                }
+                            }
+                        });
+                    }
+                });
             }
-            if !matches!(
-                send_rpc_typed(&addr, &WireMessage::ping()),
-                Ok(WireMessage::Pong { .. })
-            ) {
-                self.members.lock().lost.insert(addr);
-            }
-        }
+        });
     }
 
     pub(super) fn refresh_inputs(
@@ -579,6 +606,67 @@ mod tests {
     use super::StageRoster;
     use crate::distributed::cluster::WorkerNode;
     use crate::ExecutionConfig;
+
+    #[test]
+    fn health_check_contacts_every_member_before_waiting_for_replies() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use crate::distributed::protocol::WireMessage;
+        use crate::distributed::transport::read_frame;
+        use crate::distributed::transport::write_frame;
+
+        let sockets = [(); 3].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+        let addrs = sockets
+            .each_ref()
+            .map(|s| s.local_addr().unwrap().to_string());
+        let roster = StageRoster::new(&addrs, None);
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            for (index, socket) in sockets.into_iter().enumerate() {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let (mut conn, _) = socket.accept().unwrap();
+                    assert!(matches!(
+                        read_frame(&mut conn).unwrap(),
+                        WireMessage::Ping { .. }
+                    ));
+                    tx.send((index, conn)).unwrap();
+                });
+            }
+            scope.spawn(|| roster.check_members());
+            // Hold all replies until all three pings arrive. Closing the last
+            // connection represents a peer lost while the probe is in flight.
+            let replies: Vec<_> = (0..3)
+                .map(|_| rx.recv_timeout(Duration::from_secs(3)).unwrap())
+                .collect();
+            scope.spawn(|| roster.check_members());
+            let deadline = fastant::Instant::now() + Duration::from_secs(3);
+            while roster.health_check.lock().strong_count() != 2 {
+                assert!(
+                    fastant::Instant::now() < deadline,
+                    "second check did not join the first"
+                );
+                std::thread::yield_now();
+            }
+            for (index, mut conn) in replies {
+                if index < 2 {
+                    write_frame(
+                        &mut conn,
+                        &WireMessage::Pong {
+                            instance_id: 1,
+                            cpu_cores: 1,
+                            slot_capacity: 1,
+                            active_tasks: 0,
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        assert_eq!(roster.workers(1, None).unwrap(), addrs[..2]);
+    }
 
     #[test]
     fn frozen_interactive_roster_uses_registered_cache_ids_without_adding_workers() {

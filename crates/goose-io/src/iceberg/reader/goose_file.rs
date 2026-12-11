@@ -41,14 +41,11 @@ use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::ConstantVector;
 use goose_vector::CustomMorsel;
-use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
-use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use roaring::RoaringTreemap;
 
 use super::deletes::BoundEqualityDelete;
-use super::deletes::EqKeyValue;
 use super::deletes::EqualityDeleteSet;
 use super::evolution::build_goose_column_mapping;
 use super::evolution::planned_leaves;
@@ -820,29 +817,8 @@ fn adapt_goose_batch(
             .iter()
             .map(|&column| table_column(plan, batch, start, column, &mut columns))
             .collect::<exn::Result<Vec<_>, IoError>>()?;
-        let mut keep = MutableBitmap::with_capacity(rows);
-        let mut any_deleted = false;
-        let mut key = Vec::with_capacity(keys.len());
-        for r in 0..rows {
-            if sel.as_ref().is_some_and(|s| !s.is_selected(r)) {
-                keep.push(false);
-                continue;
-            }
-            key.clear();
-            key.extend(
-                keys.iter()
-                    .map(|v| EqKeyValue::from_scalar(&v.get_scalar(r))),
-            );
-            let deleted = delete.set.deleted_keys.contains(&key);
-            any_deleted |= deleted;
-            keep.push(!deleted);
-        }
-        if any_deleted {
-            let next = SelectivityVector::from_bitmap(keep.freeze());
-            if next.active_count() == 0 {
-                return Ok(None);
-            }
-            sel = Some(next);
+        if !delete.filter(&keys, rows, &mut sel) {
+            return Ok(None);
         }
     }
 
