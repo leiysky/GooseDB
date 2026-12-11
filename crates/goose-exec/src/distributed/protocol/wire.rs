@@ -568,19 +568,6 @@ pub enum WireMessage {
         worker: String,
         bytes: u64,
     },
-    ClaimScanTail {
-        job_id: u64,
-        stage_id: u64,
-        scan_id: u32,
-        attempt: u64,
-        shard: u32,
-        tail_total: u32,
-        max_claim: u32,
-        committed_replay: bool,
-    },
-    ScanTailClaimed {
-        indices: Vec<u32>,
-    },
     ShuffleProfile {
         instance_id: u64,
         active_tasks: u32,
@@ -1517,8 +1504,6 @@ impl WireMessage {
     pub(crate) const COMMITTED_CHUNK_TAG: u8 = 60;
     const READ_COMMITTED_CHUNKS_TAG: u8 = 83;
     pub(crate) const COMMITTED_CHUNKS_TAG: u8 = 84;
-    const CLAIM_SCAN_TAIL_TAG: u8 = 85;
-    const SCAN_TAIL_CLAIMED_TAG: u8 = 86;
     const PREPARE_PIPELINE_STAGE_TAG: u8 = 61;
     const PIPELINE_BUSY_TAG: u8 = 62;
     const CHARGE_SCAN_BYTES_TAG: u8 = 64;
@@ -1712,30 +1697,6 @@ impl WireMessage {
                 w.u64(*job_id);
                 w.str(worker);
                 w.u64(*bytes);
-            }
-            WireMessage::ClaimScanTail {
-                job_id,
-                stage_id,
-                scan_id,
-                attempt,
-                shard,
-                tail_total,
-                max_claim,
-                committed_replay,
-            } => {
-                w.u8(Self::CLAIM_SCAN_TAIL_TAG);
-                w.u64(*job_id);
-                w.u64(*stage_id);
-                w.u32(*scan_id);
-                w.u64(*attempt);
-                w.u32(*shard);
-                w.u32(*tail_total);
-                w.u32(*max_claim);
-                w.bool(*committed_replay);
-            }
-            WireMessage::ScanTailClaimed { indices } => {
-                w.u8(Self::SCAN_TAIL_CLAIMED_TAG);
-                w.write_slice(indices, |w, idx| w.u32(*idx));
             }
             WireMessage::ShuffleProfile {
                 instance_id,
@@ -2255,24 +2216,6 @@ impl WireMessage {
                 worker: r.str()?,
                 bytes: r.u64()?,
             }),
-            Self::CLAIM_SCAN_TAIL_TAG => Ok(WireMessage::ClaimScanTail {
-                job_id: r.u64()?,
-                stage_id: r.u64()?,
-                scan_id: r.u32()?,
-                attempt: r.u64()?,
-                shard: r.u32()?,
-                tail_total: r.u32()?,
-                max_claim: r.u32()?,
-                committed_replay: r.bool()?,
-            }),
-            Self::SCAN_TAIL_CLAIMED_TAG => {
-                let count = r.collection_len_of(size_of::<u32>())?;
-                let mut indices = Vec::with_capacity(r.initial_capacity::<u32>(count));
-                for _ in 0..count {
-                    indices.push(r.u32()?);
-                }
-                Ok(WireMessage::ScanTailClaimed { indices })
-            }
             Self::STAGE_RESULT_TAG => Ok(WireMessage::StageResult {
                 batches_bytes: r.bytes()?,
                 profile: decode_profile_node(&mut r)?,

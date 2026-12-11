@@ -1458,9 +1458,7 @@ fn send_rpc_typed_timed_in_pool(
         FRAME_TIMEOUT
     };
     let credit_scope = match msg {
-        WireMessage::ChargeScanBytes { job_id, .. } | WireMessage::ClaimScanTail { job_id, .. } => {
-            Some(*job_id)
-        }
+        WireMessage::ChargeScanBytes { job_id, .. } => Some(*job_id),
         _ => None,
     };
     let result = send_scoped_rpc_typed_timed(addr, msg, timeout, credit_scope, receive_pool);

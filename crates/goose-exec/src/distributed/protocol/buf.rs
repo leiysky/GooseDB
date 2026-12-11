@@ -102,18 +102,11 @@ impl BufWriter {
             self.u8(0);
             return;
         };
-        let base_tag = 1 + u8::from(policy.all_loopback) + 2 * u8::from(policy.replay_off_owner);
-        self.u8(base_tag + 4 * u8::from(policy.scan_tail.is_some()));
+        self.u8(1 + u8::from(policy.all_loopback) + 2 * u8::from(policy.replay_off_owner));
         self.u32(policy.base_morsel_size as u32);
         self.u64(policy.target_morsel_bytes as u64);
         self.u32(policy.target_drivers as u32);
         self.write_slice(&policy.worker_ring, |w, id| w.u64(*id));
-        if let Some((addr, instance, attempt, committed_replay)) = &policy.scan_tail {
-            self.str(addr);
-            self.u64(*instance);
-            self.u64(*attempt);
-            self.bool(*committed_replay);
-        }
     }
 
     pub fn opt_u32(&mut self, v: Option<u32>) {
@@ -316,33 +309,19 @@ impl<'a> BufReader<'a> {
     ) -> exn::Result<Option<StageSplitPolicy>, DistributedError> {
         match self.u8()? {
             0 => Ok(None),
-            tag @ 1..=8 => {
-                let has_tail = tag > 4;
-                let base = if has_tail { tag - 4 } else { tag };
-                Ok(Some(StageSplitPolicy {
-                    all_loopback: matches!(base, 2 | 4),
-                    replay_off_owner: base >= 3,
-                    base_morsel_size: self.u32()? as usize,
-                    target_morsel_bytes: usize::try_from(self.u64()?).map_err(|_| {
-                        DistributedError::data_corruption("Split byte budget exceeds address space")
-                    })?,
-                    target_drivers: self.u32()? as usize,
-                    worker_ring: (0..self.collection_len_of(size_of::<u64>())?)
-                        .map(|_| self.u64())
-                        .collect::<exn::Result<Vec<_>, _>>()?
-                        .into(),
-                    scan_tail: if has_tail {
-                        Some((
-                            std::sync::Arc::from(self.str()?),
-                            self.u64()?,
-                            self.u64()?,
-                            self.bool()?,
-                        ))
-                    } else {
-                        None
-                    },
-                }))
-            }
+            tag @ 1..=4 => Ok(Some(StageSplitPolicy {
+                all_loopback: matches!(tag, 2 | 4),
+                replay_off_owner: tag >= 3,
+                base_morsel_size: self.u32()? as usize,
+                target_morsel_bytes: usize::try_from(self.u64()?).map_err(|_| {
+                    DistributedError::data_corruption("Split byte budget exceeds address space")
+                })?,
+                target_drivers: self.u32()? as usize,
+                worker_ring: (0..self.collection_len_of(size_of::<u64>())?)
+                    .map(|_| self.u64())
+                    .collect::<exn::Result<Vec<_>, _>>()?
+                    .into(),
+            })),
             _ => Err(exn::Exn::new(DistributedError::data_corruption(
                 "Invalid split policy tag",
             ))),

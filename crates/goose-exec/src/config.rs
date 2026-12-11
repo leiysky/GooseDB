@@ -59,9 +59,6 @@ pub struct StageSplitPolicy {
     pub base_morsel_size: usize,
     pub target_morsel_bytes: usize,
     pub target_drivers: usize,
-    /// Optional coordinator `(addr, instance, attempt, committed_replay)` endpoint for claiming
-    /// the `5%` Winsorized dynamic scan tail across stage workers.
-    pub scan_tail: Option<(std::sync::Arc<str>, u64, u64, bool)>,
 }
 
 /// Coordinator events emitted only at distributed execution and fragment boundaries.
@@ -257,7 +254,6 @@ impl ExecutionConfig {
                 .max(1)
                 .saturating_mul(self.num_drivers.max(1))
                 .min(u32::MAX as usize),
-            scan_tail: None,
         }
     }
 

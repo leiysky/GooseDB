@@ -286,7 +286,6 @@ pub(super) fn build_scan_source(
         name.push_str(&format!(" [runtime filters: {routed}]"));
     }
     let rf_meta = RfMeta::applied(&runtime_filters);
-    let mut tail_planned_bytes = Some(0_u64);
     if let Some((shard, width)) = ctx.worker_shard {
         let ScanMorsels::Fixed(fixed) = &mut morsels else {
             unreachable!("Distributed scans plan indexed morsels");
@@ -345,42 +344,7 @@ pub(super) fn build_scan_source(
             )?;
         }
         if let Some(placements) = placements {
-            let scan_id = ctx
-                .scan_tail_claimer
-                .as_ref()
-                .and_then(|rt| rt.claim_scan_id(std::ptr::from_ref(spec) as usize));
-            let can_use_tail = scan_id.is_some()
-                && !shared_cache
-                && shared_count == runtime_filters.len()
-                && projection == shared_projection
-                && spec.limit.is_none()
-                && !steps.iter().any(|s| matches!(s, StreamStep::Limit { .. }))
-                && !spec
-                    .schema
-                    .fields
-                    .iter()
-                    .any(|f| f.data_type == goose_ir::DataType::Variant);
-            let tail_groups =
-                placements.retain_with_tail(fixed, ring, shard, shared_cache, can_use_tail)?;
-            if !tail_groups.is_empty() {
-                for (ord, group) in tail_groups.iter().enumerate() {
-                    if ord % width == shard {
-                        tail_planned_bytes = tail_planned_bytes.and_then(|acc| {
-                            group.iter().try_fold(acc, |sum, range| {
-                                sum.checked_add(range.planned_scan_bytes()?)
-                            })
-                        });
-                    }
-                }
-                if let (Some(rt), Some(scan_id)) = (&ctx.scan_tail_claimer, scan_id) {
-                    rt.register_pool(
-                        Arc::as_ptr(&metrics) as usize,
-                        scan_id,
-                        tail_groups,
-                        Arc::clone(ts),
-                    );
-                }
-            }
+            placements.retain(fixed, ring, shard, shared_cache)?;
         } else if width > 1 {
             let mut index = 0;
             fixed.retain(|_| {
@@ -416,13 +380,9 @@ pub(super) fn build_scan_source(
             std::ptr::from_ref(spec) as usize,
             &ctx.config.scan_byte_budget,
             || match &morsels {
-                ScanMorsels::Fixed(fixed) => fixed
-                    .iter()
-                    .try_fold(0_u64, |sum, range| {
-                        sum.checked_add(range.planned_scan_bytes()?)
-                    })
-                    .zip(tail_planned_bytes)
-                    .and_then(|(a, b)| a.checked_add(b)),
+                ScanMorsels::Fixed(fixed) => fixed.iter().try_fold(0_u64, |sum, range| {
+                    sum.checked_add(range.planned_scan_bytes()?)
+                }),
                 ScanMorsels::Deferred(_) => None,
             },
         )
