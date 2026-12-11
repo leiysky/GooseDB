@@ -648,6 +648,38 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "known bug: REST table listing stops after the first page"]
+    async fn list_tables_visits_both_pages() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = IcebergRestClient::new(format!("http://{}", listener.local_addr().unwrap()))
+            .with_prefix("catalog");
+        let server = tokio::spawn(async move {
+            for (suffix, body) in [
+                (
+                    "",
+                    r#"{"identifiers":[{"namespace":["sales"],"name":"a"}],"next-page-token":"b"}"#,
+                ),
+                (
+                    "?pageToken=b",
+                    r#"{"identifiers":[{"namespace":["sales"],"name":"b"}]}"#,
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_headers(&mut socket).await;
+                assert!(request
+                    .starts_with(&format!("GET /v1/catalog/namespaces/sales/tables{suffix} ")));
+                send_json(&mut socket, body).await;
+            }
+        });
+        let tables = client.list_tables("sales").await.unwrap();
+        assert_eq!(
+            tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn catalog_request_reads_current_token_file() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let path = std::env::temp_dir().join(crate::new_run_id());

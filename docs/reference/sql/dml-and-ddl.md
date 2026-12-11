@@ -81,7 +81,9 @@ OPTIMIZE TABLE './warehouse/events' (ALL, TARGET_FILE_SIZE_MB 128, SORT_BY (even
 | `target_file_size_mb` / `min_file_size_mb` | — | Size thresholds (MiB) |
 | `profile` | `balanced` | `fast_query`, `balanced`, or `compact_archive` |
 | `sort_by` | none | Sort columns (`(c1, c2)` or `'c1,c2'`) |
-| `retain_last` / `older_than_secs` | `5` / none | Snapshot and orphan retention |
+| `retain_last` / `older_than_secs` | `5` / none | Snapshot and orphan retention. Remote orphan cleanup defaults to 24 hours and enforces a minimum of one hour. |
+
+Named Iceberg directory and REST catalog tables require catalog-aware maintenance. GooseDB rejects `OPTIMIZE` on those names.
 
 ## Catalog Introspection
 
