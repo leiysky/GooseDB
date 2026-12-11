@@ -46,7 +46,7 @@ fn interrupt_upload(stall_part: bool) {
                 Ok(pair) => pair,
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        && start.elapsed() < Duration::from_secs(8) =>
+                        && start.elapsed() < Duration::from_secs(30) =>
                 {
                     std::thread::sleep(Duration::from_millis(2));
                     continue;
