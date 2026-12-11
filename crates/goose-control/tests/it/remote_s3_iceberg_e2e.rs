@@ -597,6 +597,57 @@ async fn check_isolated_remote_cache() {
     .unwrap();
     assert_eq!(pq_resp2.rows, vec![vec![json!(4), json!(84)]]);
 
+    // 8b. Multi-file distributed remote scan (>= 40 files => 5% Winsorized dynamic tail stealing
+    //     over `ClaimScanTail` RPCs, plus parallel `UNION ALL` multi-scan ordinal determinism).
+    {
+        let mut objs = s3_state.objects.write().unwrap();
+        for i in 0..40 {
+            objs.insert(
+                format!("{prefix}/tail_prefix/part-{i:03}.parquet"),
+                pq_bytes.clone(),
+            );
+        }
+    }
+    let tail_prefix_uri = format!("s3://{TEST_BUCKET}/{prefix}/tail_prefix");
+    let ctrl_tail = control.clone();
+    let creds_for_tail = direct_creds.clone();
+    let tail_resp = spawn_with_test_context(move || {
+        ctrl_tail
+            .catalog
+            .register_parquet_locations("tail_prefix", vec![tail_prefix_uri], creds_for_tail)
+            .unwrap();
+        let single = ctrl_tail
+            .execute_sql("SELECT COUNT(*), SUM(val) FROM tail_prefix", Some(10))
+            .unwrap();
+        let grouped = ctrl_tail
+            .execute_sql(
+                "SELECT k, COUNT(*), SUM(val) FROM tail_prefix GROUP BY k ORDER BY k",
+                Some(10),
+            )
+            .unwrap();
+        let both = ctrl_tail
+            .execute_sql(
+                "SELECT COUNT(*), SUM(val) FROM (SELECT val FROM tail_prefix UNION ALL SELECT val FROM raw_prefix)",
+                Some(10),
+            )
+            .unwrap();
+        (single, grouped, both)
+    })
+    .await
+    .unwrap();
+    assert_eq!(tail_resp.0.routing_mode, RoutingMode::DistributedCluster);
+    assert_eq!(tail_resp.0.rows, vec![vec![json!(80), json!(1680)]]);
+    assert_eq!(tail_resp.1.routing_mode, RoutingMode::DistributedCluster);
+    assert_eq!(
+        tail_resp.1.rows,
+        vec![
+            vec![json!(1), json!(40), json!(1600)],
+            vec![json!(2), json!(40), json!(80)]
+        ]
+    );
+    assert_eq!(tail_resp.2.routing_mode, RoutingMode::DistributedCluster);
+    assert_eq!(tail_resp.2.rows, vec![vec![json!(84), json!(1764)]]);
+
     // 9. Remote Sink (`INSERT INTO`) and Compaction guards must reject cleanly without touching
     //    cwd.
     let ctrl_guard = control.clone();

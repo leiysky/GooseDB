@@ -63,6 +63,7 @@ log = { workspace = true }
 lz4_flex = "0.14"
 opendal = { workspace = true, features = [
   "layers-retry",
+  "layers-tail-cut",
   "layers-timeout",
   "services-azblob",
   "services-fs",

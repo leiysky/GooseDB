@@ -25,6 +25,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use goose_ir::ErrorCode;
 use opendal::layers::RetryLayer;
+use opendal::layers::TailCutLayer;
 use opendal::layers::TimeoutLayer;
 use opendal::Execute;
 use opendal::Executor;
@@ -51,6 +52,25 @@ use crate::object_store::ByteRange;
 use crate::object_store::ObjectReadMetadata;
 use crate::object_store::ObjectStore;
 use crate::object_store::ObjectStoreMetrics;
+
+fn build_default_tail_cut_layer() -> TailCutLayer {
+    build_tail_cut_layer(128, Duration::from_millis(1500))
+}
+
+fn build_tail_cut_layer(min_samples: usize, min_deadline: Duration) -> TailCutLayer {
+    // Size buckets in opendal-layer-tail-cut 0.59.5 span 16x (e.g. 1..16 MiB, 16..256 MiB, and
+    // unbounded for un-ranged reads). Using P99 * 2.0 with a 1.5s floor prevents bandwidth-bound
+    // 14..32 MiB range reads from ever hitting false-positive cancellations while still cutting
+    // multi-second stalled sockets 10x faster than the 15s DEFAULT_IO_TIMEOUT.
+    TailCutLayer::builder()
+        .percentile(99)
+        .safety_factor(2.0)
+        .min_samples(min_samples)
+        .min_deadline(min_deadline)
+        .max_deadline(DEFAULT_IO_TIMEOUT)
+        .window(Duration::from_secs(60))
+        .build()
+}
 
 pub(crate) fn is_oss_endpoint(endpoint: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(endpoint) else {
@@ -361,7 +381,7 @@ pub struct OpenDalObjectStore {
     root_uri: Option<String>,
     credentials: StorageCredentials,
     client: Client,
-    operators: Arc<Mutex<HashMap<OperatorCacheKey, Operator>>>,
+    operators: Arc<Mutex<HashMap<OperatorCacheKey, (Operator, Operator)>>>,
     metrics: Arc<ObjectStoreMetrics>,
     wire_reads: Arc<crate::object_store::WireReads>,
 }
@@ -481,35 +501,52 @@ impl OpenDalObjectStore {
         )
         .await
     }
-    fn wrap_operator(op: Operator, client: &Client, local: bool) -> Operator {
+    fn retry_layer() -> RetryLayer {
+        RetryLayer::new()
+            .with_jitter()
+            .with_min_delay(Duration::from_millis(100))
+            .with_max_delay(Duration::from_secs(5))
+            .with_max_times(3)
+    }
+
+    fn wrap_operators(op: Operator, client: &Client, local: bool) -> (Operator, Operator) {
+        Self::wrap_operators_with_tail_cut(op, client, local, build_default_tail_cut_layer())
+    }
+
+    fn wrap_operators_with_tail_cut(
+        op: Operator,
+        client: &Client,
+        local: bool,
+        tail_cut: TailCutLayer,
+    ) -> (Operator, Operator) {
         let context = OperationContext::default()
             .with_http_transport(HttpTransporter::new(ReqwestTransport::new(client.clone())))
             .with_executor(Executor::with(GooseOpendalExecutor));
-        let op = op.with_context(context);
-        let op = if local {
-            op.layer(
-                TimeoutLayer::new()
-                    .with_timeout(DEFAULT_OP_TIMEOUT)
-                    .with_io_timeout(DEFAULT_IO_TIMEOUT),
-            )
-        } else {
-            op
-        };
-        op.layer(
-            RetryLayer::new()
-                .with_jitter()
-                .with_min_delay(Duration::from_millis(100))
-                .with_max_delay(Duration::from_secs(5))
-                .with_max_times(3),
-        )
+        let base = op.with_context(context);
+        if local {
+            let local_op = base
+                .layer(
+                    TimeoutLayer::new()
+                        .with_timeout(DEFAULT_OP_TIMEOUT)
+                        .with_io_timeout(DEFAULT_IO_TIMEOUT),
+                )
+                .layer(Self::retry_layer());
+            return (local_op.clone(), local_op);
+        }
+        // Keep one TailCutLayer per cached (scheme, credential) operator so distinct endpoints or
+        // tenants never cross-contaminate latency histograms, and keep writes on the retry-only
+        // operator so fast buffered multipart write() calls cannot cut a slower close() commit.
+        let read_op = base.clone().layer(tail_cut).layer(Self::retry_layer());
+        let write_op = base.layer(Self::retry_layer());
+        (read_op, write_op)
     }
 
-    fn build_operator(
+    fn build_operators(
         &self,
         scheme: &ParsedScheme,
         grant: Option<&ScopedGrant>,
         raw_key: &str,
-    ) -> exn::Result<Operator, IoError> {
+    ) -> exn::Result<(Operator, Operator), IoError> {
         let endpoint_policy = grant
             .map(ScopedGrant::endpoint_policy)
             .unwrap_or(self.credentials.location_policy().http);
@@ -662,7 +699,7 @@ impl OpenDalObjectStore {
         } else {
             crate::IoGlobalContext::current().http_client(endpoint_policy, false)
         };
-        Ok(Self::wrap_operator(
+        Ok(Self::wrap_operators(
             op,
             &client,
             matches!(scheme, ParsedScheme::Fs),
@@ -676,7 +713,7 @@ impl OpenDalObjectStore {
         // expired or out-of-prefix locations whenever scoped credentials are configured,
         // eliminating both confused-deputy fallback and clock TOCTOU.
         let resolved_cred = self.credentials.lookup_enclosing(key)?;
-        self.resolve_target_with_cred(key, parsed, resolved_cred.as_deref())
+        self.resolve_target_with_cred(key, parsed, resolved_cred.as_deref(), false)
     }
 
     async fn resolve_target_async(&self, key: &str) -> exn::Result<ResolvedTarget, IoError> {
@@ -686,7 +723,14 @@ impl OpenDalObjectStore {
         // expired or out-of-prefix locations whenever scoped credentials are configured,
         // eliminating both confused-deputy fallback and clock TOCTOU.
         let resolved_cred = self.credentials.lookup_enclosing_async(key).await?;
-        self.resolve_target_with_cred(key, parsed, resolved_cred.as_deref())
+        self.resolve_target_with_cred(key, parsed, resolved_cred.as_deref(), false)
+    }
+
+    async fn resolve_write_target_async(&self, key: &str) -> exn::Result<ResolvedTarget, IoError> {
+        self.credentials.location_policy().check_read_path(key)?;
+        let parsed = parse_location(key)?;
+        let resolved_cred = self.credentials.lookup_enclosing_async(key).await?;
+        self.resolve_target_with_cred(key, parsed, resolved_cred.as_deref(), true)
     }
 
     fn resolve_target_with_cred(
@@ -694,6 +738,7 @@ impl OpenDalObjectStore {
         key: &str,
         parsed: ParsedLocation,
         resolved_cred: Option<&(ScopedGrant, Option<i64>)>,
+        for_write: bool,
     ) -> exn::Result<ResolvedTarget, IoError> {
         if let ParsedScheme::HttpDirect { url } = parsed.scheme {
             return Ok(ResolvedTarget::HttpDirect(url));
@@ -714,17 +759,19 @@ impl OpenDalObjectStore {
             let guard = self.operators.lock();
             guard.get(&cache_key).cloned()
         };
-        if let Some(op) = cached {
+        if let Some((read_op, write_op)) = cached {
+            let op = if for_write { write_op } else { read_op };
             return Ok(self.scoped_target(op, parsed, expiry));
         }
-        let op = self.build_operator(&parsed.scheme, grant, key)?;
+        let pair = self.build_operators(&parsed.scheme, grant, key)?;
         let mut guard = self.operators.lock();
         if guard.len() >= MAX_CACHED_OPERATORS && !guard.contains_key(&cache_key) {
             guard.clear();
         }
-        let entry = guard.entry(cache_key).or_insert(op).clone();
+        let (read_op, write_op) = guard.entry(cache_key).or_insert(pair).clone();
         drop(guard);
-        Ok(self.scoped_target(entry, parsed, expiry))
+        let op = if for_write { write_op } else { read_op };
+        Ok(self.scoped_target(op, parsed, expiry))
     }
 
     fn scoped_target(
@@ -850,6 +897,17 @@ impl OpenDalObjectStore {
         http_direct_err: impl FnOnce() -> String,
     ) -> exn::Result<(Operator, ParsedLocation), IoError> {
         match self.resolve_target_async(key).await? {
+            ResolvedTarget::OpenDal(op, parsed, _) => Ok((op, parsed)),
+            ResolvedTarget::HttpDirect(_) => exn::bail!(IoError::invalid_sql(http_direct_err())),
+        }
+    }
+
+    async fn open_dal_write_target_async(
+        &self,
+        key: &str,
+        http_direct_err: impl FnOnce() -> String,
+    ) -> exn::Result<(Operator, ParsedLocation), IoError> {
+        match self.resolve_write_target_async(key).await? {
             ResolvedTarget::OpenDal(op, parsed, _) => Ok((op, parsed)),
             ResolvedTarget::HttpDirect(_) => exn::bail!(IoError::invalid_sql(http_direct_err())),
         }
@@ -1121,7 +1179,9 @@ impl OpenDalObjectStore {
     ) -> exn::Result<opendal::Writer, IoError> {
         self.credentials.location_policy().check_write_path(key)?;
         let (op, parsed) = self
-            .open_dal_target_async(key, || "Cannot write shuffle to a query-bearing URL".into())
+            .open_dal_write_target_async(key, || {
+                "Cannot write shuffle to a query-bearing URL".into()
+            })
             .await?;
         before_deadline(io_deadline(), async {
             op.writer_with(&parsed.rel_key)
@@ -1253,7 +1313,7 @@ impl OpenDalObjectStore {
         before_deadline(io_deadline(), async {
             let _transfer = self.admit_file(key, bytes.len() as u64).await?;
             let (op, parsed) = self
-                .open_dal_target_async(key, || {
+                .open_dal_write_target_async(key, || {
                     format!(
                         "Cannot write to query-bearing HTTP URL '{}'",
                         redact_uri(key)
@@ -1284,7 +1344,7 @@ impl OpenDalObjectStore {
             let bytes = bytes.into();
             let _transfer = self.admit_file(key, bytes.len() as u64).await?;
             let (op, parsed) = self
-                .open_dal_target_async(key, || {
+                .open_dal_write_target_async(key, || {
                     format!(
                         "Cannot conditionally write to query-bearing HTTP URL '{}'",
                         redact_uri(key)
@@ -1379,7 +1439,7 @@ impl OpenDalObjectStore {
     ) -> exn::Result<(), IoError> {
         self.credentials.location_policy().check_write_path(key)?;
         let _invalidate = InvalidateCacheLease::Object(key);
-        let (op, parsed) = self.conditional_target_async(key).await?;
+        let (op, parsed) = self.conditional_write_target_async(key).await?;
         before_deadline(io_deadline(), async {
             let _transfer = self.admit_file(key, data.len() as u64).await?;
             op.write_with(&parsed.rel_key, data)
@@ -1401,6 +1461,16 @@ impl OpenDalObjectStore {
         .await
     }
 
+    async fn conditional_write_target_async(
+        &self,
+        key: &str,
+    ) -> exn::Result<(Operator, ParsedLocation), IoError> {
+        self.open_dal_write_target_async(key, || {
+            "Goose object writes require a writable object store URL".to_owned()
+        })
+        .await
+    }
+
     /// Deletes a single object at `key`.
     ///
     /// Enforces scoped/unexpired credentials via `resolve_target` and rejects query-bearing
@@ -1411,7 +1481,7 @@ impl OpenDalObjectStore {
         before_deadline(io_deadline(), async {
             let _transfer = self.admit_file(key, 0).await?;
             let (op, parsed) = self
-                .open_dal_target_async(key, || {
+                .open_dal_write_target_async(key, || {
                     format!("Cannot delete query-bearing HTTP URL '{}'", redact_uri(key))
                 })
                 .await?;
@@ -1432,7 +1502,7 @@ impl OpenDalObjectStore {
             return Ok(());
         }
         let (op, parent) = self
-            .open_dal_target_async(prefix, || "Invalid shuffle prefix".into())
+            .open_dal_write_target_async(prefix, || "Invalid shuffle prefix".into())
             .await?;
         let fingerprint = self
             .credentials

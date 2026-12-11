@@ -217,9 +217,11 @@ const LINK_RTT_SEED_COMPRESS_NS: u64 = 1_500_000;
 /// Minimum established keep-alive small RPCs required before the portable fallback confirms a
 /// cold-start RTT seed (minimum across all samples filters user-space scheduling jitter).
 const MIN_ESTABLISHED_RTT_SAMPLES: u32 = 3;
-/// Effective wire throughput below which LZ4 wire compression turns on (~1.92 Gbps).
+/// Effective wire throughput below which LZ4 wire compression turns on for a 2-core baseline
+/// worker (~1.92 Gbps, or 120 MB/s per worker CPU core).
 const LZ4_ENABLE_BELOW_BPS: u64 = 240_000_000;
-/// Effective wire throughput at or above which LZ4 wire compression turns off (~2.56 Gbps).
+/// Effective wire throughput at or above which LZ4 wire compression turns off for a 2-core
+/// baseline worker (~2.56 Gbps, or 160 MB/s per worker CPU core).
 const LZ4_DISABLE_ABOVE_BPS: u64 = 320_000_000;
 /// Upper bound on distinct peer addresses tracked per worker process.
 const MAX_TRACKED_PEERS: usize = 1024;
@@ -429,6 +431,22 @@ pub(super) struct RemoteReads(Mutex<ReadState>);
 impl Default for RemoteReads {
     fn default() -> Self {
         Self(Mutex::new(ReadState::default()))
+    }
+}
+
+impl RemoteReads {
+    /// Scales the 2-core baseline LZ4 break-even thresholds linearly with the worker's persistent
+    /// CPU core pool (up to 16 cores) so multi-core workers capped by mid-tier host network limits
+    /// compress once aggregate NIC throughput falls below their parallel LZ4 encode capacity,
+    /// while high-bandwidth links remain uncompressed.
+    pub(super) fn for_cores(cores: usize) -> Self {
+        let scale = cores.clamp(2, 16) as u64;
+        let state = ReadState {
+            enable_below_bps: (LZ4_ENABLE_BELOW_BPS / 2).saturating_mul(scale),
+            disable_above_bps: (LZ4_DISABLE_ABOVE_BPS / 2).saturating_mul(scale),
+            ..ReadState::default()
+        };
+        Self(Mutex::new(state))
     }
 }
 
@@ -4124,6 +4142,53 @@ mod replay_tests {
         for i in 5..=8 {
             assert!(four_slow.should_compress_peer(&format!("10.0.2.{i}:9001")));
         }
+    }
+
+    #[test]
+    fn remote_reads_core_scaled_thresholds_compress_8c_nic_cap_but_skip_high_bw_nic() {
+        // 1. 8-core worker in a 16-node all-to-all (15 remote peers) capped at ~780 MB/s (6.25 Gbps
+        //    baseline host NIC): each peer observes ~52 MB/s (2 MiB over 40.3 ms). With 2-core
+        //    thresholds (incast min 560 MB/s, disable 320 MB/s), 780 MB/s would falsely keep LZ4
+        //    OFF; with 8-core scaling (enable 960 MB/s, incast min 2,240 MB/s), all 15 peers turn
+        //    LZ4 ON.
+        let capped_8c = RemoteReads::for_cores(8);
+        let peers: Vec<String> = (1..=15).map(|i| format!("10.77.4.{i}:9001")).collect();
+        for (i, p) in peers.iter().enumerate() {
+            capped_8c.record_outbound_feedback_at(
+                p,
+                PeerLinkFeedback {
+                    min_rtt_ns: 450_000,
+                    wire_bytes: 2 * 1024 * 1024,
+                    xfer_ns: 40_300_000,
+                    age_ns: 0,
+                    consumer_incast_bps: 0,
+                },
+                500_000_000 + (i as i128) * 200_000,
+            );
+        }
+        for p in &peers {
+            assert!(
+                capped_8c.should_compress_peer(p),
+                "8-core node throttled at ~780 MB/s aggregate NIC bandwidth must enable LZ4 for {p}"
+            );
+        }
+
+        // 2. 8-core high-bandwidth node (~4.5 GB/s / 36 Gbps): 2 MiB over 460 us (~4.55 GB/s >=
+        //    1,280 MB/s) stays uncompressed.
+        let high_bw_8c = RemoteReads::for_cores(8);
+        let fast_peer = "10.77.8.2:9001";
+        high_bw_8c.record_outbound_feedback_at(
+            fast_peer,
+            PeerLinkFeedback {
+                min_rtt_ns: 350_000,
+                wire_bytes: 2 * 1024 * 1024,
+                xfer_ns: 460_000,
+                age_ns: 0,
+                consumer_incast_bps: 0,
+            },
+            100_000_000,
+        );
+        assert!(!high_bw_8c.should_compress_peer(fast_peer));
     }
 
     #[test]

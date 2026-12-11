@@ -1023,6 +1023,8 @@ impl Coordinator {
                 let credit_server = if goose_vector::ScanByteBudget::current()
                     .remaining()
                     .is_some()
+                    || worker_addrs.len() > 1
+                    || membership.is_some()
                 {
                     self.register_credit_job(job_id, worker_addrs)?
                 } else {
@@ -1726,6 +1728,14 @@ impl Coordinator {
             split_policy.worker_ring = env
                 .roster
                 .affinity_ring(&env.worker_addrs[..active_workers]);
+            split_policy.scan_tail = env.credit_job.map(|cj| {
+                (
+                    Arc::from(cj.server.endpoint.addr.as_str()),
+                    cj.server.endpoint.instance,
+                    0,
+                    false,
+                )
+            });
         }
 
         let pool = env.stages.filter_state.lock().pool().cloned();

@@ -443,6 +443,12 @@ impl<'a> StageRoster<'a> {
             };
 
             let attempt = super::next_distributed_job_id();
+            if let Some(policy) = split_policy {
+                if let Some((_, _, tail_attempt, committed_replay)) = &mut policy.scan_tail {
+                    *tail_attempt = attempt;
+                    *committed_replay = replay;
+                }
+            }
             if let Some(out) = outgoing {
                 if let Some(store) = env.shuffle_store {
                     store.register_attempt(goose_vector::ShuffleSegmentId {

@@ -220,6 +220,7 @@ impl WorkerNode {
             .local_addr()
             .map_err(|e| DistributedError::transport(format!("local_addr error: {e}")))?;
         let shutdown = Arc::new(AtomicBool::new(false));
+        let cpu_workers = config.num_drivers.min(super::super::transport::host_cpus());
         let state = Arc::new(WorkerState {
             observer,
             retained: Arc::new(
@@ -232,10 +233,8 @@ impl WorkerNode {
                 config.num_drivers,
                 config.memory_limit_bytes,
             ))),
-            reads: Arc::default(),
-            cpu_pool: Arc::new(MorselThreadPool::for_worker(
-                config.num_drivers.min(super::super::transport::host_cpus()),
-            )),
+            reads: Arc::new(super::exchange_stream::RemoteReads::for_cores(cpu_workers)),
+            cpu_pool: Arc::new(MorselThreadPool::for_worker(cpu_workers)),
             instance_id: super::next_distributed_job_id(),
             auth: auth.clone(),
             storage,
@@ -1078,6 +1077,43 @@ fn prepare_worker_stage_env(
     })
 }
 
+#[stacksafe::stacksafe]
+fn collect_tail_eligible_scans(
+    node: &PhysicalPlan,
+    blocked_above: bool,
+    subdivide: &mut bool,
+    ordinals: &mut HashMap<usize, u32>,
+    next_ord: &mut u32,
+) {
+    if matches!(node, PhysicalPlan::HashJoin { .. }) {
+        // One shard may spill or decline its local runtime filter while a
+        // peer prunes and reslices the same storage group.
+        *subdivide = false;
+    }
+    // Exclude scans under early-stopping LIMIT or single-key Partial HashAgg
+    // (`grouping::ranges::try_execute` bypasses `execute_morsel_scan`).
+    let blocked = blocked_above
+        || matches!(node, PhysicalPlan::Limit { .. })
+        || matches!(
+            node,
+            PhysicalPlan::HashAgg {
+                mode: crate::operators::hash_agg::HashAggMode::Partial,
+                group_exprs,
+                ..
+            } if group_exprs.len() == 1
+        );
+    if let PhysicalPlan::Scan { spec } = node {
+        let ord = *next_ord;
+        *next_ord = next_ord.saturating_add(1);
+        if !blocked {
+            ordinals.insert(std::ptr::from_ref(spec) as usize, ord);
+        }
+    }
+    node.for_each_child(|child| {
+        collect_tail_eligible_scans(child, blocked, subdivide, ordinals, next_ord);
+    });
+}
+
 fn execute_worker_stage(
     state: &WorkerState,
     mut message: WireMessage,
@@ -1146,6 +1182,7 @@ fn execute_worker_stage(
     };
     let (WireMessage::RunStage {
         job_id,
+        stage_id,
         worker_id,
         num_workers,
         mut plan,
@@ -1158,6 +1195,7 @@ fn execute_worker_stage(
     }
     | WireMessage::RunSinkStage {
         job_id,
+        stage_id,
         worker_id,
         num_workers,
         mut plan,
@@ -1199,15 +1237,55 @@ fn execute_worker_stage(
     ctx.spill_runtime = env.stage_spill.clone();
     ctx.worker_shard = Some((worker_id, num_workers));
     ctx.virtual_bucket_assignment = env.virtual_bucket_assignment.clone();
-    ctx.stage_split_policy = split_policy;
     ctx.stage_can_subdivide_scan_ranges = true;
-    plan.visit(&mut |node| {
-        if matches!(node, PhysicalPlan::HashJoin { .. }) {
-            // One shard may spill or decline its local runtime filter while a
-            // peer prunes and reslices the same storage group.
-            ctx.stage_can_subdivide_scan_ranges = false;
-        }
-    });
+    let mut scan_ordinals = HashMap::new();
+    let mut next_scan_ord = 0_u32;
+    collect_tail_eligible_scans(
+        &plan,
+        false,
+        &mut ctx.stage_can_subdivide_scan_ranges,
+        &mut scan_ordinals,
+        &mut next_scan_ord,
+    );
+    if let Some((addr, instance, attempt, committed_replay)) = split_policy
+        .as_ref()
+        .and_then(|p| p.scan_tail.as_ref())
+        .cloned()
+    {
+        let endpoint = crate::distributed::protocol::ScanCreditEndpoint {
+            addr: addr.to_string(),
+            instance,
+        };
+        let auth = state.auth.clone();
+        let shard = worker_id as u32;
+        ctx.scan_tail_claimer = Some(Arc::new(crate::engine::affinity::StageTailRuntime::new(
+            scan_ordinals,
+            Box::new(move |scan_id, tail_total, max_claim| {
+                let msg = WireMessage::ClaimScanTail {
+                    job_id,
+                    stage_id,
+                    scan_id,
+                    attempt,
+                    shard,
+                    tail_total,
+                    max_claim,
+                    committed_replay,
+                };
+                let _auth = RpcAuthScope::enter(auth.as_ref());
+                match send_scan_charge(&endpoint, &msg) {
+                    Ok(WireMessage::ScanTailClaimed { indices }) => Ok(indices),
+                    Ok(WireMessage::Error { code, message, .. }) => {
+                        Err(crate::ExecError::new(code, message).into())
+                    }
+                    Ok(_) => {
+                        Err(crate::ExecError::transport("Unexpected scan tail response").into())
+                    }
+                    Err(e) => Err(crate::ExecError::new(e.code, e.message.clone()).into()),
+                }
+            }),
+        )));
+    }
+    ctx.stage_split_policy = split_policy;
     ctx.exchange_stream_override = Some(env.stream_override.clone());
     let cleanup = if let Some((storage, run_id, creds)) = sink {
         let runtime = storage
