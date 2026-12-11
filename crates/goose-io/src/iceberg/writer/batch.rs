@@ -41,6 +41,7 @@ use super::snapshot::build_data_manifest_entry;
 use super::snapshot::compute_partition_summaries;
 use super::stats::compute_batch_bounds;
 use super::stats::compute_parquet_footer_stats;
+use super::stats::goose_file_stats;
 use super::IcebergCommitMode;
 use super::IcebergTableWriter;
 use super::PartitionConfig;
@@ -49,6 +50,8 @@ use super::POS_DELETE_FILE_PATH_FIELD_ID;
 use super::POS_DELETE_POS_FIELD_ID;
 use crate::child_uri;
 use crate::error::IoError;
+use crate::goose_db::GooseFragment;
+use crate::goose_db::GooseWriteOptions;
 use crate::iceberg::deletion_vector::write_puffin_deletion_vectors;
 use crate::iceberg::manifest::write_manifest_file_with_version;
 use crate::iceberg::manifest::write_manifest_list_with_meta;
@@ -56,8 +59,10 @@ use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::metadata::path_to_file_uri;
+use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::PartitionField;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::WRITE_FORMAT_DEFAULT;
 use crate::parquet_writer::write_parquet_file_with_field_ids;
 use crate::sink::ensure_directories;
 use crate::sink::lock_sink_target;
@@ -124,6 +129,35 @@ impl IcebergTableWriter {
         positional_deletes: &[(usize, Vec<u64>)],
         format_version: u8,
     ) -> exn::Result<(), IoError> {
+        Self::write_table_with_data_format(
+            table_dir,
+            schema,
+            batches,
+            partition,
+            max_row_group_size,
+            positional_deletes,
+            format_version,
+            IcebergDataFormat::Parquet,
+        )
+    }
+
+    /// Writes a local table whose data files use `data_format`, recorded as the table's
+    /// `write.format.default`. For `.goose` data files `max_row_group_size` is the stripe row
+    /// count, and each column stores its Iceberg field ID.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extends the versioned table writer with the data file format"
+    )]
+    pub fn write_table_with_data_format(
+        table_dir: &Path,
+        schema: &Schema,
+        batches: &[RowVector],
+        partition: Option<PartitionConfig>,
+        max_row_group_size: usize,
+        positional_deletes: &[(usize, Vec<u64>)],
+        format_version: u8,
+        data_format: IcebergDataFormat,
+    ) -> exn::Result<(), IoError> {
         validate_format_version(format_version)?;
         let _lock = lock_sink_target(table_dir)?;
         if load_existing_metadata_version(table_dir)?.is_some() {
@@ -161,20 +195,32 @@ impl IcebergTableWriter {
 
         for (file_idx, (part_key, row_indices)) in groups.into_iter().enumerate() {
             let sub_batch = compact_all.take(&row_indices);
-            let rel_path = format!("data/part-{file_idx:05}.parquet");
+            let rel_path = format!("data/part-{file_idx:05}.{}", data_format.extension());
             let abs_path = table_dir.join(&rel_path);
             artifacts.paths.push(abs_path.clone());
-            write_parquet_file_with_field_ids(
-                &abs_path,
-                schema,
-                &field_ids,
-                std::slice::from_ref(&sub_batch),
-                max_row_group_size,
-            )?;
+            let footer_stats = match data_format {
+                IcebergDataFormat::Parquet => {
+                    write_parquet_file_with_field_ids(
+                        &abs_path,
+                        schema,
+                        &field_ids,
+                        std::slice::from_ref(&sub_batch),
+                        max_row_group_size,
+                    )?;
+                    compute_parquet_footer_stats(&abs_path, schema, &ice_schema)?
+                }
+                IcebergDataFormat::Goose => write_goose_data_file(
+                    &abs_path,
+                    schema,
+                    &field_ids,
+                    &sub_batch,
+                    max_row_group_size,
+                    &ice_schema,
+                )?,
+            };
             let file_len = local_file_len(&abs_path)?;
             let file_uri = child_uri(&table_uri, &rel_path);
 
-            let footer_stats = compute_parquet_footer_stats(&abs_path, schema, &ice_schema)?;
             let (lower_bounds, upper_bounds, null_value_counts) =
                 if footer_stats.lower_bounds.is_empty() && sub_batch.num_rows > 0 {
                     compute_batch_bounds(schema, &sub_batch)
@@ -199,6 +245,7 @@ impl IcebergTableWriter {
                 snapshot_id,
                 1,
                 file_uri,
+                data_format,
                 part_map,
                 rec_cnt,
                 file_len,
@@ -276,6 +323,12 @@ impl IcebergTableWriter {
             part_spec,
             schema.len() as i32,
         );
+        if data_format != IcebergDataFormat::Parquet {
+            metadata.properties.insert(
+                WRITE_FORMAT_DEFAULT.to_owned(),
+                data_format.property_value().to_owned(),
+            );
+        }
         let totals = SnapshotTotals {
             files: manifest_entries.len() as i64,
             records: total_rows,
@@ -310,6 +363,33 @@ impl IcebergTableWriter {
         artifacts.paths.clear();
         Ok(())
     }
+}
+
+/// Writes one `.goose` data file holding `batch` and returns its Iceberg statistics, taken
+/// from the catalog summary the writer produced.
+fn write_goose_data_file(
+    path: &Path,
+    schema: &Schema,
+    field_ids: &[i32],
+    batch: &RowVector,
+    stripe_rows: usize,
+    ice_schema: &crate::iceberg::metadata::IcebergSchema,
+) -> exn::Result<super::ParquetFooterStats, IoError> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| IoError::internal(format!("Failed to create {}: {e}", path.display())))?;
+    let options = GooseWriteOptions {
+        stripe_rows: Some(stripe_rows.clamp(1, 1 << 20)),
+        ..GooseWriteOptions::default()
+    };
+    let mut fragment = GooseFragment::new_with_field_ids(file, schema, &options, field_ids)?;
+    fragment.write_batch(batch)?;
+    let (file, rows, _, columns) = fragment.finish_with_columns()?;
+    file.sync_all()
+        .map_err(|e| IoError::internal(format!("Failed to sync {}: {e}", path.display())))?;
+    goose_file_stats(rows, schema, &columns, schema, ice_schema)
 }
 
 fn build_configured_partition_spec(

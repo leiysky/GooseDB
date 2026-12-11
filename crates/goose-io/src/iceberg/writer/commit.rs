@@ -31,7 +31,7 @@ use super::publish::write_metadata_and_hint;
 use super::publish::CommitArtifacts;
 use super::snapshot::build_snapshot_artifacts;
 use super::snapshot::PreparedStagedEntry;
-use super::stats::compute_parquet_footer_stats;
+use super::stats::compute_data_file_stats;
 use super::IcebergCommitMode;
 use super::IcebergCommitResult;
 use super::IcebergStagedFile;
@@ -100,7 +100,6 @@ impl IcebergTableWriter {
             })
             .transpose()?;
         validate_format_version(options.effective_iceberg_format_version())?;
-        crate::AdaptiveEncoderConfig::from_sink_options(options).validate_for_schema(schema)?;
         validate_distinct_staged_files(staged_files)?;
 
         let meta_dir = table_dir.join("metadata");
@@ -114,6 +113,13 @@ impl IcebergTableWriter {
                 None => None,
             }
         };
+        let fallback_fmt = match &existing_uri {
+            Some((_, _, meta)) => Some(meta.write_data_format()?),
+            None => staged_files
+                .first()
+                .map(|f| crate::iceberg::metadata::IcebergDataFormat::of_path(&f.relative_name)),
+        };
+        crate::iceberg::metadata::validate_iceberg_write_options(options, schema, fallback_fmt)?;
         if catalog.is_none() && error_if_exists && existing_uri.is_some() {
             return Err(exn::Exn::new(IoError::cas_conflict(format!(
                 "Iceberg table already exists at {}",
@@ -161,7 +167,7 @@ impl IcebergTableWriter {
                 })?;
             }
             let footer_stats =
-                compute_parquet_footer_stats(&sf.staged_path, schema, &state.active_schema)?;
+                compute_data_file_stats(&sf.staged_path, schema, &state.active_schema)?;
             validate_claimed_row_count(sf.rows_written, footer_stats.record_count)?;
             move_file(&sf.staged_path, &dest_abs)?;
             artifacts.paths.push(dest_abs.clone());

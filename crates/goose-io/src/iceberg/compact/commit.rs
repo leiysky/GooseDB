@@ -46,12 +46,13 @@ use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
+use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::reader::eq_delete_applies;
 use crate::iceberg::reader::pos_delete_applies;
-use crate::iceberg::writer::compute_parquet_footer_stats;
+use crate::iceberg::writer::compute_data_file_stats;
 use crate::iceberg::writer::move_file;
 use crate::iceberg::writer::validate_precomputed_footer_stats;
 use crate::iceberg::writer::ParquetFooterStats;
@@ -353,8 +354,10 @@ fn commit_data_compaction_with_backend(
                     first_row_id: None,
                     data_file: DataFileEntry {
                         content: 0,
+                        file_format: IcebergDataFormat::of_path(&data_uri)
+                            .manifest_name()
+                            .to_owned(),
                         file_path: data_uri,
-                        file_format: "PARQUET".to_string(),
                         partition: group.partition_values.clone(),
                         record_count: footer_stats.record_count,
                         file_size_in_bytes: file_len,
@@ -563,11 +566,8 @@ fn ingest_compacted_output(
             let dest_abs = table_dir.join(&data_rel);
             let data_uri = child_uri(ctx.base_uri, &data_rel);
             ensure_directories(table_dir, Path::new(&data_rel).parent().unwrap())?;
-            let footer_stats = compute_parquet_footer_stats(
-                &out_file.staged_path,
-                ctx.ir_schema,
-                ctx.active_schema,
-            )?;
+            let footer_stats =
+                compute_data_file_stats(&out_file.staged_path, ctx.ir_schema, ctx.active_schema)?;
             move_file(&out_file.staged_path, &dest_abs)?;
             guard.track_local_path(dest_abs.clone());
             let file_len = std::fs::metadata(&dest_abs)
@@ -594,7 +594,7 @@ fn ingest_compacted_output(
                     .map_err(|_| IoError::overflow("Compacted file length exceeds i64"))?;
                 (remote_uri, stats, len)
             } else {
-                let footer_stats = compute_parquet_footer_stats(
+                let footer_stats = compute_data_file_stats(
                     &out_file.staged_path,
                     ctx.ir_schema,
                     ctx.active_schema,

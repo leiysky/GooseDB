@@ -211,6 +211,32 @@ impl GooseSchema {
         }
     }
 
+    /// Builds the schema of `schema` with caller-assigned field IDs, such as Apache Iceberg
+    /// field IDs, so readers can resolve renamed and reordered columns by ID.
+    pub(super) fn from_ir_with_field_ids(
+        schema: &Schema,
+        field_ids: &[i32],
+    ) -> Result<Self, IoError> {
+        if field_ids.len() != schema.len() {
+            exn::bail!(IoError::internal(format!(
+                "Expected {} Goose field IDs, got {}",
+                schema.len(),
+                field_ids.len()
+            )));
+        }
+        let mut out = Self::from_ir(schema);
+        let mut seen = HashSet::with_capacity(field_ids.len());
+        for (field, &id) in out.fields.iter_mut().zip(field_ids) {
+            field.id = u32::try_from(id)
+                .ok()
+                .filter(|&id| id != 0 && seen.insert(id))
+                .ok_or_else(|| {
+                    IoError::invalid_sql(format!("Invalid or duplicate Goose field id {id}"))
+                })?;
+        }
+        Ok(out)
+    }
+
     pub(super) fn from_fb(schema: fb::Schema<'_>) -> Result<Self, IoError> {
         let fb_fields = schema.fields();
         let mut fields = Vec::with_capacity(fb_fields.len());

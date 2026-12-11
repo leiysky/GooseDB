@@ -34,6 +34,7 @@ use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::PartitionFieldSummary;
+use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
@@ -54,6 +55,7 @@ pub(super) fn build_data_manifest_entry(
     snapshot_id: i64,
     sequence_number: i64,
     file_path: String,
+    file_format: IcebergDataFormat,
     partition: HashMap<String, Option<ScalarValue>>,
     record_count: i64,
     file_size_in_bytes: i64,
@@ -73,7 +75,7 @@ pub(super) fn build_data_manifest_entry(
         data_file: DataFileEntry {
             content: 0,
             file_path,
-            file_format: "PARQUET".to_string(),
+            file_format: file_format.manifest_name().to_owned(),
             partition,
             record_count,
             file_size_in_bytes,
@@ -191,10 +193,12 @@ pub(super) fn build_snapshot_artifacts(
             .checked_add(item.file_len)
             .ok_or_else(|| IoError::overflow("Iceberg added byte count overflow"))?;
 
+        let file_format = IcebergDataFormat::of_path(&item.data_uri);
         manifest_entries.push(build_data_manifest_entry(
             state.next_snapshot_id,
             state.next_seq,
             item.data_uri,
+            file_format,
             item.partition_values.clone(),
             stats.record_count,
             item.file_len,

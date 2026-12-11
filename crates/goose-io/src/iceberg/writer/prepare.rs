@@ -221,6 +221,7 @@ pub(super) fn prepare_commit_state(
             schema.len() as i32,
         );
         metadata.set_write_options(options);
+        metadata.apply_requested_data_format(options)?;
         return Ok(PreparedCommitState {
             metadata,
             effective_format_version: requested_format_version,
@@ -290,6 +291,7 @@ pub(super) fn prepare_commit_state(
         requested_format_version.max(updated.format_version.max(2) as u8)
     };
     updated.format_version = i32::from(eff_ver);
+    updated.apply_requested_data_format(options)?;
 
     let (active_schema, active_part_spec) = if mode == IcebergCommitMode::Overwrite {
         updated.set_write_options(options);

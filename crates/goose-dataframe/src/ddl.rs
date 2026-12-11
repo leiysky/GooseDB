@@ -207,6 +207,16 @@ impl SessionContext {
             SinkFormat::Goose => goose_io::GooseWriteOptions::from_sink_options(options)
                 .validate_for_schema(schema)
                 .map_err(DataFrameError::from_io),
+            SinkFormat::Iceberg
+                if options
+                    .format_options
+                    .get("write.format.default")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("goose")) =>
+            {
+                goose_io::GooseWriteOptions::from_sink_options(options)
+                    .validate_for_schema(schema)
+                    .map_err(DataFrameError::from_io)
+            }
             SinkFormat::Parquet | SinkFormat::Iceberg => {
                 goose_io::AdaptiveEncoderConfig::from_sink_options(options)
                     .validate_for_schema(schema)
@@ -959,6 +969,77 @@ mod tests {
 
         // The same statement succeeds without the read-only mount.
         writer.execute_etl_sql(&optimize).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn iceberg_sql_create_insert_ctas_and_optimize_with_goose_data_files() {
+        use crate::sql_fixture::SqlFixture;
+
+        let root =
+            std::env::temp_dir().join(format!("goose-iceberg-goose-{}", goose_io::new_run_id()));
+        let empty_tbl = root.join("events");
+        let ctas_tbl = root.join("events_ctas");
+        let mut session = SessionContext::new();
+        session
+            .execute_etl_sql(&format!(
+                "CREATE TABLE events(id BIGINT, label VARCHAR) USING ICEBERG LOCATION '{}' OPTIONS (\"write.format.default\" = 'goose', encoding.id = 'for', encoding.label = 'dictionary');
+                 INSERT INTO events VALUES (1, 'alpha'), (2, 'beta');
+                 INSERT INTO events VALUES (3, 'gamma');",
+                empty_tbl.display()
+            ))
+            .unwrap();
+
+        fn count_data_files(dir: &std::path::Path) -> (usize, usize) {
+            let mut goose_cnt = 0usize;
+            let mut parquet_cnt = 0usize;
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    let (g, p) = count_data_files(&path);
+                    goose_cnt += g;
+                    parquet_cnt += p;
+                } else {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    if name.ends_with(".goose") {
+                        goose_cnt += 1;
+                    } else if name.ends_with(".parquet") {
+                        parquet_cnt += 1;
+                    }
+                }
+            }
+            (goose_cnt, parquet_cnt)
+        }
+        let goose_files = |dir: &std::path::Path| count_data_files(&dir.join("data"));
+
+        let (g0, p0) = goose_files(&empty_tbl);
+        assert!(
+            g0 >= 2,
+            "expected >= 2 .goose files before optimize, got {g0}"
+        );
+        assert_eq!(p0, 0, "expected 0 .parquet files, got {p0}");
+
+        session
+            .execute_etl_sql(&format!("OPTIMIZE TABLE '{}'", empty_tbl.display()))
+            .unwrap();
+
+        session
+            .execute_etl_sql(&format!(
+                "CREATE TABLE events_ctas USING ICEBERG LOCATION '{}' OPTIONS (DATA_FORMAT = 'goose') AS SELECT id, label FROM events WHERE id >= 2",
+                ctas_tbl.display()
+            ))
+            .unwrap();
+        let (g1, p1) = goose_files(&ctas_tbl);
+        assert_eq!((g1, p1), (1, 0));
+
+        let batches = session
+            .fixture_query("SELECT id, label FROM events_ctas ORDER BY id")
+            .unwrap()
+            .collect()
+            .unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows).sum();
+        assert_eq!(total_rows, 2);
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

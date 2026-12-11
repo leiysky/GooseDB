@@ -14,8 +14,6 @@
 
 //! Field ID resolution and the schema and partition spec evolution of overwrites.
 
-use std::path::Path;
-
 use goose_ir::DataType;
 use goose_ir::Schema;
 
@@ -26,6 +24,7 @@ use crate::iceberg::metadata::iceberg_schema_to_ir;
 use crate::iceberg::metadata::iceberg_type_to_ir;
 use crate::iceberg::metadata::ir_type_to_iceberg;
 use crate::iceberg::metadata::is_iceberg_table_dir;
+use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
@@ -82,16 +81,57 @@ fn resolve_field_ids_from_metadata(
     }
 }
 
-pub(super) fn resolve_iceberg_write_field_ids(
-    table_dir: &Path,
+/// The current metadata of the table a write targets, or `None` for a new table.
+fn load_write_metadata(
+    location: &str,
+    credentials: &StorageCredentials,
+    catalog: Option<&goose_ir::plan::IcebergCatalogWrite>,
+) -> exn::Result<Option<IcebergTableMetadata>, IoError> {
+    if let Some(target) = catalog {
+        let Some((_, path)) = &target.base else {
+            return Ok(None);
+        };
+        return crate::iceberg::directory_catalog::pinned_write_metadata(
+            location,
+            path,
+            credentials,
+        )
+        .map(Some);
+    }
+    if !is_remote_uri(location) {
+        let path = local_path_from_location(location)?;
+        if !is_iceberg_table_dir(&path) {
+            return Ok(None);
+        }
+        return IcebergTableMetadata::load_from_table_dir(&path).map(Some);
+    }
+    let store = OpenDalObjectStore::from_uri(location, credentials.clone())?;
+    Ok(find_latest_metadata_location_in_store(&store, location)?.map(|(_, _, meta)| meta))
+}
+
+fn field_ids_for_write(
+    meta: Option<&IcebergTableMetadata>,
     schema: &Schema,
     write_mode: SinkWriteMode,
 ) -> exn::Result<Vec<i32>, IoError> {
-    if is_iceberg_table_dir(table_dir) {
-        let meta = IcebergTableMetadata::load_from_table_dir(table_dir)?;
-        return resolve_field_ids_from_metadata(&meta, schema, write_mode);
+    match meta {
+        Some(meta) => resolve_field_ids_from_metadata(meta, schema, write_mode),
+        None => Ok((1..=schema.len() as i32).collect()),
     }
-    Ok((1..=schema.len() as i32).collect())
+}
+
+#[cfg(test)]
+pub(super) fn resolve_iceberg_write_field_ids(
+    table_dir: &std::path::Path,
+    schema: &Schema,
+    write_mode: SinkWriteMode,
+) -> exn::Result<Vec<i32>, IoError> {
+    let meta = if is_iceberg_table_dir(table_dir) {
+        Some(IcebergTableMetadata::load_from_table_dir(table_dir)?)
+    } else {
+        None
+    };
+    field_ids_for_write(meta.as_ref(), schema, write_mode)
 }
 
 pub(crate) fn resolve_iceberg_write_field_ids_location(
@@ -101,23 +141,29 @@ pub(crate) fn resolve_iceberg_write_field_ids_location(
     credentials: &StorageCredentials,
     catalog: Option<&goose_ir::plan::IcebergCatalogWrite>,
 ) -> exn::Result<Vec<i32>, IoError> {
-    if let Some(target) = catalog {
-        let Some((_, path)) = &target.base else {
-            return Ok((1..=schema.len() as i32).collect());
-        };
-        let meta =
-            crate::iceberg::directory_catalog::pinned_write_metadata(location, path, credentials)?;
-        return resolve_field_ids_from_metadata(&meta, schema, write_mode);
-    }
-    if !is_remote_uri(location) {
-        let path = local_path_from_location(location)?;
-        return resolve_iceberg_write_field_ids(&path, schema, write_mode);
-    }
-    let store = OpenDalObjectStore::from_uri(location, credentials.clone())?;
-    if let Some((_, _, meta)) = find_latest_metadata_location_in_store(&store, location)? {
-        return resolve_field_ids_from_metadata(&meta, schema, write_mode);
-    }
-    Ok((1..=schema.len() as i32).collect())
+    let meta = load_write_metadata(location, credentials, catalog)?;
+    field_ids_for_write(meta.as_ref(), schema, write_mode)
+}
+
+/// Field IDs and data file format of the files a write stages for `location`. An explicit
+/// `requested` format wins; otherwise the table's `write.format.default` applies, and a new
+/// table writes Parquet.
+pub(crate) fn resolve_iceberg_write_layout_location(
+    location: &str,
+    schema: &Schema,
+    write_mode: SinkWriteMode,
+    credentials: &StorageCredentials,
+    catalog: Option<&goose_ir::plan::IcebergCatalogWrite>,
+    requested: Option<IcebergDataFormat>,
+) -> exn::Result<(Vec<i32>, IcebergDataFormat), IoError> {
+    let meta = load_write_metadata(location, credentials, catalog)?;
+    let ids = field_ids_for_write(meta.as_ref(), schema, write_mode)?;
+    let format = match (requested, &meta) {
+        (Some(format), _) => format,
+        (None, Some(meta)) => meta.write_data_format()?,
+        (None, None) => IcebergDataFormat::Parquet,
+    };
+    Ok((ids, format))
 }
 
 /// The current field an overwrite keeps: the same name with a primitive type that reads as

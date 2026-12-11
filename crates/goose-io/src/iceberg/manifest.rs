@@ -63,7 +63,7 @@ pub struct ManifestListEntry {
 pub struct DataFileEntry {
     pub content: i32, // 0 = data, 1 = position deletes / v3 DV, 2 = equality deletes
     pub file_path: String,
-    pub file_format: String, // "PARQUET" or "PUFFIN" (for v3 deletion vectors)
+    pub file_format: String, // "PARQUET", "GOOSE", or "PUFFIN" (for v3 deletion vectors)
     pub partition: HashMap<String, Option<ScalarValue>>,
     pub record_count: i64,
     pub file_size_in_bytes: i64,
@@ -105,12 +105,14 @@ pub fn encode_iceberg_bound(val: &ScalarValue) -> Option<Vec<u8>> {
         ScalarValue::Float64(v) => Some(v.to_le_bytes().to_vec()),
         ScalarValue::Utf8(s) => Some(s.as_bytes().to_vec()),
         ScalarValue::Binary(b) => Some(b.clone()),
-        ScalarValue::Int8(_)
-        | ScalarValue::Int16(_)
-        | ScalarValue::UInt8(_)
-        | ScalarValue::UInt16(_)
-        | ScalarValue::UInt32(_)
-        | ScalarValue::UInt64(_) => None,
+        // Narrow integers widen to Iceberg `int` (4-byte little-endian) and unsigned 32/64-bit
+        // values to `long` when the value fits, as their stored Iceberg types require.
+        ScalarValue::Int8(v) => Some(i32::from(*v).to_le_bytes().to_vec()),
+        ScalarValue::Int16(v) => Some(i32::from(*v).to_le_bytes().to_vec()),
+        ScalarValue::UInt8(v) => Some(i32::from(*v).to_le_bytes().to_vec()),
+        ScalarValue::UInt16(v) => Some(i32::from(*v).to_le_bytes().to_vec()),
+        ScalarValue::UInt32(v) => Some(i64::from(*v).to_le_bytes().to_vec()),
+        ScalarValue::UInt64(v) => i64::try_from(*v).ok().map(|v| v.to_le_bytes().to_vec()),
         ScalarValue::Variant(_) | ScalarValue::Null(_) => None,
     }
 }

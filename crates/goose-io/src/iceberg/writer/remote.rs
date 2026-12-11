@@ -34,7 +34,7 @@ use super::publish::write_remote_version_hint;
 use super::publish::RemoteMetadataPublish;
 use super::snapshot::build_snapshot_artifacts;
 use super::snapshot::PreparedStagedEntry;
-use super::stats::compute_parquet_footer_stats;
+use super::stats::compute_data_file_stats;
 use super::stats::validate_precomputed_footer_stats;
 use super::IcebergCommitMode;
 use super::IcebergCommitResult;
@@ -118,7 +118,10 @@ impl IcebergTableWriter {
         }
 
         validate_format_version(requested_format_version)?;
-        crate::AdaptiveEncoderConfig::from_sink_options(options).validate_for_schema(schema)?;
+        let fallback_fmt = staged_files
+            .first()
+            .map(|f| crate::iceberg::metadata::IcebergDataFormat::of_path(&f.relative_name));
+        crate::iceberg::metadata::validate_iceberg_write_options(options, schema, fallback_fmt)?;
         validate_distinct_staged_files(staged_files)?;
 
         if staged_files
@@ -364,7 +367,7 @@ fn prepare_uploaded_entries<'a>(
                 validate_precomputed_footer_stats(pre, active_schema)?;
                 pre.clone()
             }
-            None => compute_parquet_footer_stats(&uf.staged.staged_path, schema, active_schema)?,
+            None => compute_data_file_stats(&uf.staged.staged_path, schema, active_schema)?,
         };
         validate_claimed_row_count(uf.staged.rows_written, footer_stats.record_count)?;
         prepared.push(PreparedStagedEntry {

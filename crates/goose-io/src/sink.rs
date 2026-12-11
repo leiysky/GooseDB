@@ -75,9 +75,12 @@ use crate::error::IoError;
 use crate::goose_db::GooseFragment;
 use crate::goose_db::GooseWriteOptions;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
+use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
+use crate::iceberg::metadata::WRITE_FORMAT_DEFAULT;
 use crate::iceberg::writer::iceberg_schema_for_write;
 use crate::iceberg::writer::resolve_iceberg_write_field_ids_location;
+use crate::iceberg::writer::resolve_iceberg_write_layout_location;
 use crate::iceberg::writer::IcebergCommitMode;
 use crate::iceberg::writer::IcebergTableWriter;
 use crate::iceberg::writer::ParquetFooterStats;
@@ -187,12 +190,44 @@ impl SinkConfig {
             .with_format_version(self.format_version)
             .with_max_file_size_bytes(self.max_file_size_bytes);
         options.iceberg_catalog = self.iceberg_catalog.as_ref().map(|value| value.0.clone());
+        if let Some(value) = self.custom_options.get(WRITE_FORMAT_DEFAULT) {
+            options
+                .format_options
+                .insert(WRITE_FORMAT_DEFAULT.to_owned(), value.clone());
+        }
         options
+    }
+
+    /// Writes Apache Iceberg data files in `format` and records it as the table's
+    /// `write.format.default`. Without this request a write follows the table's property,
+    /// and a new table writes Parquet.
+    pub fn with_iceberg_data_format(mut self, format: IcebergDataFormat) -> Self {
+        self.custom_options.insert(
+            WRITE_FORMAT_DEFAULT.to_owned(),
+            format.property_value().to_owned(),
+        );
+        self
+    }
+
+    /// The Iceberg data file format this write requested explicitly, if any.
+    fn requested_iceberg_data_format(&self) -> exn::Result<Option<IcebergDataFormat>, IoError> {
+        if self.format != SinkFormat::Iceberg || self.is_custom() {
+            return Ok(None);
+        }
+        self.custom_options
+            .get(WRITE_FORMAT_DEFAULT)
+            .map(|value| IcebergDataFormat::parse(value))
+            .transpose()
     }
 
     fn validate_write_options(&self, schema: &Schema) -> exn::Result<(), IoError> {
         match self.format {
             SinkFormat::Goose => self.goose_write_options().validate_for_schema(schema),
+            SinkFormat::Iceberg
+                if self.requested_iceberg_data_format()? == Some(IcebergDataFormat::Goose) =>
+            {
+                self.goose_write_options().validate_for_schema(schema)
+            }
             SinkFormat::Parquet | SinkFormat::Iceberg => self.encoder.validate_for_schema(schema),
             _ => Ok(()),
         }
@@ -373,7 +408,10 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
     let mut cfg = SinkConfig::new(&spec.target_path);
     cfg.format = match &spec.format {
         IrSinkFormat::Parquet => SinkFormat::Parquet,
-        IrSinkFormat::Iceberg => SinkFormat::Iceberg,
+        IrSinkFormat::Iceberg => {
+            cfg.custom_options.clone_from(&spec.options.format_options);
+            SinkFormat::Iceberg
+        }
         IrSinkFormat::Jsonl => SinkFormat::Jsonl,
         IrSinkFormat::Csv => SinkFormat::Csv,
         IrSinkFormat::Goose => SinkFormat::Goose,
@@ -400,12 +438,17 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
         cfg.max_file_size_bytes = max_bytes;
     }
     cfg.format_version = spec.options.effective_iceberg_format_version();
-    if cfg.format == SinkFormat::Goose {
+    if matches!(cfg.format, SinkFormat::Goose | SinkFormat::Iceberg) {
         cfg.goose_options = Some(GooseWriteOptions::from_sink_options(&spec.options));
     }
 
     cfg.encoder = AdaptiveEncoderConfig::from_sink_options(&spec.options);
     cfg
+}
+
+/// Encode report of a data file written without the adaptive Parquet encoder.
+pub(crate) fn plain_encode_report(rows_written: u64, bytes_written: u64) -> ParquetEncodeReport {
+    empty_text_encode_report(rows_written, bytes_written)
 }
 
 fn reported_sink_path(path: &Path) -> String {
@@ -832,6 +875,8 @@ pub struct DriverSinkWriter {
     single_file_target: bool,
     iceberg_field_ids: Option<Vec<i32>>,
     iceberg_write_schema: Option<IcebergSchema>,
+    /// File format of the Iceberg data files this writer stages.
+    iceberg_data_format: IcebergDataFormat,
     remote_store: Option<Arc<OpenDalObjectStore>>,
     remote_uploaded_uris: Vec<String>,
     memory_reservations: Option<goose_vector::SinkMemoryReservations>,
@@ -920,17 +965,23 @@ impl DriverSinkWriter {
             None
         };
 
-        let iceberg_field_ids = if config.format == SinkFormat::Iceberg && custom_driver.is_none() {
-            Some(resolve_iceberg_write_field_ids_location(
-                &target_loc,
-                &schema,
-                config.write_mode,
-                &config.credentials,
-                config.iceberg_catalog.as_ref().map(|v| &v.0),
-            )?)
-        } else {
-            None
-        };
+        let (iceberg_field_ids, iceberg_data_format) =
+            if config.format == SinkFormat::Iceberg && custom_driver.is_none() {
+                let (ids, format) = resolve_iceberg_write_layout_location(
+                    &target_loc,
+                    &schema,
+                    config.write_mode,
+                    &config.credentials,
+                    config.iceberg_catalog.as_ref().map(|v| &v.0),
+                    config.requested_iceberg_data_format()?,
+                )?;
+                (Some(ids), format)
+            } else {
+                (None, IcebergDataFormat::Parquet)
+            };
+        if iceberg_data_format == IcebergDataFormat::Goose {
+            config.goose_write_options().validate_for_schema(&schema)?;
+        }
         let iceberg_write_schema = match (&remote_store, &iceberg_field_ids) {
             (Some(_), Some(ids)) => Some(iceberg_schema_for_write(&schema, ids)?),
             _ => None,
@@ -943,6 +994,7 @@ impl DriverSinkWriter {
             single_file_target,
             iceberg_field_ids,
             iceberg_write_schema,
+            iceberg_data_format,
             remote_store,
             remote_uploaded_uris: Vec::new(),
             memory_reservations: None,
@@ -1103,11 +1155,11 @@ impl DriverSinkWriter {
                     }
                     PartWriterInner::GooseFile(w, _) => {
                         w.write_batch(batch)?;
-                        0
+                        w.estimated_bytes_written()
                     }
                     PartWriterInner::GooseBytes(w) => {
                         w.write_batch(batch)?;
-                        0
+                        w.estimated_bytes_written()
                     }
                 };
                 let footer_pressure = match (&active.memory, &active.writer) {
@@ -1139,10 +1191,13 @@ impl DriverSinkWriter {
         let seq = self.file_seq;
         self.file_seq += 1;
 
-        let ext = self.custom_driver.as_ref().map_or_else(
-            || self.config.part_file_extension(),
-            |driver| driver.sink_file_extension(),
-        );
+        let ext = match &self.custom_driver {
+            Some(driver) => driver.sink_file_extension(),
+            None if self.config.format == SinkFormat::Iceberg => {
+                self.iceberg_data_format.extension()
+            }
+            None => self.config.part_file_extension(),
+        };
         let filename = format!(
             "part-{}-w{}-d{}-{seq:05}.{ext}",
             self.run_id, self.worker_id, self.driver_id
@@ -1172,6 +1227,13 @@ impl DriverSinkWriter {
                     &self.schema,
                     &self.config.goose_write_options(),
                 )?)
+            } else if let Some(ids) = self.iceberg_goose_field_ids() {
+                PartWriterInner::GooseBytes(GooseFragment::new_with_field_ids(
+                    Cursor::new(Vec::new()),
+                    &self.schema,
+                    &self.config.goose_write_options(),
+                    ids,
+                )?)
             } else if self.config.is_text_format() {
                 PartWriterInner::Text(TextPartWriter::new_in_memory(
                     &self.schema,
@@ -1186,7 +1248,8 @@ impl DriverSinkWriter {
             }
         } else {
             let staged_path = self.prepare_local_part(Path::new(&relative_path))?;
-            if self.config.format == SinkFormat::Goose {
+            let iceberg_goose = self.iceberg_goose_field_ids();
+            if self.config.format == SinkFormat::Goose || iceberg_goose.is_some() {
                 let file = OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -1194,10 +1257,14 @@ impl DriverSinkWriter {
                     .map_err(|e| {
                         IoError::transport(format!("Cannot create Goose fragment: {e}"))
                     })?;
-                PartWriterInner::GooseFile(
-                    GooseFragment::new(file, &self.schema, &self.config.goose_write_options())?,
-                    staged_path,
-                )
+                let options = self.config.goose_write_options();
+                let fragment = match iceberg_goose {
+                    Some(ids) => {
+                        GooseFragment::new_with_field_ids(file, &self.schema, &options, ids)?
+                    }
+                    None => GooseFragment::new(file, &self.schema, &options)?,
+                };
+                PartWriterInner::GooseFile(fragment, staged_path)
             } else if self.config.is_text_format() {
                 PartWriterInner::Text(TextPartWriter::new_file(
                     &staged_path,
@@ -1227,6 +1294,13 @@ impl DriverSinkWriter {
             relative_path,
             partition_values,
         })
+    }
+
+    /// Iceberg field IDs to embed when this writer stages `.goose` Iceberg data files.
+    fn iceberg_goose_field_ids(&self) -> Option<&[i32]> {
+        (self.iceberg_data_format == IcebergDataFormat::Goose)
+            .then_some(self.iceberg_field_ids.as_deref())
+            .flatten()
     }
 
     fn prepare_local_part(&self, relative: &Path) -> exn::Result<PathBuf, IoError> {
@@ -1349,12 +1423,24 @@ impl DriverSinkWriter {
                     (data, rows, empty_text_encode_report(rows, bytes), None)
                 }
                 PartWriterInner::GooseBytes(w) => {
-                    let (cursor, rows, bytes) = w.finish()?;
+                    let (cursor, rows, bytes, columns) = w.finish_with_columns()?;
+                    // Iceberg statistics come from the catalog summary just written, so the
+                    // coordinator commits this file without reading it back.
+                    let ice_stats = match &self.iceberg_write_schema {
+                        Some(ice_schema) => Some(crate::iceberg::writer::goose_file_stats(
+                            rows,
+                            &self.schema,
+                            &columns,
+                            &self.schema,
+                            ice_schema,
+                        )?),
+                        None => None,
+                    };
                     (
                         cursor.into_inner(),
                         rows,
                         empty_text_encode_report(rows, bytes),
-                        None,
+                        ice_stats,
                     )
                 }
                 PartWriterInner::Custom(_) => unreachable!("already closed custom part"),

@@ -146,6 +146,12 @@ pub(super) fn read_write_options(
         })
     }
     let mut options = SinkOptions::default();
+    if IcebergDataFormat::from_properties(properties)? == IcebergDataFormat::Goose {
+        options.format_options.insert(
+            WRITE_FORMAT_DEFAULT.to_owned(),
+            IcebergDataFormat::Goose.property_value().to_owned(),
+        );
+    }
     for (property, value) in properties {
         let Some(key) = property.strip_prefix("goose.write.") else {
             continue;
@@ -188,7 +194,126 @@ pub(super) fn read_write_options(
     Ok(options)
 }
 
+/// Apache Iceberg table property naming the file format of newly written data files.
+pub const WRITE_FORMAT_DEFAULT: &str = "write.format.default";
+
+/// File format of an Apache Iceberg data file, as recorded in a manifest's `file_format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IcebergDataFormat {
+    #[default]
+    Parquet,
+    Goose,
+}
+
+impl IcebergDataFormat {
+    /// Parses a `write.format.default` value, ignoring ASCII case.
+    pub fn parse(value: &str) -> exn::Result<Self, IoError> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("parquet") {
+            Ok(Self::Parquet)
+        } else if value.eq_ignore_ascii_case("goose") {
+            Ok(Self::Goose)
+        } else {
+            exn::bail!(IoError::invalid_sql(format!(
+                "Unsupported Iceberg data file format '{value}' for '{WRITE_FORMAT_DEFAULT}' \
+                 (supported: parquet, goose)"
+            )))
+        }
+    }
+
+    /// The format new data files of a table use. An absent property selects Parquet.
+    pub fn from_properties(properties: &HashMap<String, String>) -> exn::Result<Self, IoError> {
+        properties
+            .get(WRITE_FORMAT_DEFAULT)
+            .map_or(Ok(Self::Parquet), |value| Self::parse(value))
+    }
+
+    /// The format of a data file named by a manifest entry, or `None` for a format this
+    /// reader cannot scan.
+    pub fn of_manifest(file_format: &str) -> Option<Self> {
+        if file_format.eq_ignore_ascii_case("PARQUET") {
+            Some(Self::Parquet)
+        } else if file_format.eq_ignore_ascii_case("GOOSE") {
+            Some(Self::Goose)
+        } else {
+            None
+        }
+    }
+
+    /// The format of a staged data file, chosen by its extension.
+    pub fn of_path(path: &str) -> Self {
+        if crate::goose_db::has_native_extension(path) {
+            Self::Goose
+        } else {
+            Self::Parquet
+        }
+    }
+
+    /// The `file_format` value a manifest records for this format.
+    pub fn manifest_name(self) -> &'static str {
+        match self {
+            Self::Parquet => "PARQUET",
+            Self::Goose => "GOOSE",
+        }
+    }
+
+    /// The `write.format.default` property value of this format.
+    pub fn property_value(self) -> &'static str {
+        match self {
+            Self::Parquet => "parquet",
+            Self::Goose => "goose",
+        }
+    }
+
+    /// File name extension of data files in this format.
+    pub fn extension(self) -> &'static str {
+        self.property_value()
+    }
+}
+
+/// Validates `options` against `schema` for an Iceberg write whose data files use either the
+/// format named in `options.format_options["write.format.default"]` or `fallback_format`.
+pub(super) fn validate_iceberg_write_options(
+    options: &SinkOptions,
+    schema: &goose_ir::Schema,
+    fallback_format: Option<IcebergDataFormat>,
+) -> exn::Result<(), IoError> {
+    let format = match options.format_options.get(WRITE_FORMAT_DEFAULT) {
+        Some(value) => IcebergDataFormat::parse(value)?,
+        None => fallback_format.unwrap_or(IcebergDataFormat::Parquet),
+    };
+    match format {
+        IcebergDataFormat::Parquet => {
+            crate::AdaptiveEncoderConfig::from_sink_options(options).validate_for_schema(schema)
+        }
+        IcebergDataFormat::Goose => {
+            crate::GooseWriteOptions::from_sink_options(options).validate_for_schema(schema)
+        }
+    }
+}
+
 impl IcebergTableMetadata {
+    /// The file format of new data files, from `write.format.default`.
+    pub fn write_data_format(&self) -> exn::Result<IcebergDataFormat, IoError> {
+        IcebergDataFormat::from_properties(&self.properties)
+    }
+
+    /// Records the data file format a writer requested through the `write.format.default`
+    /// entry of `options.format_options`, rejecting a format this engine cannot write.
+    pub(super) fn apply_requested_data_format(
+        &mut self,
+        options: &SinkOptions,
+    ) -> exn::Result<(), IoError> {
+        if let Some(value) = options.format_options.get(WRITE_FORMAT_DEFAULT) {
+            let format = IcebergDataFormat::parse(value)?;
+            self.properties.insert(
+                WRITE_FORMAT_DEFAULT.to_owned(),
+                format.property_value().to_owned(),
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn set_write_options(&mut self, options: &SinkOptions) {
         self.properties
             .retain(|key, _| !key.starts_with("goose.write."));
