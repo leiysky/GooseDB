@@ -12,19 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Optional advisory skip indexes stored inline in the `StripeBatch` catalog metadata.
+//! Optional advisory skip indexes referenced from the `StripeBatch` catalog metadata.
 //!
 //! - Page-level dictionary inverted bitmaps map each dictionary code of a `DictBitPack` column
 //!   chunk to the set of pages that contain it, so an equality or `IN` predicate reads only the
 //!   pages holding a matching code. A dictionary too large for one bitmap row per code maps each
 //!   code to row `code & (buckets - 1)` of a power-of-two bucket count instead; a bucket row is the
 //!   union of its codes' pages, so it can only over-select pages. A reader tells the two layouts
-//!   apart by the bitmap length alone.
+//!   apart by the bitmap length alone. The bitmaps are a few KiB per chunk and live inline in the
+//!   catalog.
 //! - Stripe-level Split-Block Bloom Filters over the non-null values of a high-cardinality,
-//!   non-dictionary column let planning skip a whole stripe when every probed literal misses.
+//!   non-dictionary column let planning skip a whole stripe when every probed literal misses. The
+//!   filters live in the data area after their stripe's column chunks, and the catalog keeps only a
+//!   checksummed span per chunk, so opening a file or planning a scan without equality or `IN`
+//!   predicates reads none of their bytes.
 //!
 //! Both are advisory: readers that predate them read files identically, and a reader that finds an
-//! entry whose size does not match its column falls back to reading every page or stripe.
+//! entry whose size or checksum does not match falls back to reading every page or stripe.
 
 use std::collections::HashSet;
 
@@ -46,8 +50,9 @@ pub(super) const MAX_PAGE_DICT_MASK_BYTES: usize = 4 << 10;
 /// Fewest bucket rows a bucketed page-level bitmap has. With fewer, each row unions so many codes
 /// that it rarely skips a page, so no bitmap is written.
 const MIN_PAGE_DICT_MASK_BUCKETS: usize = 64;
-/// Upper bound on the skip-index bytes one encoded catalog segment carries. The catalog segment
-/// itself is capped at 64 MiB; later chunks omit their indexes once this share is spent.
+/// Upper bound on the inline page-level dictionary bitmap bytes one encoded catalog segment
+/// carries. The catalog segment itself is capped at 64 MiB; later chunks omit their bitmaps once
+/// this share is spent. Bloom filters live in the data area and do not count against it.
 pub(super) const MAX_SKIP_INDEX_CATALOG_BYTES: usize = 8 << 20;
 
 const BLOOM_VERSION: u8 = 1;
@@ -63,6 +68,9 @@ const BLOOM_MIN_BITS_PER_KEY: usize = 8;
 /// 32 KiB of filter blocks per column chunk.
 const MAX_BLOOM_BLOCKS: usize = 1_024;
 const MAX_BLOOM_KEYS: usize = MAX_BLOOM_BLOCKS * BLOOM_BLOCK_BITS / BLOOM_MIN_BITS_PER_KEY;
+/// Largest encoded filter: the header and `MAX_BLOOM_BLOCKS` blocks.
+pub(super) const MAX_BLOOM_FILTER_BYTES: usize =
+    BLOOM_HEADER_BYTES + MAX_BLOOM_BLOCKS * BLOOM_BLOCK_BYTES;
 /// Smaller chunks are cheap to scan and their zone maps are already tight.
 const MIN_BLOOM_VALUES: usize = 1_024;
 /// `IN` lists longer than this are not probed.
@@ -202,7 +210,9 @@ fn bloom_word_bits(hash: u64) -> [u32; BLOOM_WORDS_PER_BLOCK] {
 fn bloom_supported(data_type: &DataType) -> bool {
     matches!(
         data_type,
-        DataType::Int64
+        DataType::Int32
+            | DataType::Date32
+            | DataType::Int64
             | DataType::UInt64
             | DataType::Decimal(..)
             | DataType::Utf8
@@ -210,10 +220,15 @@ fn bloom_supported(data_type: &DataType) -> bool {
     )
 }
 
-/// Hashes the non-null value at `row` in its canonical byte form: little-endian `i64`, `u64` or
-/// `i128` (decimal mantissa), or the raw UTF-8/binary bytes.
+/// Hashes the non-null value at `row` in its canonical byte form: little-endian `i64` (`Int32`
+/// and `Date32` values widened to their physical `Int64` storage), `u64` or `i128` (decimal
+/// mantissa), or the raw UTF-8/binary bytes.
 fn hash_row(data_type: &DataType, flat: &FlatVector, row: usize) -> Option<u64> {
     Some(match (data_type, flat) {
+        (DataType::Int32, FlatVector::Int32 { values, .. })
+        | (DataType::Date32, FlatVector::Date32 { values, .. }) => {
+            hash_bytes(&i64::from(values.as_slice()[row]).to_le_bytes())
+        }
         (DataType::Int64, FlatVector::Int64 { values, .. }) => {
             hash_bytes(&values.as_slice()[row].to_le_bytes())
         }
@@ -250,6 +265,9 @@ fn hash_literal(data_type: &DataType, lit: &ScalarValue) -> Option<u64> {
         &owned
     };
     Some(match (data_type, value) {
+        (DataType::Int32, ScalarValue::Int32(v)) | (DataType::Date32, ScalarValue::Date32(v)) => {
+            hash_bytes(&i64::from(*v).to_le_bytes())
+        }
         (DataType::Int64, ScalarValue::Int64(v)) => hash_bytes(&v.to_le_bytes()),
         (DataType::UInt64, ScalarValue::UInt64(v)) => hash_bytes(&v.to_le_bytes()),
         (DataType::Decimal(..), ScalarValue::Decimal128(v, ..)) => hash_bytes(&v.to_le_bytes()),
@@ -333,6 +351,29 @@ fn bloom_may_contain(filter: &[u8], hash: u64) -> Option<bool> {
     )
 }
 
+/// Literals of an equality or bounded `IN` conjunct a Bloom filter can probe.
+fn probed_literals(pred: &EarlyPredicate) -> Option<&[ScalarValue]> {
+    match pred {
+        EarlyPredicate::Cmp {
+            op: BinaryOp::Eq,
+            lit,
+        } => Some(std::slice::from_ref(lit)),
+        EarlyPredicate::InSet(values) if (1..=MAX_BLOOM_PROBES).contains(&values.len()) => {
+            Some(values.as_slice())
+        }
+        _ => None,
+    }
+}
+
+/// True when a filter of a `data_type` column could prune a stripe for `preds`: the type is
+/// supported, no predicate can select NULL rows, and some conjunct is an equality or a bounded
+/// `IN` list. Planning reads a stripe's filter only when this holds.
+pub(super) fn bloom_can_prune(data_type: &DataType, preds: &[EarlyPredicate]) -> bool {
+    bloom_supported(data_type)
+        && predicates_reject_nulls(preds)
+        && preds.iter().any(|pred| probed_literals(pred).is_some())
+}
+
 /// True when some conjunct is an equality or `IN` list whose every literal is definitely absent
 /// from the stripe. Never prunes when a predicate can select NULL rows, the type is unsupported,
 /// a literal does not convert exactly, or the filter is malformed.
@@ -341,20 +382,10 @@ pub(super) fn bloom_excludes(
     data_type: &DataType,
     preds: &[EarlyPredicate],
 ) -> bool {
-    if !bloom_supported(data_type) || !predicates_reject_nulls(preds) {
+    if !bloom_can_prune(data_type, preds) {
         return false;
     }
-    preds.iter().any(|pred| {
-        let values = match pred {
-            EarlyPredicate::Cmp {
-                op: BinaryOp::Eq,
-                lit,
-            } => std::slice::from_ref(lit),
-            EarlyPredicate::InSet(values) if (1..=MAX_BLOOM_PROBES).contains(&values.len()) => {
-                values.as_slice()
-            }
-            _ => return false,
-        };
+    preds.iter().filter_map(probed_literals).any(|values| {
         values.iter().all(|v| {
             hash_literal(data_type, v).and_then(|h| bloom_may_contain(filter, h)) == Some(false)
         })
@@ -522,6 +553,50 @@ mod tests {
         let mut with_null = eq(ScalarValue::Int64(1));
         with_null.push(EarlyPredicate::IsNull);
         assert!(!bloom_excludes(&filter, &DataType::Int64, &with_null));
+    }
+
+    #[test]
+    fn int32_and_date32_blooms_probe_exact_literals() {
+        type Make = fn(i32) -> ScalarValue;
+        for (ty, make) in [
+            (DataType::Int32, ScalarValue::Int32 as Make),
+            (DataType::Date32, ScalarValue::Date32 as Make),
+        ] {
+            let present: Vec<ScalarValue> = (0..4_096).map(|i| make(i * 2)).collect();
+            let filter = build_stripe_bloom(&ty, &flat_of(&ty, &present), None, false).unwrap();
+            for v in &present {
+                assert!(!bloom_excludes(&filter, &ty, &eq(v.clone())), "{ty}");
+            }
+            let misses = (0..4_096)
+                .filter(|i| bloom_excludes(&filter, &ty, &eq(make(i * 2 + 1))))
+                .count();
+            assert!(misses > 3_900, "{ty}: too many false positives: {misses}");
+            assert!(bloom_can_prune(&ty, &eq(make(1))));
+        }
+
+        // An `Int64` literal that fits `Int32` probes the same hash; one that does not fit never
+        // prunes.
+        let present: Vec<ScalarValue> = (0..4_096).map(|i| ScalarValue::Int32(i * 2)).collect();
+        let ty = DataType::Int32;
+        let filter = build_stripe_bloom(&ty, &flat_of(&ty, &present), None, false).unwrap();
+        assert!(!bloom_excludes(&filter, &ty, &eq(ScalarValue::Int64(8))));
+        assert!((0..64).any(|i| bloom_excludes(&filter, &ty, &eq(ScalarValue::Int64(i * 2 + 1)))));
+        assert!(!bloom_excludes(
+            &filter,
+            &ty,
+            &eq(ScalarValue::Int64(1 << 40))
+        ));
+
+        // Range predicates never read or probe a filter.
+        let range = [EarlyPredicate::Cmp {
+            op: BinaryOp::Lt,
+            lit: ScalarValue::Int32(3),
+        }];
+        assert!(!bloom_can_prune(&ty, &range));
+        assert!(!bloom_can_prune(
+            &DataType::Float64,
+            &eq(ScalarValue::Float64(1.0))
+        ));
     }
 
     #[test]

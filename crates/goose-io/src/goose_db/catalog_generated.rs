@@ -3722,7 +3722,7 @@ pub mod goose {
             pub const VT_BLOB_SPANS: ::flatbuffers::VOffsetT = 40;
             pub const VT_CHUNK_METADATA: ::flatbuffers::VOffsetT = 44;
             pub const VT_PAGE_DICT_MASKS: ::flatbuffers::VOffsetT = 46;
-            pub const VT_BLOOM_FILTERS: ::flatbuffers::VOffsetT = 48;
+            pub const VT_BLOOM_SPANS: ::flatbuffers::VOffsetT = 50;
 
             #[inline]
             pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -3739,8 +3739,8 @@ pub mod goose {
                 args: &'args StripeBatchArgs<'args>,
             ) -> ::flatbuffers::WIPOffset<StripeBatch<'bldr>> {
                 let mut builder = StripeBatchBuilder::new(_fbb);
-                if let Some(x) = args.bloom_filters {
-                    builder.add_bloom_filters(x);
+                if let Some(x) = args.bloom_spans {
+                    builder.add_bloom_spans(x);
                 }
                 if let Some(x) = args.page_dict_masks {
                     builder.add_page_dict_masks(x);
@@ -4073,20 +4073,23 @@ pub mod goose {
                         )
                 }
             }
-            /// Per-chunk Split-Block Bloom Filters over non-null values: an 8-byte header
-            /// (`version = 1`, `hash = 1` for XXH3-64 with seed 0, two reserved bytes, `u32` block
-            /// count) followed by `block_count` 256-bit blocks of eight little-endian `u32` words.
+            /// Sparse per-chunk Split-Block Bloom Filters over non-null values, stored in the data
+            /// area after the stripe's column chunks (sorted by `chunk_idx`; chunks without a
+            /// filter have no entry). Each span covers an 8-byte header (`version = 1`, `hash = 1`
+            /// for XXH3-64 with seed 0, two reserved bytes, `u32` block count) followed by
+            /// `block_count` 256-bit blocks of eight little-endian `u32` words, with
+            /// `compressed_len == uncompressed_len` and a CRC32 of the bytes. Planning reads a
+            /// filter only to probe an equality or `IN` predicate, and treats a span outside the
+            /// committed data or a checksum mismatch as an absent filter.
             #[inline]
-            pub fn bloom_filters(&self) -> Option<PackedBytePool<'a>> {
+            pub fn bloom_spans(&self) -> Option<::flatbuffers::Vector<'a, IndexedBlockSpan>> {
                 // Safety:
                 // Created from valid Table for this object
                 // which contains a valid value in this slot
                 unsafe {
-                    self._tab
-                        .get::<::flatbuffers::ForwardsUOffset<PackedBytePool>>(
-                            StripeBatch::VT_BLOOM_FILTERS,
-                            None,
-                        )
+                    self._tab.get::<::flatbuffers::ForwardsUOffset<
+                        ::flatbuffers::Vector<'a, IndexedBlockSpan>,
+                    >>(StripeBatch::VT_BLOOM_SPANS, None)
                 }
             }
         }
@@ -4119,7 +4122,7 @@ pub mod goose {
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, IndexedBlockSpan>>>("blob_spans", Self::VT_BLOB_SPANS, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<IndexedKeyValue>>>>("chunk_metadata", Self::VT_CHUNK_METADATA, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<PackedBytePool>>("page_dict_masks", Self::VT_PAGE_DICT_MASKS, false)?
-     .visit_field::<::flatbuffers::ForwardsUOffset<PackedBytePool>>("bloom_filters", Self::VT_BLOOM_FILTERS, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, IndexedBlockSpan>>>("bloom_spans", Self::VT_BLOOM_SPANS, false)?
      .finish();
                 Ok(())
             }
@@ -4156,7 +4159,8 @@ pub mod goose {
                 >,
             >,
             pub page_dict_masks: Option<::flatbuffers::WIPOffset<PackedBytePool<'a>>>,
-            pub bloom_filters: Option<::flatbuffers::WIPOffset<PackedBytePool<'a>>>,
+            pub bloom_spans:
+                Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, IndexedBlockSpan>>>,
         }
         impl<'a> Default for StripeBatchArgs<'a> {
             #[inline]
@@ -4183,7 +4187,7 @@ pub mod goose {
                     blob_spans: None,
                     chunk_metadata: None,
                     page_dict_masks: None,
-                    bloom_filters: None,
+                    bloom_spans: None,
                 }
             }
         }
@@ -4406,15 +4410,14 @@ pub mod goose {
                     );
             }
             #[inline]
-            pub fn add_bloom_filters(
+            pub fn add_bloom_spans(
                 &mut self,
-                bloom_filters: ::flatbuffers::WIPOffset<PackedBytePool<'b>>,
+                bloom_spans: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, IndexedBlockSpan>>,
             ) {
-                self.fbb_
-                    .push_slot_always::<::flatbuffers::WIPOffset<PackedBytePool>>(
-                        StripeBatch::VT_BLOOM_FILTERS,
-                        bloom_filters,
-                    );
+                self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                    StripeBatch::VT_BLOOM_SPANS,
+                    bloom_spans,
+                );
             }
             #[inline]
             pub fn new(
@@ -4457,7 +4460,7 @@ pub mod goose {
                 ds.field("blob_spans", &self.blob_spans());
                 ds.field("chunk_metadata", &self.chunk_metadata());
                 ds.field("page_dict_masks", &self.page_dict_masks());
-                ds.field("bloom_filters", &self.bloom_filters());
+                ds.field("bloom_spans", &self.bloom_spans());
                 ds.finish()
             }
         }

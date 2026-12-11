@@ -228,10 +228,17 @@ table StripeBatch {
   /// `DictBitPack`: `dict_len * ceil(page_count / 8)` bytes, code-major. Bit `p % 8` of byte
   /// `code * ceil(page_count / 8) + p / 8` is set when page `p` contains dictionary code `code`.
   page_dict_masks: PackedBytePool;
-  /// Per-chunk Split-Block Bloom Filters over non-null values: an 8-byte header
-  /// (`version = 1`, `hash = 1` for XXH3-64 with seed 0, two reserved bytes, `u32` block count)
-  /// followed by `block_count` 256-bit blocks of eight little-endian `u32` words.
-  bloom_filters: PackedBytePool;
+  /// Retired slot (field ID 22) for Bloom filters stored inline in the catalog; kept so later
+  /// field IDs keep their vtable slots. Readers ignore any bytes a file still carries here.
+  bloom_filters: PackedBytePool (deprecated);
+  /// Sparse per-chunk Split-Block Bloom Filters over non-null values, stored in the data area
+  /// after the stripe's column chunks (sorted by `chunk_idx`; chunks without a filter have no
+  /// entry). Each span covers an 8-byte header (`version = 1`, `hash = 1` for XXH3-64 with seed
+  /// 0, two reserved bytes, `u32` block count) followed by `block_count` 256-bit blocks of eight
+  /// little-endian `u32` words, with `compressed_len == uncompressed_len` and a CRC32 of the
+  /// bytes. Planning reads a filter only to probe an equality or `IN` predicate, and treats a
+  /// span outside the committed data or a checksum mismatch as an absent filter.
+  bloom_spans: [IndexedBlockSpan];
 }
 
 /// Table-level sort / clustering key descriptor (references `Field.id`).

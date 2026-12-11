@@ -973,6 +973,13 @@ fn append_fragment(
             }
             copy_span(&mut paged.page_index)?;
         }
+        // Keep the stripe's Bloom filters together after its column chunks.
+        for span in stripe.columns.iter_mut().filter_map(|c| c.bloom.as_mut()) {
+            let bytes = reader.read_range(key, span.offset, span.compressed_len as usize)?;
+            span.verify(&bytes)?;
+            span.offset = out.stream_position().map_err(io_error)?;
+            out.write_all(&bytes).map_err(io_error)?;
+        }
         target.push_stripe_and_hlls(stripe, &[])?;
     }
     // Preserve the fragment's merged 1024-register HLLs across parallel COPY TO fragments!

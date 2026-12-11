@@ -39,6 +39,7 @@ use super::schema::read_kv_map;
 use super::schema::GooseSchema;
 use super::schema::TableHll;
 use super::schema::MAX_SCALAR_BYTES_LEN;
+use super::skip_index::MAX_BLOOM_FILTER_BYTES;
 use super::skip_index::MAX_SKIP_INDEX_CATALOG_BYTES;
 use super::stripe::BlockSpan;
 use super::stripe::ColumnChunkMeta;
@@ -949,6 +950,9 @@ impl<'a> ColumnChunkView<'a> {
         if let Some(s) = find_indexed_span(self.batch.zstd_dict_spans(), idx) {
             total = total.saturating_add(u64::from(s.compressed_len));
         }
+        if let Some(s) = self.bloom_span() {
+            total = total.saturating_add(u64::from(s.compressed_len));
+        }
         total
     }
 
@@ -961,9 +965,19 @@ impl<'a> ColumnChunkView<'a> {
         )
     }
 
-    /// Optional stripe Bloom filter for this chunk.
-    pub(super) fn bloom_filter(&self) -> Option<&'a [u8]> {
-        advisory_pool_slice(self.batch.bloom_filters(), self.chunk_idx, self.num_chunks)
+    /// Data-area span of this chunk's optional stripe Bloom filter. A span with a length no
+    /// filter can have, or one outside the committed data, reads as absent.
+    pub(super) fn bloom_span(&self) -> Option<BlockSpan> {
+        let span = find_indexed_span(self.batch.bloom_spans(), self.chunk_idx_u32())?;
+        let len = span.compressed_len;
+        (span.offset >= DATA_START
+            && len == span.uncompressed_len
+            && (1..=MAX_BLOOM_FILTER_BYTES).contains(&(len as usize))
+            && span
+                .offset
+                .checked_add(u64::from(len))
+                .is_some_and(|end| end <= self.committed_end))
+        .then_some(span)
     }
 
     pub(super) fn page_index_bytes(&self) -> u64 {
@@ -1064,9 +1078,9 @@ impl<'a> ColumnChunkView<'a> {
             max: st.max,
             paged: PagedColumnMeta {
                 page_dict_masks: self.page_dict_masks().map(Bytes::copy_from_slice),
-                bloom_filter: self.bloom_filter().map(Bytes::copy_from_slice),
                 ..self.paged_meta()?
             },
+            bloom: self.bloom_span(),
             metadata: read_indexed_kv(self.batch.chunk_metadata(), idx),
         })
     }
@@ -1801,31 +1815,16 @@ fn encode_stripe_batch_fb<'a>(
     let mut max_data = Vec::new();
     min_offsets.push(0u32);
     max_offsets.push(0u32);
-    // Advisory skip indexes are kept in chunk order until `skip_index_budget` is spent.
+    // Inline page-level dictionary bitmaps are kept in chunk order until `skip_index_budget` is
+    // spent. Bloom filters live in the data area, so the catalog only carries their spans.
     let mut dict_mask_offsets = Vec::with_capacity(n + 1);
     let mut dict_mask_data = Vec::new();
-    let mut bloom_offsets = Vec::with_capacity(n + 1);
-    let mut bloom_data = Vec::new();
     dict_mask_offsets.push(0u32);
-    bloom_offsets.push(0u32);
-    let mut push_skip_index = |entry: Option<&Bytes>,
-                               data: &mut Vec<u8>,
-                               offsets: &mut Vec<u32>|
-     -> Result<(), IoError> {
-        if let Some(bytes) = entry.filter(|b| b.len() <= *skip_index_budget) {
-            *skip_index_budget -= bytes.len();
-            data.extend_from_slice(bytes);
-        }
-        offsets.push(
-            u32::try_from(data.len())
-                .map_err(|_| IoError::overflow("Goose skip index pool exceeds 4 GiB"))?,
-        );
-        Ok(())
-    };
 
     let mut dict_spans: Vec<fb::IndexedBlockSpan> = Vec::new();
     let mut fsst_spans: Vec<fb::IndexedBlockSpan> = Vec::new();
     let mut zstd_dict_spans: Vec<fb::IndexedBlockSpan> = Vec::new();
+    let mut bloom_spans: Vec<fb::IndexedBlockSpan> = Vec::new();
     let mut chunk_metadata = Vec::new();
 
     // Column-major order: `chunk_idx = col_idx * s + stripe_idx`.
@@ -1864,12 +1863,21 @@ fn encode_stripe_batch_fb<'a>(
             max_offsets.push(max_off);
 
             let p = &col.paged;
-            push_skip_index(
-                p.page_dict_masks.as_ref(),
-                &mut dict_mask_data,
-                &mut dict_mask_offsets,
-            )?;
-            push_skip_index(p.bloom_filter.as_ref(), &mut bloom_data, &mut bloom_offsets)?;
+            if let Some(bytes) = p
+                .page_dict_masks
+                .as_ref()
+                .filter(|b| b.len() <= *skip_index_budget)
+            {
+                *skip_index_budget -= bytes.len();
+                dict_mask_data.extend_from_slice(bytes);
+            }
+            dict_mask_offsets.push(
+                u32::try_from(dict_mask_data.len())
+                    .map_err(|_| IoError::overflow("Goose skip index pool exceeds 4 GiB"))?,
+            );
+            if let Some(b) = col.bloom {
+                bloom_spans.push(fb::IndexedBlockSpan::new(chunk_idx, 0, &b.to_fb()));
+            }
             paged_data_offset.push(p.data_offset);
             paged_data_len.push(p.data_len);
             paged_page_index.push(p.page_index.to_fb());
@@ -1914,11 +1922,11 @@ fn encode_stripe_batch_fb<'a>(
     let min_scalars = encode_packed_pool(fbb, &min_offsets, &min_data);
     let max_scalars = encode_packed_pool(fbb, &max_offsets, &max_data);
     let page_dict_masks = encode_packed_pool(fbb, &dict_mask_offsets, &dict_mask_data);
-    let bloom_filters = encode_packed_pool(fbb, &bloom_offsets, &bloom_data);
     let dict_spans_v = (!dict_spans.is_empty()).then(|| fbb.create_vector(&dict_spans));
     let fsst_spans_v = (!fsst_spans.is_empty()).then(|| fbb.create_vector(&fsst_spans));
     let zstd_dict_spans_v =
         (!zstd_dict_spans.is_empty()).then(|| fbb.create_vector(&zstd_dict_spans));
+    let bloom_spans_v = (!bloom_spans.is_empty()).then(|| fbb.create_vector(&bloom_spans));
     let chunk_metadata_v = (!chunk_metadata.is_empty()).then(|| fbb.create_vector(&chunk_metadata));
 
     Ok(Some(fb::StripeBatch::create(
@@ -1945,7 +1953,7 @@ fn encode_stripe_batch_fb<'a>(
             blob_spans: None,
             chunk_metadata: chunk_metadata_v,
             page_dict_masks,
-            bloom_filters,
+            bloom_spans: bloom_spans_v,
         },
     )))
 }
