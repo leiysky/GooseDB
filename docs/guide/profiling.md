@@ -26,6 +26,8 @@ In a completed job's JSON profile, compare a scan's `metrics.morsels_processed` 
 
 A worker stage root can also have `metrics.fragment_reads`. This covers successful remote storage operations for that fragment. `get_requests` and `get_bytes` measure origin reads and their returned payload. `stat_requests` counts metadata operations. Internal HTTP retries, local cache hits and coordinator planning reads do not add operations to these counters. Compare `get_ms` and `stat_ms` separately. These cumulative durations overlap across concurrent requests and cannot be added to wall time.
 
+The query root reports `metrics.coordinator_parquet_footers` for reads outside worker fragments, including server-local execution. A worker stage reports `metrics.fragment_reads.parquet_footers`. Both count completed Parquet footer fetches through the object store. Compare `opens`, logical `ranges` and returned `bytes`. A footer larger than the initial tail adds one prefix range. Cached reads count here, so these bytes may overlap origin reads and must not be added to them. A new statement starts a new coordinator count. Repeated opens within that statement count again.
+
 The worker logs the same counters per attempt in `fragment_finished`, using nanoseconds for durations. Use the execution, stage, fragment and attempt IDs to find an outlier. Upgrade workers and the coordinator together for this profile layout.
 
 ## 2. Offline HTML Operator Profiles (`goose sql --profile`)

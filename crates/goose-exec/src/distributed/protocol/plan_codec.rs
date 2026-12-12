@@ -1936,7 +1936,7 @@ pub fn encode_profile_node(w: &mut BufWriter, p: &ExecutionProfileNode) {
         w.u64(scan.claim_ns);
     }
     let reads = &p.metrics.fragment_reads;
-    let present = reads.get_requests != 0 || reads.stat_requests != 0;
+    let present = reads.recorded();
     w.bool(present);
     if present {
         w.u64(reads.get_requests);
@@ -1944,6 +1944,9 @@ pub fn encode_profile_node(w: &mut BufWriter, p: &ExecutionProfileNode) {
         w.u64(reads.get_ns);
         w.u64(reads.stat_requests);
         w.u64(reads.stat_ns);
+        w.u64(reads.parquet_footers.opens);
+        w.u64(reads.parquet_footers.ranges);
+        w.u64(reads.parquet_footers.bytes);
     }
     w.write_slice(&p.children, encode_profile_node);
 }
@@ -2044,6 +2047,11 @@ fn decode_profile_node_body(
                 get_ns: r.u64()?,
                 stat_requests: r.u64()?,
                 stat_ns: r.u64()?,
+                parquet_footers: goose_vector::FooterReads {
+                    opens: r.u64()?,
+                    ranges: r.u64()?,
+                    bytes: r.u64()?,
+                },
             }
         } else {
             Default::default()

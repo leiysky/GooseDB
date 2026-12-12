@@ -23,6 +23,7 @@ mod scan_budget;
 pub use container_memory::ContainerMemory;
 pub use container_memory::RetainedBuffer;
 pub use deadline::QueryDeadline;
+pub use scan_budget::FooterReads;
 pub use scan_budget::FragmentAttempt;
 pub use scan_budget::FragmentReads;
 pub use scan_budget::NO_FLOW_OP;

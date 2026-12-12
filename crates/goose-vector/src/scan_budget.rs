@@ -32,6 +32,7 @@ mod read_limits;
 mod work;
 use read_limits::ReadAdmission;
 pub use read_limits::ReadLimits;
+pub use work::FooterReads;
 pub use work::FragmentReads;
 pub use work::ScanInventory;
 pub use work::ScanOccurrences;
@@ -94,6 +95,7 @@ struct ScanProgress {
     bytes: AtomicU64,
     prefetch_resident_bytes: AtomicU64,
     s3_bytes_read: AtomicU64,
+    coordinator_footers: work::FooterCounters,
 }
 
 impl ScanProgress {
@@ -570,6 +572,21 @@ mod tests {
         let replay = job.clone().with_scan_shard(1, 3, 0, 2);
         first.clone().observe_remote_get(256, 10);
         first.observe_remote_get(128, 4);
+        first.observe_parquet_footer(100, 64);
+        let before = job.coordinator_footers();
+        job.with_stage_limit(None).observe_parquet_footer(20, 64);
+        assert_eq!(
+            job.coordinator_footers().since(before),
+            FooterReads {
+                opens: 1,
+                ranges: 1,
+                bytes: 64
+            }
+        );
+        assert_eq!(
+            job.coordinator_footers().since(job.coordinator_footers()),
+            FooterReads::default()
+        );
         other.observe_remote_stat(82);
         assert_eq!(
             first.fragment_reads(),
@@ -577,6 +594,11 @@ mod tests {
                 get_requests: 2,
                 get_bytes: 384,
                 get_ns: 14,
+                parquet_footers: FooterReads {
+                    opens: 1,
+                    ranges: 2,
+                    bytes: 100
+                },
                 ..Default::default()
             }
         );

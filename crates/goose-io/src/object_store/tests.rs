@@ -709,6 +709,8 @@ fn footer_opens_issue_the_fewest_requests_for_each_store_and_length_source() {
         ),
     ];
     for (data, known_size, suffix_reads, expected) in cases {
+        let budget = goose_vector::ScanByteBudget::tracked(None);
+        let _scope = budget.enter();
         let (opened, requests) = open_footer(data, known_size, suffix_reads);
         let (file_len, meta, footer, tail) = opened.unwrap();
         let case = format!(
@@ -716,6 +718,18 @@ fn footer_opens_issue_the_fewest_requests_for_each_store_and_length_source() {
             data.len()
         );
         assert_eq!(requests, expected, "{case}");
+        let reads = budget.coordinator_footers();
+        assert_eq!(reads.opens, 1, "{case}");
+        assert_eq!(
+            reads.ranges,
+            expected.iter().filter(|r| !matches!(r, Head(_))).count() as u64,
+            "{case}"
+        );
+        assert_eq!(
+            reads.bytes,
+            len(data).min(prefetch).max(footer_of(data).len() as u64),
+            "{case}"
+        );
         assert_eq!(file_len, len(data), "{case}");
         assert_eq!(&footer[..], footer_of(data), "{case}");
         assert_eq!(&data[data.len() - tail.len()..], &tail[..], "{case}");

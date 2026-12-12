@@ -808,6 +808,11 @@ mod profile_tests {
                 get_ns: 31,
                 stat_requests: 4,
                 stat_ns: 10,
+                parquet_footers: goose_vector::FooterReads {
+                    opens: 2,
+                    ranges: 3,
+                    bytes: 97,
+                },
             };
             let mut measured_wire = BufWriter::new();
             encode_profile_node(&mut measured_wire, &measured);
@@ -823,6 +828,14 @@ mod profile_tests {
             assert_eq!(merged.scan_timing.sampled_cpu_ns, 30);
             assert_eq!(merged.fragment_reads.get_bytes, 466);
             assert_eq!(merged.fragment_reads.stat_requests, 8);
+            assert_eq!(
+                merged.fragment_reads.parquet_footers,
+                goose_vector::FooterReads {
+                    opens: 4,
+                    ranges: 6,
+                    bytes: 194
+                }
+            );
             let read = decode_profile_node(&mut BufReader::new(&w.buf)).unwrap();
             assert!(!read.metrics.scan_timing.recorded());
             assert_eq!(read.kind, node.kind);

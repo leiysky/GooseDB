@@ -1316,8 +1316,8 @@ fn read_shuffle_counters(
 }
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3MB carries scan timing and fragment storage counters on profile nodes.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3MB");
+/// X3MC carries scan timing, storage operations and Parquet footer reads.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3MC");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
