@@ -70,6 +70,21 @@ spec:
             - name: auth
               mountPath: /etc/goose-auth
               readOnly: true
+          # Service discovery can lag the coordinator's readiness probe. Check
+          # from this pod before the first registration and keep goose as PID 1.
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              # Resolve the service again on each attempt.
+              retries=6
+              until curl -fsS -o /dev/null --max-time 2 "${GOOSE_COORDINATOR_URL}/readyz"; do
+                [ "$retries" -gt 0 ] || exit 1
+                retries=$((retries - 1))
+                sleep 1
+              done
+              exec /usr/local/bin/goose "$@"
+            - goose
           # Worker thread count and memory budgets derive automatically from container
           # cgroup limits; do not hardcode --threads unless overriding CPU quota.
           args:
