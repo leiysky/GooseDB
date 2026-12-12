@@ -30,20 +30,6 @@ async function copyInstall() {
   }
 }
 
-const heroStages = computed(() =>
-  isZh.value
-    ? [
-        { tier: '一只鹅 · 笔记本', meta: 'pygoose / CLI 进程内', accent: false },
-        { tier: '单机深水区', meta: '内存预算与 NVMe 落盘', accent: false },
-        { tier: '一群鹅 · 云端雁阵', meta: '无状态弹性 Worker 集群', accent: true },
-      ]
-    : [
-        { tier: 'ONE GOOSE · LAPTOP', meta: 'pygoose / CLI in-process', accent: false },
-        { tier: 'BOUNDED NVME', meta: 'memory cap & disk spill', accent: false },
-        { tier: 'A FLOCK · CLOUD SCALE', meta: 'stateless workers', accent: true },
-      ],
-)
-
 const examples = computed(() => [
   {
     label: 'Laptop (Python)',
@@ -109,44 +95,6 @@ mount lake iceberg "s3://company-warehouse/sales" {
 docker compose -f deploy/compose.yaml up --build`,
   },
 ])
-
-const continuumPillars = computed(() =>
-  isZh.value
-    ? [
-        {
-          index: '01',
-          title: '一致 SQL 语义与差分对拍验证',
-          body: '每次提交均在同一参考真值下对拍验证进程内执行、磁盘落盘与多 Worker TCP 分布式执行的结果一致性。',
-        },
-        {
-          index: '02',
-          title: '真正无状态的弹性扩缩',
-          body: 'Worker 在查询之间不驻留任何元数据或表状态——TB 级大表连接时可按需扩容至数十节点，空闲时直接缩容归零。',
-        },
-        {
-          index: '03',
-          title: '自适应 Shuffle 与受限落盘',
-          body: 'Coordinator 统一完成一次 Iceberg 清单裁剪；Worker 在严格内存上限下流式传输 LZ4 压缩的 TCP 交换数据或经对象存储暂存分片。',
-        },
-      ]
-    : [
-        {
-          index: '01',
-          title: 'Identical SQL & Differential Parity',
-          body: 'Every PR verifies the same SQL across in-process, disk-spilling, and multi-worker TCP execution against a reference oracle.',
-        },
-        {
-          index: '02',
-          title: 'True Stateless Elasticity',
-          body: 'Workers store no catalog or table state between queries — burst to dozens of nodes for terabyte joins and scale to zero when idle.',
-        },
-        {
-          index: '03',
-          title: 'Adaptive Shuffle & Bounded Spill',
-          body: 'Coordinator prunes Iceberg manifests once; workers stream LZ4-compressed TCP exchanges or stage through object storage under strict memory caps.',
-        },
-      ],
-)
 
 const reproCode = `# 1. Install both engines (GooseDB + exact DuckDB baseline)
 pip install duckdb==2.0.1 && cargo x tpchgen --sf 100 --out ./data/tpch-sf100
@@ -385,25 +333,10 @@ async function copyRepro() {
               }}
             </span>
           </div>
-
-          <div
-            class="hero-scale-strip"
-            role="list"
-            :aria-label="isZh ? '从笔记本到云端集群的扩展路径' : 'Scale continuum from laptop to cloud cluster'"
-          >
-            <template v-for="(stage, idx) in heroStages" :key="stage.tier">
-              <div class="hero-scale-step" :class="{ 'is-cloud': stage.accent }" role="listitem">
-                <span class="hero-scale-tier">{{ stage.tier }}</span>
-                <span class="hero-scale-sep" aria-hidden="true"> · </span>
-                <span class="hero-scale-meta">{{ stage.meta }}</span>
-              </div>
-              <span v-if="idx < heroStages.length - 1" class="hero-scale-arrow" aria-hidden="true">→</span>
-            </template>
-          </div>
         </div>
 
         <div class="hero-focal">
-          <BrandDrawing :lang="props.lang" />
+          <BrandDrawing />
         </div>
       </div>
     </section>
@@ -467,19 +400,9 @@ async function copyRepro() {
     <section id="continuum" class="home-section" aria-labelledby="continuum-heading">
       <div class="section-head">
         <div>
-          <span class="section-kicker font-tech-label">
-            {{ isZh ? '// 一只鹅，一群鹅 · 原生分布式架构' : '// ONE GOOSE, A FLOCK OF GEESE · NATIVELY DISTRIBUTED' }}
-          </span>
           <h2 id="continuum-heading">
             {{ isZh ? '从笔记本到云端集群' : 'From Laptop to Cloud Scale' }}
           </h2>
-          <p class="section-desc">
-            {{
-              isZh
-                ? '在笔记本上，GooseDB 直接在应用进程里执行 SQL。连接云端集群后，协调节点把同一条 SQL 拆成任务，交给多个无状态 Worker 并行读取 S3 上的数据。两端共用同一套 Rust 算子。'
-                : 'On your laptop, GooseDB runs SQL inside your application. Connect to a cluster and the coordinator divides the same query among stateless workers that read from S3 in parallel. Both use the same Rust operators.'
-            }}
-          </p>
         </div>
         <a
           :href="withBase(isZh ? '/zh/guide/cluster/coordinator-and-workers' : '/guide/cluster/coordinator-and-workers')"
@@ -490,206 +413,34 @@ async function copyRepro() {
       </div>
 
       <div class="card continuum-card">
-        <header class="card-hd">
-          <span class="card-title">
-            {{
-              isZh
-                ? '同一条 SQL，从进程内执行到分布式执行'
-                : 'One SQL query, from in-process execution to a distributed plan'
-            }}
-          </span>
-          <span class="font-tech-label">{{ isZh ? '同构算子 · 零改写扩缩' : 'IDENTICAL CORE · 1 → N → 0' }}</span>
-        </header>
-
-        <div class="continuum-svg-wrap">
-          <svg
-            class="blueprint-svg continuum-svg"
-            viewBox="0 0 1040 310"
-            fill="none"
-            role="img"
-            :aria-label="
-              isZh
-                ? 'GooseDB 一只鹅到一群鹅架构连续体：Zone 01 笔记本单鹅进程内引擎经 goose serve 零改写分布式规划器扇出至 Zone 02 云端无状态雁阵集群直读 Iceberg 与 Parquet'
-                : 'GooseDB architectural continuum from Zone 01 one goose in-process on laptop through goose serve distributed planner to Zone 02 stateless cloud flock over S3 and Iceberg'
-            "
-          >
-            <defs>
-              <symbol id="cp-goose-solid" viewBox="0 0 32 32">
-                <path
-                  d="M23.8 5.9 C25.9 6.6 28.2 7.3 30.3 8.1 C31.0 8.3 31.0 9.1 30.3 9.3 C28.6 9.8 26.4 9.8 24.0 9.7 C23.4 8.5 23.4 7.1 23.8 5.9 Z"
-                  fill="var(--accent)"
-                />
-                <path
-                  fill-rule="evenodd"
-                  clip-rule="evenodd"
-                  d="M24.2 6.0 C23.3 3.9 21.5 2.8 19.4 2.8 C16.8 2.8 15.2 4.7 15.4 7.2 C15.6 9.5 17.0 11.4 16.8 14.4 C16.6 17.8 13.8 20.0 9.6 20.4 C6.6 20.6 4.0 19.8 2.2 18.6 C1.6 18.2 1.2 18.8 1.6 19.6 C3.0 22.8 6.0 26.8 11.4 28.4 C16.8 30.0 22.8 29.2 26.0 25.8 C28.0 23.6 27.8 20.4 25.0 18.2 C22.2 16.2 20.8 14.2 21.2 12.0 C21.6 10.4 22.7 9.8 24.4 9.7 Z M19.3 6.0 a1.15 1.15 0 1 1 2.3 0 a1.15 1.15 0 1 1 -2.3 0 Z"
-                  fill="var(--ink)"
-                />
-              </symbol>
-              <symbol id="cp-goose-elastic" viewBox="0 0 32 32">
-                <path
-                  d="M23.8 5.9 C25.9 6.6 28.2 7.3 30.3 8.1 C31.0 8.3 31.0 9.1 30.3 9.3 C28.6 9.8 26.4 9.8 24.0 9.7 C23.4 8.5 23.4 7.1 23.8 5.9 Z"
-                  fill="var(--accent)"
-                />
-                <path
-                  d="M24.2 6.0 C23.3 3.9 21.5 2.8 19.4 2.8 C16.8 2.8 15.2 4.7 15.4 7.2 C15.6 9.5 17.0 11.4 16.8 14.4 C16.6 17.8 13.8 20.0 9.6 20.4 C6.6 20.6 4.0 19.8 2.2 18.6 C1.6 18.2 1.2 18.8 1.6 19.6 C3.0 22.8 6.0 26.8 11.4 28.4 C16.8 30.0 22.8 29.2 26.0 25.8 C28.0 23.6 27.8 20.4 25.0 18.2 C22.2 16.2 20.8 14.2 21.2 12.0 C21.6 10.4 22.7 9.8 24.4 9.7 Z"
-                  fill="var(--accent-soft)"
-                  stroke="var(--accent)"
-                  stroke-width="1.5"
-                  stroke-dasharray="2.6 1.8"
-                />
-                <circle cx="20.45" cy="6.0" r="1.15" fill="var(--accent)" />
-              </symbol>
-            </defs>
-
-            <!-- Zone outer frames -->
-            <rect x="14" y="14" width="288" height="282" rx="8" class="bp-zone" />
-            <path d="M14 54H302" class="bp-zone-rule" />
-
-            <rect x="326" y="14" width="296" height="282" rx="8" class="bp-zone bp-zone-bridge" />
-            <path d="M326 54H622" class="bp-zone-rule" />
-
-            <rect x="652" y="14" width="374" height="282" rx="8" class="bp-zone bp-zone-cloud" />
-            <path d="M652 54H1026" class="bp-zone-rule" />
-
-            <!-- Zone headers + Single Goose vs V-Flock emblems -->
-            <use href="#cp-goose-solid" x="266" y="21" width="24" height="24" />
-            <text x="26" y="31" class="bp-zone-kicker">
-              {{ isZh ? 'ZONE 01 · 一只鹅（笔记本进程内）' : 'ZONE 01 · ONE GOOSE (LAPTOP)' }}
-            </text>
-            <text x="26" y="46" class="bp-zone-meta">
-              {{ isZh ? '1 Process · 0 Daemons（单进程零守护）' : '1 Process · 0 Daemons · Solo Engine' }}
-            </text>
-
-            <text x="338" y="31" class="bp-zone-kicker bp-tag-accent">
-              {{ isZh ? 'BRIDGE · 分布式查询规划' : 'BRIDGE · DISTRIBUTED PLANNER' }}
-            </text>
-            <text x="338" y="46" class="bp-zone-meta">
-              {{ isZh ? 'goose serve Coordinator · Stage DAG' : 'goose serve Coordinator · Stage DAG' }}
-            </text>
-
-            <!-- Mini 3-Goose V-Formation emblem in Zone 02 header -->
-            <path d="M970 24L998 34L970 44" stroke="var(--accent)" stroke-width="1.2" opacity=".7" />
-            <use href="#cp-goose-elastic" x="959" y="16" width="16" height="16" />
-            <use href="#cp-goose-elastic" x="959" y="34" width="16" height="16" />
-            <use href="#cp-goose-solid" x="989" y="24" width="20" height="20" />
-            <text x="664" y="31" class="bp-zone-kicker bp-tag-accent">
-              {{ isZh ? 'ZONE 02 · 一群鹅（云端无状态雁阵）' : 'ZONE 02 · A FLOCK OF GEESE (CLOUD)' }}
-            </text>
-            <text x="664" y="46" class="bp-zone-meta">
-              {{ isZh ? '无状态 Worker · 按需扩缩' : 'Stateless workers · Scale to zero' }}
-            </text>
-
-            <!-- Inter-zone & internal routing vectors -->
-            <!-- Zone 01 internal + bridge to Coordinator -->
-            <path d="M158 112V126M290 89H338M474 112V128" class="bp-trace-active" />
-            <path d="M158 218V232M290 154H338M474 180V196M610 253H664" class="bp-trace-dashed" />
-
-            <!-- Coordinator Stage DAG fan-out bus to Zone 02 Workers -->
-            <path d="M610 154H637V63H959M719 63V73M839 63V73M959 63V73" class="bp-trace-active" />
-            <!-- Peer worker TCP shuffle + vertical data fabric rails -->
-            <path d="M774 99H784M894 99H904M719 125V139M839 125V139M959 125V139" class="bp-trace-active" />
-            <path d="M719 209V224M839 209V224M959 209V224" class="bp-trace" />
-
-            <!-- Zone 01 Boxes -->
-            <rect x="26" y="66" width="264" height="46" rx="5" class="bp-box" />
-            <text x="36" y="84" class="bp-tag">pygoose · goose CLI · Rust / C11 ABI</text>
-            <text x="36" y="100" class="bp-sub">
-              {{ isZh ? '进程内直接调用，无需网络与服务端' : 'In-process calls, zero network hop' }}
-            </text>
-
-            <rect x="26" y="126" width="264" height="92" rx="7" class="bp-core-chamber" />
-            <path d="M26 138V126H38M278 126H290V138M26 206V218H38M278 218H290V206" class="bp-core-corners" />
-            <text x="158" y="148" text-anchor="middle" class="bp-core-title">GooseDB Core</text>
-            <text x="158" y="166" text-anchor="middle" class="bp-sub">Morsel Vector Engine</text>
-            <text x="158" y="183" text-anchor="middle" class="bp-sub">MemoryPool + NVMe Spill</text>
-            <text x="158" y="202" text-anchor="middle" class="bp-core-caption">ZERO-COPY ARROW ABI</text>
-
-            <rect x="26" y="232" width="264" height="50" rx="5" class="bp-box" />
-            <text x="36" y="251" class="bp-tag">{{ isZh ? '本地开放文件直读' : 'LOCAL OPEN FORMATS' }}</text>
-            <text x="36" y="268" class="bp-sub">Parquet / Iceberg / CSV / JSONL</text>
-
-            <!-- Center Bridge Boxes -->
-            <rect x="338" y="66" width="272" height="46" rx="5" class="bp-box bp-box-active" />
-            <text x="348" y="84" class="bp-tag bp-tag-accent">
-              {{ isZh ? '同一套 SQL 与优化器' : 'SAME SQL & OPTIMIZER' }}
-            </text>
-            <text x="348" y="100" class="bp-sub">
-              {{ isZh ? '代价连接重排 · 子查询解关联' : 'Join order · Subquery decorrelation' }}
-            </text>
-
-            <rect x="338" y="128" width="272" height="52" rx="5" class="bp-box bp-box-active" />
-            <text x="348" y="147" class="bp-tag bp-tag-accent">STAGE DAG &amp; EXCHANGE CUT</text>
-            <text x="348" y="165" class="bp-sub">
-              {{ isZh ? 'Hash / Broadcast 切分与分片并发调度' : 'Hash / Broadcast cut · Fragment plan' }}
-            </text>
-
-            <rect x="338" y="196" width="272" height="86" rx="5" class="bp-box" />
-            <text x="348" y="214" class="bp-tag">
-              {{ isZh ? 'COORDINATOR 裁剪与多租户治理' : 'COORDINATOR PRUNING & GOVERNANCE' }}
-            </text>
-            <text x="348" y="233" class="bp-sub">· Iceberg Snapshot &amp; Manifest Pruning</text>
-            <text x="348" y="250" class="bp-sub">· Runtime Bloom Broadcast</text>
-            <text x="348" y="267" class="bp-sub">· Multi-Tenant WFQ Admission</text>
-
-            <!-- Zone 02 Cloud Scale Fleet Boxes (Each worker carries a geometric Goose glyph) -->
-            <!-- 3 Parallel Stateless Workers -->
-            <rect x="664" y="73" width="110" height="52" rx="5" class="bp-box bp-box-active" />
-            <use href="#cp-goose-solid" x="750" y="78" width="18" height="18" />
-            <text x="674" y="91" class="bp-tag">Worker · 01</text>
-            <text x="674" y="106" class="bp-sub-mono">goose worker</text>
-            <text x="674" y="118" class="bp-sub">{{ isZh ? '同构无状态算子' : 'Same Morsel Core' }}</text>
-
-            <rect x="784" y="73" width="110" height="52" rx="5" class="bp-box bp-box-active" />
-            <use href="#cp-goose-solid" x="870" y="78" width="18" height="18" />
-            <text x="794" y="91" class="bp-tag bp-tag-accent">Worker · 02</text>
-            <text x="794" y="106" class="bp-sub-mono">goose worker</text>
-            <text x="794" y="118" class="bp-sub">{{ isZh ? '同构无状态算子' : 'Same Morsel Core' }}</text>
-
-            <rect x="904" y="73" width="110" height="52" rx="5" class="bp-box bp-box-dashed" />
-            <use href="#cp-goose-elastic" x="990" y="78" width="18" height="18" />
-            <text x="914" y="91" class="bp-tag bp-tag-accent">Worker · N</text>
-            <text x="914" y="106" class="bp-sub-mono">{{ isZh ? '按需扩容' : 'Scale out' }}</text>
-            <text x="914" y="118" class="bp-sub">{{ isZh ? '空闲可缩至 0' : 'Scale to 0' }}</text>
-
-            <!-- Dual Exchange & Cache Fabric -->
-            <rect x="664" y="139" width="350" height="70" rx="5" class="bp-box bp-box-active" />
-            <text x="676" y="158" class="bp-tag bp-tag-accent">
-              {{ isZh ? 'ADAPTIVE SHUFFLE 与多级字节缓存' : 'ADAPTIVE SHUFFLE & CACHE FABRIC' }}
-            </text>
-            <text x="676" y="176" class="bp-sub">
-              Direct TCP (LZ4) ⇄ Object-Store Shuffle
-            </text>
-            <text x="676" y="194" class="bp-sub">
-              L1/L2 Byte-Range Cache · Bounded NVMe Spill
-            </text>
-
-            <!-- Cloud Object Storage Plane -->
-            <rect x="664" y="224" width="350" height="58" rx="5" class="bp-box bp-box-storage" />
-            <text x="676" y="245" class="bp-tag">CLOUD OBJECT STORAGE (S3 · GCS · R2 · OSS)</text>
-            <text x="676" y="265" class="bp-sub">Apache Iceberg (v1–v3) &amp; Parquet</text>
-
-            <!-- Vector junction dots -->
-            <g class="bp-dot-accent">
-              <circle cx="290" cy="89" r="3" />
-              <circle cx="338" cy="89" r="3" />
-              <circle cx="610" cy="154" r="3.2" />
-              <circle cx="719" cy="73" r="2.8" />
-              <circle cx="839" cy="73" r="2.8" />
-              <circle cx="959" cy="73" r="2.8" />
-              <circle cx="664" cy="253" r="2.8" />
+        <div class="scale-diagram">
+          <svg viewBox="0 0 900 174" fill="none" aria-hidden="true">
+            <g stroke="var(--accent)" stroke-width="2">
+              <path d="M237 87H424 M476 87H654 M550 87l47-54h57 M550 87l47 54h57" />
+              <circle cx="550" cy="87" r="4" fill="var(--accent)" />
+              <path d="M340 81l7 6-7 6 M640 81l7 6-7 6" />
             </g>
+            <g stroke="var(--ink)" stroke-width="2.5" stroke-linejoin="round">
+              <rect x="72" y="39" width="156" height="96" rx="8" />
+              <path d="M72 135l-16 11h188l-16-11" />
+              <rect x="424" y="61" width="52" height="52" rx="8" />
+              <rect x="411" y="48" width="78" height="78" rx="14" stroke="var(--accent)" stroke-dasharray="5 5" />
+              <g v-for="y in [33,87,141]" :key="y" :transform="'translate(654 ' + y + ')'">
+                <rect y="-21" width="192" height="42" rx="6" fill="var(--surface)" />
+                <use href="#bd-goose-solid" x="12" y="-16" width="32" height="32" stroke="none" />
+                <path d="M70 0h70" stroke="var(--border-strong)" />
+                <circle cx="169" r="4" stroke="none" fill="var(--accent)" />
+              </g>
+            </g>
+            <use href="#bd-goose-solid" x="116" y="53" width="68" height="68" />
+            <use href="#bd-goose-solid" x="432" y="69" width="36" height="36" />
           </svg>
-        </div>
-
-        <div class="continuum-pillars">
-          <div v-for="pillar in continuumPillars" :key="pillar.index" class="continuum-pillar">
-            <span class="pillar-idx font-tech-label">{{ pillar.index }} //</span>
-            <h3>{{ pillar.title }}</h3>
-            <p>{{ pillar.body }}</p>
+          <div class="scale-labels">
+            <span>{{ isZh ? '进程内' : 'In-process' }}</span>
+            <span>{{ isZh ? '协调节点' : 'Coordinator' }}</span>
+            <span>{{ isZh ? '无状态节点' : 'Workers' }}</span>
           </div>
         </div>
-
         <nav class="arch-shortcuts" :aria-label="isZh ? '架构章节快捷入口' : 'Architecture topic shortcuts'">
           <span class="font-tech-label">{{ isZh ? '架构深潜：' : 'DEEP DIVES:' }}</span>
           <a v-for="s in archShortcuts" :key="s.href" :href="withBase(s.href)" class="arch-shortcut-link">
