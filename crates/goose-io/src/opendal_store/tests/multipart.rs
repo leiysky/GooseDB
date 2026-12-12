@@ -378,10 +378,12 @@ fn concurrent_multipart_upload_cancellation_aborts_in_flight_parts() {
                 s.set_nonblocking(false).unwrap();
                 s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut r = BufReader::new(&mut s);
-                let headers = super::read_headers(&mut r);
-                if headers.is_empty() {
+                // Once two parts stall, cancellation may close another accepted
+                // socket before its first request byte. Keep partial headers strict.
+                if std::io::BufRead::fill_buf(&mut r).unwrap().is_empty() && cancel.load(Ordering::Acquire) {
                     return;
                 }
+                let headers = super::read_headers(&mut r);
                 let line = headers.lines().next().unwrap().to_owned();
                 let len = content_length(&headers);
                 let _ = std::io::copy(&mut r.take(len), &mut std::io::sink());
