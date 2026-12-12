@@ -88,6 +88,12 @@ For the operator tree of an ordinary local or remote query, save it from the sam
 goose sql --profile --export operators.html 'SELECT count(*) FROM sample.tpch.orders'
 ```
 
+For a query routed to workers, open **Critical path** in the offline HTML report.
+**Saved at 2×** estimates how much sooner the last reply would arrive if one
+stage group took half as long. **Show all groups** reveals parallel branches
+that can limit the gain. The [replay rules](../architecture/observability.md#critical-path-and-counterfactuals)
+explain the measured window and the independent estimates.
+
 In the REPL, enter `.profile --export operators.html` (or `.profile --export --no-sql operators.html`) and run a query. Each completed query replaces the profile in that file. Use `.profile off` to clear the export destination. SQL exports contain the operator metrics. Use `goose profile` when you also need the sampled CPU stacks and timeline.
 
 `profile.json` records the query window, OS thread IDs, physical operator

@@ -97,6 +97,8 @@ pub struct ShuffleEdgeDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShuffleProfileDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critical_path: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<Value>,
     #[serde(default)]
@@ -306,6 +308,7 @@ pub fn execution_profile_to_dto(profile: &ExecutionProfile) -> Option<ProfileNod
     root.stage_memory
         .sort_unstable_by_key(|entry| entry.stage_id);
     root.shuffle = profile.shuffle.as_ref().map(|edges| ShuffleProfileDto {
+        critical_path: None,
         stages: Vec::new(),
         truncated: false,
         prior_attempt_missing: edges.prior_attempt_missing,
@@ -333,7 +336,7 @@ pub fn execution_profile_to_dto(profile: &ExecutionProfile) -> Option<ProfileNod
     });
     if let Some(shuffle) = &mut root.shuffle {
         if let Some(tails) = &profile.task_tails {
-            task_tails::collect(shuffle, tails);
+            task_tails::collect(shuffle, tails, profile);
         }
         task_tails::limit_tree(&mut root);
     }

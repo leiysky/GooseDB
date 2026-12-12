@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { ProfileNodeDto, TaskAttempt, TaskStage } from "../types";
+import type { CriticalPath, ProfileNodeDto, TaskAttempt, TaskStage } from "../types";
 import { ProfileDag } from "./ProfileDag";
 import { ShuffleHeatmap } from "./ShuffleHeatmap";
 import { endpointLabel, summarizeShuffle } from "../lib/shuffleHeatmap";
@@ -263,6 +263,62 @@ function Measurements({ selection, report, locate }: { selection: Selection; rep
 
 const phaseNames = ["Execution CPU", "Upstream wait", "Send credit wait", "Spill I/O", "Unobserved", "Wait for other drivers"];
 const ms = (ns: number | null | undefined) => ns == null ? "–" : number(ns / 1e6);
+
+const scenarios: Record<string, string> = {
+  balanced_fragments: "Equalize fragment durations within each stage",
+  credit_wait: "Remove sampled send credit waits",
+  upstream_wait: "Remove sampled upstream waits",
+  spill_io: "Remove sampled spill I/O",
+  driver_tail: "Remove sampled waits for the last driver",
+  scan_io: "Remove sampled scan I/O",
+  pool_queue_wait: "Remove sampled pool queue waits",
+  dispatch_gaps: "Remove gaps after dependencies finish",
+};
+
+function CriticalPathReport({analysis}: {analysis?: CriticalPath}) {
+  const [showAll, setShowAll] = useState(false);
+  if (!analysis || "unavailable" in analysis) {
+    return <p className="offline-caption">Critical path unavailable. {analysis?.unavailable ?? "This capture has no recorded stage dependencies."}</p>;
+  }
+  const {span_ns: span, groups, path, savings_ns} = analysis;
+  const origin = Math.min(...groups.map(g => g.start_ns));
+  const pct = (ns: number) => 100 * ns / Math.max(1, span);
+  const visible = groups.filter(g => showAll || path.includes(g.id)).sort((a,b) => a.start_ns - b.start_ns);
+  const names = new Map(groups.map(g => [g.id, g.stages.join(" + ")]));
+  return <section className="offline-path">
+    <h2>Critical path</h2>
+    <div className="offline-tools">
+      <strong>{ms(span)} ms</strong> from first dispatch to last reply
+      {path.length < groups.length && <button type="button" onClick={() => setShowAll(!showAll)}>
+        {showAll ? "Show only the critical path" : `Show all ${groups.length} groups`}
+      </button>}
+    </div>
+    <p className="offline-caption">Highlighted stages form one observed path. A + joins two streaming stages that ran together. The last column estimates time saved if only that group took half as long.</p>
+    <div className="offline-path-scroll">
+      <table className="goose-table"><thead><tr><th>Stage</th><th>Operators</th><th>After</th><th>Measured interval</th>
+        <th>Span (ms)</th><th>Gap (ms)</th><th>Saved at 2× (ms)</th></tr></thead>
+        <tbody>{visible.map(g => <tr key={g.id} className={path.includes(g.id) ? "selected" : ""}>
+          <td>{names.get(g.id)}</td><td>{g.operators?.join(" · ") || "–"}</td>
+          <td>{g.predecessors.map(id => names.get(id)).join(", ") || "–"}</td>
+          <td><div className="offline-path-track" title={`${ms(g.start_ns - origin)}–${ms(g.end_ns - origin)} ms`}>
+            <div style={{marginLeft: `${pct(g.start_ns - origin)}%`, width: `${pct(g.end_ns - g.start_ns)}%`}} />
+          </div></td>
+          <td>{ms(g.end_ns - g.start_ns)}</td><td>{ms(g.gap_ns)}</td><td>{ms(g.half_span_savings_ns)}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>
+    <h3>Counterfactual estimates</h3>
+    <p className="offline-caption">Each replay changes one condition and recomputes the longest path with the same dependencies. Changes in resource contention are unmodeled. Savings overlap and cannot be added. Gaps can include coordinator work.</p>
+    <div className="offline-path-scroll">
+      <table className="goose-table"><thead><tr><th>Scenario</th><th>Saved (ms)</th><th>Estimated span (ms)</th><th>Reduction</th></tr></thead>
+        <tbody>{Object.entries(savings_ns).sort((a,b) => b[1] - a[1]).map(([name, saved]) =>
+          <tr key={name}><td>{scenarios[name] ?? name}</td><td>{ms(saved)}</td>
+            <td>{ms(span - saved)}</td><td>{number(pct(saved))}%</td></tr>)}</tbody>
+      </table>
+    </div>
+  </section>;
+}
+
 function AttemptTable({attempts}: {attempts: TaskAttempt[]}) {
   return <table className="goose-table"><thead><tr><th>Worker / shard</th><th>Start–end (ms)</th><th>Input rows</th><th>Wall (ms)</th>{phaseNames.map(p=><th key={p}>{p} (ms)</th>)}<th>Largest driver spread (ms)</th><th>Last driver</th></tr></thead>
     <tbody>{attempts.map(a=><tr key={a.attempt ?? a.worker + "/" + a.shard + "/" + a.start_ns}><td>{a.worker} / {a.shard}{a.replay && " · replay"}{!a.success && " · failed"}</td>
@@ -547,6 +603,7 @@ export function OfflineProfile({ report }: { report: OfflineReport }) {
     <p>Query wall time · {number(report.wall_ms)} ms</p>
     {report.sql && <details className="offline-sql"><summary>SQL statement</summary><pre>{report.sql}</pre></details>}
     {report.profile?.shuffle && <section>
+      <CriticalPathReport analysis={report.profile.shuffle.critical_path} />
       {report.profile.shuffle.truncated && <p>Profile detail was truncated to fit its size budget.</p>}
       {Boolean(report.profile.shuffle.stages?.length) && <><h2>Fragment task durations</h2>{report.profile.shuffle.stages?.map(stage=><StageTails key={stage.stage} stage={stage}/>)}</>}
       <h2>Shuffle exchanges</h2>

@@ -1156,6 +1156,14 @@ impl Coordinator {
         })?;
         if let Some(instances) = &overlap {
             prod_inputs.reserved_stage = Some((producer_stage, instances.clone()));
+            if let Some(tails) = &env.stages.task_tails {
+                let mut tails = tails.lock();
+                if tails.pipelines.len() < crate::metrics::tails::MAX_STAGES {
+                    tails.pipelines.insert(producer_stage, consumer_stage);
+                } else {
+                    tails.truncated = true;
+                }
+            }
         }
         let prod_out = build_outgoing_exchange(
             eid,
