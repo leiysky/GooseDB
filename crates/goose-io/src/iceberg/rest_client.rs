@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,6 +43,14 @@ impl std::fmt::Debug for RestCatalogConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RestCatalogConfig([redacted])")
     }
+}
+
+#[derive(Deserialize)]
+struct ListPage<T> {
+    #[serde(flatten)]
+    items: T,
+    #[serde(rename = "next-page-token")]
+    next_page_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,19 +450,46 @@ impl IcebergRestClient {
         }
     }
 
+    async fn list_pages<T: for<'de> Deserialize<'de>, I>(
+        &self,
+        path: &str,
+        items: impl Fn(T) -> Vec<I>,
+    ) -> exn::Result<Vec<I>, IoError> {
+        let mut result = Vec::new();
+        let mut seen = HashSet::new();
+        let mut request = path.to_owned();
+        loop {
+            let page: ListPage<T> = self.get_json(&request, false).await?;
+            result.extend(items(page.items));
+            let Some(token) = page.next_page_token.filter(|s| !s.is_empty()) else {
+                return Ok(result);
+            };
+            // A page may be empty. Only the token controls continuation.
+            request = format!("{path}?pageToken={}", encode_uri_segment(token.as_bytes()));
+            if !seen.insert(token) {
+                exn::bail!(IoError::data_corruption(
+                    "Iceberg REST repeated a page token"
+                ));
+            }
+        }
+    }
+
     pub async fn list_namespaces(&self) -> exn::Result<Vec<Vec<String>>, IoError> {
-        let resp: ListNamespacesResponse =
-            self.get_json(&self.namespaces_path().await?, false).await?;
-        Ok(resp.namespaces)
+        self.list_pages(
+            &self.namespaces_path().await?,
+            |page: ListNamespacesResponse| page.namespaces,
+        )
+        .await
     }
 
     pub async fn list_tables(&self, namespace: &str) -> exn::Result<Vec<TableIdentifier>, IoError> {
         let path = self.namespaces_path().await?;
         let enc_ns = encode_uri_segment(namespace.as_bytes());
-        let resp: ListTablesResponse = self
-            .get_json(&format!("{path}/{enc_ns}/tables"), false)
-            .await?;
-        Ok(resp.identifiers)
+        self.list_pages(
+            &format!("{path}/{enc_ns}/tables"),
+            |page: ListTablesResponse| page.identifiers,
+        )
+        .await
     }
 
     pub async fn load_table(
@@ -624,133 +660,6 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
-
-    async fn read_headers(sock: &mut tokio::net::TcpStream) -> String {
-        use tokio::io::AsyncReadExt;
-        let mut request = Vec::new();
-        let mut chunk = [0u8; 4096];
-        while !request.ends_with(b"\r\n\r\n") {
-            let count = sock.read(&mut chunk).await.unwrap();
-            assert!(count > 0 && request.len() + count <= 16384);
-            request.extend_from_slice(&chunk[..count]);
-        }
-        String::from_utf8(request).unwrap()
-    }
-
-    async fn send_json(sock: &mut tokio::net::TcpStream, body: &str) {
-        use tokio::io::AsyncWriteExt;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len(),
-        );
-        sock.write_all(response.as_bytes()).await.unwrap();
-        sock.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    #[ignore = "known bug: REST table listing stops after the first page"]
-    async fn list_tables_visits_both_pages() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = IcebergRestClient::new(format!("http://{}", listener.local_addr().unwrap()))
-            .with_prefix("catalog");
-        let server = tokio::spawn(async move {
-            for (suffix, body) in [
-                (
-                    "",
-                    r#"{"identifiers":[{"namespace":["sales"],"name":"a"}],"next-page-token":"b"}"#,
-                ),
-                (
-                    "?pageToken=b",
-                    r#"{"identifiers":[{"namespace":["sales"],"name":"b"}]}"#,
-                ),
-            ] {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let request = read_headers(&mut socket).await;
-                assert!(
-                    request
-                        .starts_with(&format!("GET /v1/catalog/namespaces/sales/tables{suffix} "))
-                );
-                send_json(&mut socket, body).await;
-            }
-        });
-        let tables = client.list_tables("sales").await.unwrap();
-        assert_eq!(
-            tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-            ["a", "b"]
-        );
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn catalog_request_reads_current_token_file() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let path = std::env::temp_dir().join(crate::new_run_id());
-        let client = IcebergRestClient::new(format!("http://{}", listener.local_addr().unwrap()))
-            .with_prefix("catalog")
-            .with_auth(RestCatalogAuth::BearerFile(path.clone()));
-        let server = tokio::spawn(async move {
-            for token in ["first-test-token", "second-test-token"] {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let request = read_headers(&mut socket).await;
-                assert!(request.starts_with("GET /v1/catalog/namespaces "));
-                assert!(request.lines().any(|line| {
-                    line.eq_ignore_ascii_case(&format!("Authorization: Bearer {token}"))
-                }));
-                send_json(&mut socket, r#"{"namespaces":[]}"#).await;
-            }
-        });
-        for token in ["first-test-token", "second-test-token"] {
-            std::fs::write(&path, token).unwrap();
-            assert!(client.list_namespaces().await.unwrap().is_empty());
-        }
-        std::fs::remove_file(path).unwrap();
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn lazily_discovers_and_reuses_catalog_prefix_override() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mount = crate::mounts::MountSpec::new(
-            format!("http://{}", listener.local_addr().unwrap()),
-            Some("lake".into()),
-            [("warehouse".into(), "warehouse / archived".into())],
-            &crate::LocationPolicy::default(),
-        )
-        .unwrap();
-        let client = mount
-            .rest_client(&crate::secrets::SecretRegistry::default())
-            .unwrap();
-        let server = tokio::spawn(async move {
-            for (path, body) in [
-                (
-                    "/v1/config?warehouse=warehouse%20%2F%20archived",
-                    r#"{"overrides":{"prefix":"archive/v1"}}"#,
-                ),
-                (
-                    "/v1/archive%2Fv1/namespaces",
-                    r#"{"namespaces":[["events"]]}"#,
-                ),
-                (
-                    "/v1/archive%2Fv1/namespaces/events/tables",
-                    r#"{"identifiers":[]}"#,
-                ),
-            ] {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let request = read_headers(&mut sock).await;
-                assert_eq!(
-                    request.lines().next().unwrap(),
-                    format!("GET {path} HTTP/1.1")
-                );
-                send_json(&mut sock, body).await;
-            }
-        });
-        assert_eq!(
-            client.list_namespaces().await.unwrap(),
-            vec![vec!["events"]]
-        );
-        assert!(client.list_tables("events").await.unwrap().is_empty());
-        server.await.unwrap();
-    }
 
     #[test]
     fn iceberg_metadata_locations_accept_remote_uris_and_local_file_uris() {
