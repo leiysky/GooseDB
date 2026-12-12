@@ -28,12 +28,10 @@ use goose_vector::MutableBuffer;
 use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::Utf8Type;
-use goose_vector::VariantType;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
 use crate::error::FunctionError;
-use crate::vectorize::vectorize_2_nullable_fallible;
 
 pub(crate) fn eval_map(
     keys: &Vector,
@@ -43,7 +41,7 @@ pub(crate) fn eval_map(
 ) -> exn::Result<Vector, FunctionError> {
     let mut output = VariantVectorBuilder::with_capacity(len);
     let mut builder = VariantBuilder::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut scratch = String::new();
     for row in 0..len {
         if active.is_some_and(|s| !s.is_selected(row)) || keys.is_null(row) || values.is_null(row) {
             output.append_null();
@@ -64,20 +62,24 @@ pub(crate) fn eval_map(
         }
         builder.clear();
         builder.begin_object();
-        seen.clear();
         for (key, value) in keys.iter().zip(values.iter()) {
-            let name = key
-                .to_scalar_string()
-                .ok_or_else(|| FunctionError::invalid_sql("MAP keys must be non-null scalars"))?;
-            builder.add_string(&name).map_err(FunctionError::from_ir)?;
-            if !seen.insert(name) {
-                exn::bail!(FunctionError::invalid_sql(
-                    "MAP contains duplicate object keys"
-                ));
+            let name = match key {
+                VariantRef::Array(_) | VariantRef::Object(_) => None,
+                _ => key.display_text(&mut scratch),
             }
+            .ok_or_else(|| FunctionError::invalid_sql("MAP keys must be non-null scalars"))?;
+            builder.add_string(name).map_err(FunctionError::from_ir)?;
             builder.add_value(value).map_err(FunctionError::from_ir)?;
         }
-        builder.end_object().map_err(FunctionError::from_ir)?;
+        if builder
+            .end_object_with_key_count()
+            .map_err(FunctionError::from_ir)?
+            != keys.len()
+        {
+            exn::bail!(FunctionError::invalid_sql(
+                "MAP contains duplicate object keys"
+            ));
+        }
         output
             .try_append_builder(&mut builder)
             .map_err(FunctionError::from_vector)?;
@@ -100,9 +102,25 @@ pub(crate) fn eval_make_array(
         builder.clear();
         builder.begin_array();
         for arg in args {
-            builder
-                .add_scalar(&arg.get_scalar(row))
-                .map_err(FunctionError::from_ir)?;
+            // Borrow variable-width payloads directly from the input column.
+            match arg.decoded_row(row) {
+                None => {
+                    builder.add_json_null();
+                    continue;
+                }
+                Some((Vector::Constant(c), _)) => builder.add_scalar(&c.value),
+                Some((Vector::Flat(FlatVector::Utf8 { views, buffers, .. }), i)) => {
+                    builder.add_string(views[i].as_str(buffers))
+                }
+                Some((Vector::Flat(FlatVector::Binary { views, buffers, .. }), i)) => {
+                    builder.add_binary(views[i].0.as_bytes(buffers))
+                }
+                Some((Vector::Flat(FlatVector::Variant { slices, arena, .. }), i)) => {
+                    builder.add_value(slices[i].as_variant(arena.as_slice()))
+                }
+                Some((v, i)) => builder.add_scalar(&v.get_scalar(i)),
+            }
+            .map_err(FunctionError::from_ir)?;
         }
         builder.end_array().map_err(FunctionError::from_ir)?;
         out.try_append_builder(&mut builder)
@@ -117,19 +135,28 @@ pub(crate) fn eval_string_split(
     _: &DataType,
     len: usize,
 ) -> exn::Result<Vector, FunctionError> {
+    if len == 0
+        || active.is_some_and(SelectivityVector::is_empty_selection)
+        || args.iter().any(|arg| arg.data_type() == DataType::Null)
+    {
+        return Ok(Vector::new_null(DataType::Variant, len));
+    }
+    let strings = |v: &Vector| {
+        v.downcast::<Utf8Type>()
+            .ok_or_else(|| FunctionError::type_mismatch("STRING_SPLIT expects strings"))
+    };
+    let texts = strings(args[0])?;
+    let delimiters = strings(args[1])?;
     let mut out = VariantVectorBuilder::with_capacity(len);
     let mut builder = VariantBuilder::new();
     for row in 0..len {
-        if active.is_some_and(|mask| !mask.is_selected(row))
-            || args.iter().any(|arg| arg.is_null(row))
-        {
+        if active.is_some_and(|m| !m.is_selected(row)) {
             out.append_null();
             continue;
         }
-        let (ScalarValue::Utf8(text), ScalarValue::Utf8(delimiter)) =
-            (args[0].get_scalar(row), args[1].get_scalar(row))
-        else {
-            exn::bail!(FunctionError::type_mismatch("STRING_SPLIT expects strings"));
+        let Some((text, delimiter)) = texts.get(row).zip(delimiters.get(row)) else {
+            out.append_null();
+            continue;
         };
         builder.clear();
         builder.begin_array();
@@ -151,7 +178,7 @@ pub(crate) fn eval_string_split(
                 push(ch.encode_utf8(&mut [0; 4]))?;
             }
         } else {
-            for part in text.split(&delimiter) {
+            for part in text.split(delimiter) {
                 push(part)?;
             }
         }
@@ -405,7 +432,9 @@ pub(crate) fn eval_subscript(
             out.try_append_builder(&mut builder)
                 .map_err(FunctionError::from_vector)?;
         } else if let Some(value) = usize::try_from(lo - 1).ok().and_then(|i| array.get(i)) {
-            out.try_append_variant(value)
+            builder.clear();
+            builder.add_value(value).map_err(FunctionError::from_ir)?;
+            out.try_append_builder(&mut builder)
                 .map_err(FunctionError::from_vector)?;
         } else {
             out.append_null();
@@ -431,19 +460,6 @@ fn eval_path<'a>(mut cur: VariantRef<'a>, path: &VariantPath) -> Option<VariantR
     Some(cur)
 }
 
-fn extract_scalar_at(
-    value: VariantRef<'_>,
-    path: &str,
-    last_path: &mut Option<(String, VariantPath)>,
-) -> exn::Result<Option<String>, FunctionError> {
-    if last_path.as_ref().is_none_or(|(text, _)| text != path) {
-        let parsed = VariantPath::parse_strict_json_path(path).map_err(FunctionError::from_ir)?;
-        *last_path = Some((path.to_owned(), parsed));
-    }
-    let (_, parsed) = last_path.as_ref().expect("path cached");
-    Ok(eval_path(value, parsed).and_then(|value| value.to_scalar_string()))
-}
-
 /// Reads scalar JSON text or Variant values using a strict rooted path.
 pub fn eval_json_extract_scalar(
     args: &[&Vector],
@@ -460,59 +476,75 @@ pub fn eval_json_extract_scalar(
     let paths = args[1]
         .downcast::<Utf8Type>()
         .ok_or_else(|| FunctionError::type_mismatch("JSON_EXTRACT_SCALAR expects a UTF-8 path"))?;
-    let mut last_path = None::<(String, VariantPath)>;
-    match args[0].data_type() {
-        DataType::Utf8 => {
-            let texts = args[0]
+    let texts = match args[0].data_type() {
+        DataType::Utf8 => Some(
+            args[0]
                 .downcast::<Utf8Type>()
-                .ok_or_else(|| FunctionError::type_mismatch("Expected UTF-8 JSON input"))?;
-            let mut builder = VariantBuilder::new();
-            let mut bytes = Vec::new();
-            Ok(
-                vectorize_2_nullable_fallible::<Utf8Type, Utf8Type, Utf8Type, _>(
-                    &texts,
-                    &paths,
-                    active,
-                    (),
-                    |text, path| {
-                        let (Some(text), Some(path)) = (text, path) else {
-                            return Ok(None);
-                        };
-                        builder.clear();
-                        bytes.clear();
-                        parse_json_into(text, &mut builder).map_err(FunctionError::from_ir)?;
-                        builder
-                            .finish_append_to(&mut bytes)
-                            .map_err(FunctionError::from_ir)?;
-                        let value = VariantRef::from_trusted_bytes(&bytes);
-                        extract_scalar_at(value, path, &mut last_path)
-                    },
-                )?
-                .upcast(),
-            )
-        }
-        DataType::Variant => {
-            let values = args[0]
-                .downcast::<VariantType>()
-                .ok_or_else(|| FunctionError::type_mismatch("Expected Variant JSON input"))?;
-            Ok(
-                vectorize_2_nullable_fallible::<VariantType, Utf8Type, Utf8Type, _>(
-                    &values,
-                    &paths,
-                    active,
-                    (),
-                    |value, path| match (value, path) {
-                        (Some(value), Some(path)) => extract_scalar_at(value, path, &mut last_path),
-                        _ => Ok(None),
-                    },
-                )?
-                .upcast(),
-            )
-        }
+                .ok_or_else(|| FunctionError::type_mismatch("Expected UTF-8 JSON input"))?,
+        ),
+        DataType::Variant => None,
         _ => exn::bail!(FunctionError::type_mismatch(
             "JSON_EXTRACT_SCALAR expects JSON text or Variant"
         )),
+    };
+    let mut last_path = None::<(&str, VariantPath)>;
+    let mut builder = VariantBuilder::new();
+    let mut bytes = Vec::new();
+    let mut scratch = String::new();
+    let constant = args.iter().all(|v| matches!(v, Vector::Constant(_)));
+    let rows = if constant { 1 } else { len };
+    let mut out = StringViewBuilder::with_capacity(rows);
+    for row in 0..rows {
+        if !constant && active.is_some_and(|s| !s.is_selected(row)) {
+            out.append_null();
+            continue;
+        }
+        let Some(path) = paths.get(row) else {
+            out.append_null();
+            continue;
+        };
+        let value = if let Some(texts) = &texts {
+            let Some(text) = texts.get(row) else {
+                out.append_null();
+                continue;
+            };
+            builder.clear();
+            bytes.clear();
+            parse_json_into(text, &mut builder).map_err(FunctionError::from_ir)?;
+            builder
+                .finish_append_to(&mut bytes)
+                .map_err(FunctionError::from_ir)?;
+            VariantRef::from_trusted_bytes(&bytes)
+        } else {
+            let Some(value) = args[0].variant_at(row) else {
+                out.append_null();
+                continue;
+            };
+            value
+        };
+        if last_path.as_ref().is_none_or(|(key, _)| *key != path) {
+            last_path = Some((
+                path,
+                VariantPath::parse_strict_json_path(path).map_err(FunctionError::from_ir)?,
+            ));
+        }
+        let (_, parsed) = last_path.as_ref().expect("path cached");
+        match eval_path(value, parsed) {
+            None | Some(VariantRef::Object(_) | VariantRef::Array(_) | VariantRef::JsonNull) => {
+                out.append_null()
+            }
+            Some(v) => out
+                .try_append_str(v.display_text(&mut scratch).expect("non-null scalar"))
+                .map_err(FunctionError::from_vector)?,
+        }
     }
+    let result = Vector::Flat(out.finish());
+    if constant {
+        return Vector::new_constant(result.get_scalar(0), len)
+            .with_active_rows(active.and_then(SelectivityVector::bitmap))
+            .map_err(FunctionError::from_vector);
+    }
+    Ok(result)
 }
 
 fn eval_lookup<'a>(v: VariantRef<'a>, key: LookupKey<'_>) -> Option<VariantRef<'a>> {

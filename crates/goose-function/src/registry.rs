@@ -1261,6 +1261,26 @@ fn eval_coalesce(
             .map_err(FunctionError::from_vector);
     }
 
+    // Two inputs with the same numeric type need neither casts nor a gather
+    // permutation. Mixed types still cast only rows that need the next value.
+    if let [left, right] = args
+        && left.data_type() == target_dt
+        && right.data_type() == target_dt
+    {
+        goose_vector::with_number_types!(|T| {
+            if target_dt == <T as goose_vector::ConcreteType>::default_data_type() {
+                return Ok(crate::vectorize::vectorize_2_nullable::<T, T, T, _>(
+                    &left.downcast::<T>().expect("common numeric type"),
+                    &right.downcast::<T>().expect("common numeric type"),
+                    active,
+                    (),
+                    Option::or,
+                )
+                .upcast());
+            }
+        });
+    }
+
     let mut remaining = mask.cloned().unwrap_or_else(|| Bitmap::new_all_set(len));
     let mut order = vec![u32::MAX; len];
     let mut parts = Vec::new();
@@ -1369,6 +1389,29 @@ fn eval_nullif(
     } else {
         args[0].data_type()
     };
+    // Reuse the left payload and clear exactly the rows where equality is true.
+    // A NULL right operand must leave the left value intact.
+    if args[0].data_type() == target_dt
+        && args[1].data_type() == target_dt
+        && !matches!(target_dt, DataType::Null | DataType::Variant)
+        && args.iter().any(|v| !matches!(v, Vector::Constant(_)))
+    {
+        let equal = goose_vector::kernels::eval_cmp_selection_with_active(
+            args[0],
+            BinaryOp::Eq,
+            args[1],
+            active,
+        )
+        .map_err(FunctionError::from_vector)?;
+        let keep = active
+            .cloned()
+            .unwrap_or_else(|| SelectivityVector::all(len))
+            .difference(&equal);
+        return args[0]
+            .clone()
+            .with_active_rows(keep.bitmap())
+            .map_err(FunctionError::from_vector);
+    }
     crate::vectorize::eval_masked_scalar(args, active, &target_dt, len, |row| {
         nullif_pair(&row[0], &row[1], &target_dt)
     })

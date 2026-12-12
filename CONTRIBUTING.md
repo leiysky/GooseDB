@@ -55,6 +55,23 @@ cargo x bench --save-baseline target/bench-before.json
 cargo x bench --compare-baseline target/bench-before.json --max-regression-pct 10
 ```
 
+Use the function examples to isolate CPU time spent evaluating prebuilt batches of 4,096 rows on one thread. Run the same examples with the same toolchain on both revisions. If a revision lacks the examples, copy the example sources and their shared `common/` directory into it before building.
+
+```sh
+cargo run --release -p goose-function --example functions
+cargo run --release -p goose-function --example patterns
+```
+
+Check the output hashes before comparing timings. Each line reports the median of seven samples in nanoseconds per row. For performance changes, alternate the order of the two binaries across five paired runs and report the median for each revision.
+
+For complete queries, reuse the generated fact table to measure scalar expressions, grouped and filtered aggregates, and window offsets. Keep the same manifest and data directory for both binaries.
+
+```sh
+cargo x bench --rows 250000 --threads 1 --data-dir target/function-data --filter q01
+python3 scripts/bench/function_suite.py target/function-data > target/functions.json
+cargo x bench --threads 1 --query-suite target/functions.json --save-baseline target/functions-before.json
+```
+
 Use `--query-suite suite.json` to run SQL against an immutable local dataset. Paths resolve relative to the manifest. For example, this manifest benchmarks one Parquet table.
 
 ```json

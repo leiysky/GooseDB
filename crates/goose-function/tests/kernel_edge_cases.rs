@@ -1875,6 +1875,106 @@ fn kernels_agree_across_layouts_and_skip_unselected_rows() {
             DataType::Variant,
             vec![(DataType::Variant, json_values), (text.clone(), json_paths)],
         ),
+        (
+            ScalarFunc::Concat,
+            text.clone(),
+            vec![(text.clone(), words), (text.clone(), words)],
+        ),
+        (
+            ScalarFunc::ConcatStrict,
+            text.clone(),
+            vec![(text.clone(), words), (text.clone(), words)],
+        ),
+        (
+            ScalarFunc::ConcatWs,
+            text.clone(),
+            vec![
+                (text.clone(), words),
+                (text.clone(), words),
+                (text.clone(), words),
+            ],
+        ),
+        (
+            ScalarFunc::Contains,
+            DataType::Boolean,
+            vec![(text.clone(), words), (text.clone(), patterns)],
+        ),
+        (
+            ScalarFunc::StringSplit,
+            DataType::Variant,
+            vec![(text.clone(), words), (text.clone(), words)],
+        ),
+        (
+            ScalarFunc::MakeArray,
+            DataType::Variant,
+            vec![
+                (text.clone(), words),
+                (i64t.clone(), small),
+                (DataType::Variant, json_values),
+            ],
+        ),
+        (
+            ScalarFunc::JsonExtractScalar,
+            text.clone(),
+            vec![(text.clone(), json_text), (text.clone(), json_paths)],
+        ),
+        (
+            ScalarFunc::JsonExtractScalar,
+            text.clone(),
+            vec![(DataType::Variant, json_values), (text.clone(), json_paths)],
+        ),
+        (
+            ScalarFunc::Power,
+            DataType::Float64,
+            vec![(DataType::Float64, floats), (DataType::Float64, floats)],
+        ),
+        (
+            ScalarFunc::Sign,
+            DataType::Int32,
+            vec![(DataType::Float64, floats)],
+        ),
+        (
+            ScalarFunc::Least,
+            text.clone(),
+            vec![(text.clone(), words), (text.clone(), words)],
+        ),
+        (
+            ScalarFunc::NullIf,
+            text.clone(),
+            vec![(text.clone(), words), (text.clone(), words)],
+        ),
+        (
+            ScalarFunc::NullIf,
+            DataType::Float64,
+            vec![(DataType::Float64, floats), (DataType::Float64, floats)],
+        ),
+        (
+            ScalarFunc::TimeBucket,
+            DataType::Date32,
+            vec![
+                (text.clone(), units),
+                (i64t.clone(), small),
+                (DataType::Date32, dates),
+            ],
+        ),
+        (
+            ScalarFunc::DateBin,
+            DataType::TimestampMicros,
+            vec![
+                (text.clone(), units),
+                (i64t.clone(), small),
+                (DataType::TimestampMicros, stamps),
+                (DataType::Date32, dates),
+            ],
+        ),
+        (
+            ScalarFunc::Strftime,
+            text.clone(),
+            vec![
+                (DataType::TimestampMicros, stamps),
+                (text.clone(), patterns),
+            ],
+        ),
     ];
     for (func, out, args) in &scalar_cases {
         let kernel = |a: &[&Vector], s: Option<&SelectivityVector>, n: usize| {
@@ -2086,4 +2186,95 @@ fn masked_rows_never_raise_division_cast_or_overflow_errors() {
         .unwrap();
     assert_eq!(added.get_scalar(0), date(2024, 2, 29));
     assert!(added.is_null(1) && added.is_null(2));
+}
+
+#[test]
+fn extrema_and_nullif_keep_nulls_nan_and_zero_ties() {
+    let f = ScalarValue::Float64;
+    let null = ScalarValue::Null(DataType::Float64);
+    let a = column(
+        &DataType::Float64,
+        &[f(-0.), f(f64::NAN), f(2.), null.clone(), f(4.), f(5.)],
+    );
+    let b = column(
+        &DataType::Float64,
+        &[
+            f(0.),
+            f(f64::NAN),
+            null.clone(),
+            null.clone(),
+            f(f64::NAN),
+            f(7.),
+        ],
+    );
+    let mask = selection(&[true, true, true, true, true, false]);
+    let run = |func| {
+        reg()
+            .eval_scalar(func, &[&a, &b], Some(&mask), &DataType::Float64, 6)
+            .unwrap()
+    };
+    let greatest = run(ScalarFunc::Greatest);
+    let least = run(ScalarFunc::Least);
+    let nullif = run(ScalarFunc::NullIf);
+    assert!(
+        matches!(greatest.get_scalar(0), ScalarValue::Float64(v) if v.to_bits() == 0.0_f64.to_bits())
+    );
+    assert!(
+        matches!(least.get_scalar(0), ScalarValue::Float64(v) if v.to_bits() == (-0.0_f64).to_bits())
+    );
+    assert!(nullif.is_null(0) && nullif.is_null(1));
+    for v in [&greatest, &least, &nullif] {
+        assert_eq!(v.get_scalar(2), f(2.));
+        assert!(v.is_null(3) && v.is_null(5));
+    }
+    assert_eq!(greatest.get_scalar(4), f(f64::NAN));
+    assert_eq!(least.get_scalar(4), f(4.));
+    assert_eq!(nullif.get_scalar(4), f(4.));
+}
+
+#[test]
+fn bucket_grid_is_lazy_and_distinguishes_each_origin() {
+    let unit = Vector::new_constant(utf8("month"), 4);
+    let counts = Vector::new_constant(int(1), 4);
+    let null = ScalarValue::Null(DataType::Date32);
+    let dt = DataType::Date32;
+    let values = column(
+        &dt,
+        &[
+            null.clone(),
+            date(2024, 2, 28),
+            date(2024, 2, 29),
+            date(2024, 2, 28),
+        ],
+    );
+    let origins = column(
+        &dt,
+        &[
+            null.clone(),
+            date(2024, 1, 31),
+            date(2024, 1, 31),
+            date(2024, 1, 15),
+        ],
+    );
+    let run = |n, origin, mask| {
+        reg().eval_scalar(
+            ScalarFunc::TimeBucket,
+            &[&unit, n, &values, origin],
+            mask,
+            &dt,
+            4,
+        )
+    };
+    let out = run(&counts, &origins, None).unwrap();
+    assert!(out.is_null(0));
+    assert_eq!(out.get_scalar(1), date(2024, 1, 31));
+    assert_eq!(out.get_scalar(2), date(2024, 2, 29));
+    assert_eq!(out.get_scalar(3), date(2024, 2, 15));
+    let fixed = Vector::new_constant(date(2024, 1, 31), 4);
+    let out = run(&counts, &fixed, None).unwrap();
+    assert_eq!(out.get_scalar(3), date(2024, 1, 31));
+    let zero = Vector::new_constant(int(0), 4);
+    let null_only = selection(&[true, false, false, false]);
+    assert!(run(&zero, &fixed, Some(&null_only)).unwrap().is_null(0));
+    assert!(run(&zero, &fixed, None).is_err());
 }

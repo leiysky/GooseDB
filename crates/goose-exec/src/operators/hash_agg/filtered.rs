@@ -50,11 +50,27 @@ pub(super) enum Value {
 }
 
 impl Value {
-    fn scalar_at(&self, row: usize) -> ScalarValue {
+    pub(super) fn scalar_at(&self, row: usize) -> ScalarValue {
         match self {
             Self::Column(v) => v.get_scalar(row),
             Self::Literal(v) => v.clone(),
             Self::Compact { vector, offsets } => vector.get_scalar(offsets[row]),
+        }
+    }
+
+    pub(super) fn text_at(&self, row: usize) -> Option<&str> {
+        let (column, row) = match self {
+            Self::Column(v) => v.decoded_row(row)?,
+            Self::Literal(ScalarValue::Utf8(text)) => return Some(text),
+            Self::Literal(_) => return None,
+            Self::Compact { vector, offsets } => vector.decoded_row(offsets[row])?,
+        };
+        match column {
+            Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) => {
+                Some(views[row].as_str(buffers))
+            }
+            Vector::Constant(c) if let ScalarValue::Utf8(s) = &c.value => Some(s),
+            _ => None,
         }
     }
 }
@@ -691,6 +707,12 @@ pub(super) fn update(
                         continue;
                     }
                     let group = gids.map_or(0, |g| g[i] as usize);
+                    if order_keys.is_empty()
+                        && let AggSlot::Extended(state) = &mut slots[group]
+                    {
+                        state.add_input(value, extra.as_ref(), row, &spec.input_type);
+                        continue;
+                    }
                     slots[group].add_row(
                         value.scalar_at(row),
                         extra.as_ref().map(|v| v.scalar_at(row)),

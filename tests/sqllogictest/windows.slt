@@ -208,6 +208,20 @@ ORDER BY k
 2 2 first third
 3 3 NULL fallback
 
+query ITT nosort
+SELECT k, LAG(s, n, CONCAT('missing', CAST(k AS VARCHAR))) OVER (ORDER BY k),
+       LEAD(s, n, 'end') OVER (ORDER BY k)
+FROM (VALUES (1, 1, '字'), (2, 1, NULL), (3, NULL, 'skip'), (4, 2, 'long_variable_value'),
+             (5, 1, 'last'), (6, 6, 'end')) t(k, n, s)
+ORDER BY k
+----
+1 missing1 NULL
+2 字 skip
+3 NULL NULL
+4 NULL end
+5 long_variable_value end
+6 missing6 end
+
 query II nosort
 SELECT id, CAST(LAG(id, 1, 100 / (3 - id)) OVER (ORDER BY id) AS BIGINT)
 FROM (VALUES (1), (2), (3)) t(id) ORDER BY id

@@ -215,6 +215,15 @@ SELECT SPLIT_PART('a|b|c','|',-2), SPLIT_PART('aaa','aa',-1),
 ----
 b a a∼b üüü
 
+query ITTT nosort
+SELECT id, SPLIT_PART(s, sep, -1), CONCAT_WS(sep, s, suffix), RPAD(s, 5, '字é')
+FROM (VALUES (1, 'aaa', 'aa', NULL), (2, 'x字é', '字', 'z'), (3, 'b', NULL, 'c'))
+AS t(id, s, sep, suffix) ORDER BY id
+----
+1 a aaa aaa字é
+2 é x字é字z x字é字é
+3 NULL NULL b字é字é
+
 query III nosort
 SELECT STARTS_WITH('alpha','al'), ENDS_WITH('alpha','ha'), CONTAINS('alpha','ph')
 ----
