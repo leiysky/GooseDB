@@ -21,6 +21,9 @@ use goose_exec::metrics::tails::Attempt;
 use goose_exec::metrics::tails::Distribution;
 use goose_exec::metrics::tails::TaskStage;
 use goose_exec::metrics::tails::TaskTails;
+use goose_exec::ExecutionProfile;
+use goose_exec::ExecutionProfileNode;
+use goose_exec::ProfileOperatorKind as Kind;
 use serde::Serialize;
 use serde_json::json;
 use serde_json::Value;
@@ -107,7 +110,95 @@ fn stage_row(id: u64, stage: &TaskStage, tails: &TaskTails) -> Value {
     row
 }
 
-pub(super) fn collect(profile: &mut ShuffleProfileDto, tails: &TaskTails) {
+/// Keep labels bounded by the set of physical operators. The display text
+/// may contain SQL arguments, paths or table names even in a shared capture.
+fn operators(node: &ExecutionProfileNode, labels: &mut Vec<&'static str>) {
+    for child in &node.children {
+        operators(child, labels);
+    }
+    let label = match node.kind {
+        Kind::Scan { .. } => "Scan",
+        Kind::HashJoin => "Hash join",
+        Kind::AsofJoin => "ASOF join",
+        Kind::HashAgg(_) => "Hash aggregate",
+        Kind::Distinct { .. } => "Distinct",
+        Kind::Sort => "Sort",
+        Kind::TopN => "Top N",
+        Kind::Limit => "Limit",
+        Kind::Window => "Window",
+        Kind::Expand => "Expand",
+        Kind::Unnest => "Unnest",
+        Kind::Union => "Union",
+        Kind::Intersect => "Intersect",
+        Kind::Except => "Except",
+        Kind::RuntimeFilter => "Runtime filter",
+        Kind::MaterializeCte { .. } => "Materialize CTE",
+        Kind::CteScan { .. } => "CTE scan",
+        Kind::Sink => "Sink",
+        Kind::Values => "Values",
+        Kind::Filter => "Filter",
+        Kind::Project => "Project",
+        Kind::EmptyRelation => "Empty",
+        Kind::ExchangeSource { .. } | Kind::ShuffleExchange | Kind::Other => return,
+    };
+    if !labels.contains(&label) {
+        labels.push(label);
+    }
+}
+
+fn critical_path(
+    profile: &ShuffleProfileDto,
+    tails: &TaskTails,
+    execution: &ExecutionProfile,
+) -> Value {
+    if profile.prior_attempt_missing || !profile.missing_workers.is_empty() {
+        return json!({"unavailable": "Missing worker or earlier query attempt"});
+    }
+    let path = match tails.critical_path() {
+        Ok(path) => path,
+        Err(reason) => return json!({"unavailable": reason}),
+    };
+    let ids = |values: &[u64]| values.iter().map(u64::to_string).collect::<Vec<_>>();
+    let groups: Vec<_> = path
+        .groups
+        .iter()
+        .map(|(id, group)| {
+            let mut labels = Vec::new();
+            for stage in &group.stages {
+                let node = match tails.stages[stage].exchange {
+                    Some(exchange) => execution.exchange_profiles.get(&exchange),
+                    None => execution.root.as_ref(),
+                };
+                if let Some(node) = node {
+                    operators(node, &mut labels);
+                }
+            }
+            json!({
+                "id": id.to_string(),
+                "stages": ids(&group.stages),
+                "operators": labels,
+                "predecessors": ids(&group.predecessors),
+                "start_ns": group.start_ns,
+                "end_ns": group.end_ns,
+                "gap_ns": group.gap_ns,
+                "half_span_savings_ns": group.half_span_savings_ns,
+            })
+        })
+        .collect();
+    json!({
+        "span_ns": path.span_ns,
+        "path": ids(&path.path),
+        "groups": groups,
+        "savings_ns": path.savings_ns,
+    })
+}
+
+pub(super) fn collect(
+    profile: &mut ShuffleProfileDto,
+    tails: &TaskTails,
+    execution: &ExecutionProfile,
+) {
+    profile.critical_path = Some(critical_path(profile, tails, execution));
     profile.truncated |= tails.truncated;
     let mut edge_bytes = HashMap::<&str, usize>::new();
     for edge in &profile.edges {

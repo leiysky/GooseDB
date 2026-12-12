@@ -221,7 +221,26 @@ export interface TaskStage {
   buckets?: {row_max_mean: number | null; byte_max_mean: number | null; rows: TaskDistribution; bytes: TaskDistribution; largest_by_bytes: [number,number,number][]} | null;
 }
 
+export interface DispatchGroup {
+  id: string;
+  stages: string[];
+  operators?: string[];
+  predecessors: string[];
+  start_ns: number;
+  end_ns: number;
+  gap_ns: number;
+  half_span_savings_ns: number;
+}
+
+export type CriticalPath = { unavailable: string } | {
+  span_ns: number;
+  path: string[];
+  groups: DispatchGroup[];
+  savings_ns: Record<string, number>;
+};
+
 export interface ShuffleProfileDto {
+  critical_path?: CriticalPath;
   stages?: TaskStage[];
   truncated?: boolean;
   edges: ShuffleEdge[];

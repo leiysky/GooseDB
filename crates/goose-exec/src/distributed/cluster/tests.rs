@@ -1006,6 +1006,9 @@ fn two_workers_return_exchange_profile_by_peer() {
     assert!(profile.missing_shuffle_workers.is_empty());
     let tails = profile.task_tails.as_ref().unwrap();
     assert!(!tails.stages.is_empty());
+    let path = tails.critical_path().unwrap();
+    assert_eq!(path.groups.len() + tails.pipelines.len(), 2);
+    assert!(path.span_ns <= profile.total_wall_ns);
     for stage in tails.stages.values() {
         assert_eq!(stage.elapsed.n, stage.inputs.n);
         assert!(!stage.slowest.is_empty());
@@ -1033,6 +1036,12 @@ fn two_workers_return_exchange_profile_by_peer() {
         wire_bytes += counts.get(&M::SentBytes).copied().unwrap_or_default();
     }
     assert!(wire_bytes > 0);
+
+    cfg.stage_execution_mode = crate::StageExecutionMode::Batch;
+    let (_, profile) = Coordinator::execute(&plan, &cfg, &HashMap::new()).unwrap();
+    let path = profile.task_tails.unwrap().critical_path().unwrap();
+    assert_eq!(path.path.len(), 2);
+    assert_eq!(path.groups[&path.path[1]].predecessors, [path.path[0]]);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

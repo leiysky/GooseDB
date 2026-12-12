@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Distributed profiles show the critical path from first dispatch to last reply and estimate how much time a faster stage, balanced fragments or shorter waits could save. The offline HTML report and `profile.json` include the same results.
+
 - Reject `OPTIMIZE` by name on Iceberg directory catalogs. Remote Iceberg orphan cleanup protects uploads for at least one hour and checks the current metadata before each deletion.
 
 - Report the adaptive decisions of each distributed query in `ExecutionProfile::aqe` (broadcast promotions and declines, skew splits, bucket coalescing, single-fragment leaf stages). An opt-in rule (`ExecutionConfig::aqe_swap_build_ratio`, or `GOOSE_AQE_SWAP_BUILD=1`) swaps the build and probe inputs of an inner, left or left semi hash join whose two committed hash inputs show the build at least three times larger than the probe; `GOOSE_AQE_DISABLE=1` turns adaptive execution off.

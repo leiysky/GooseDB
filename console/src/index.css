@@ -981,6 +981,11 @@ dialog#auth-dialog::backdrop {
 }
 .offline-report h1 { font-size: 2rem; font-weight: 700; }
 .offline-report h2 { margin: 1.5rem 0 .5rem; font-size: 1.25rem; font-weight: 650; }
+.offline-path h3 { margin-top: 1rem; font-weight: 650; }
+.offline-path-scroll { overflow: auto; max-height: 50vh; margin-top: .5rem; font-variant-numeric: tabular-nums; }
+.offline-path-track { min-width: 12rem; height: .625rem; background: var(--border-soft); border-radius: 3px; }
+.offline-path-track > div { height: 100%; min-width: 1px; background: var(--ink-3); border-radius: inherit; }
+.selected .offline-path-track > div { background: var(--accent); }
 .offline-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin: .5rem 0; }
 .offline-tools button { padding: .25rem .65rem; background: var(--surface); border: 1px solid var(--border-soft); }
 .offline-tools button:disabled { opacity: .45; }

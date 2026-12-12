@@ -90,3 +90,42 @@ Each fragment follows the worker service thread and driver zero through synchron
 Each stage keeps counts, p50, p90, maximum and five slowest attempts. Row and byte distributions cover all logical output buckets, including empty ones, and retain the five largest by bytes. Quantiles use exact nearest ranks for up to 32 observations. Larger populations use eight bins per power of two. The reported upper value is within 12.5% of the corresponding order statistic, so a max/p50 ratio is a conservative estimate. Counts, maxima and means use all measured values.
 
 Set `GOOSE_PROFILE_TASK_DETAILS=1` on the coordinator to retain the first 24 completed attempts per stage as additional detail. Up to 64 stages are recorded. Stage and exchange detail share 16 KiB per stage. The serialized distributed capture has a 1 MiB budget. A truncated capture marks the omitted detail and keeps the SQL result available separately in `result.json`.
+
+### Critical path and counterfactuals
+
+The distributed report traces one chain of dependencies that determined the last reply.
+Its measured window runs from the first fragment dispatch to the last reply on the
+coordinator clock. Planning, opening workers and cleanup fall outside this window.
+Look under `shuffle.critical_path` in `profile.json` for the same analysis.
+
+Each group spans all its fragment calls. A producer and consumer with a successful
+streaming reservation share a group identified by the consumer stage. A failed
+reservation leaves two sequential groups. The coordinator records dependencies
+as the scheduler releases them, including filter decisions and inlined builds.
+The root waits for the scheduler to drain.
+
+The path follows the last predecessor to finish at each barrier. Its group spans
+and gaps sum to `span_ns`. A gap runs from the last prerequisite reply to the
+group's first dispatch. For a group without predecessors it starts at the first
+dispatch of the query. Gaps include coordinator work and scheduling delays.
+
+Every replay recomputes the latest finish across fragments and at every barrier.
+It keeps observed gaps unless the scenario removes them. An unaffected branch
+can become the longest one. The estimates in `savings_ns` are independent and
+cannot be added.
+
+| Intervention | Replay rule |
+| --- | --- |
+| Halve one group | Shorten only its span by half. The group's `half_span_savings_ns` measures the change at the root. |
+| Balance fragments | Keep launch offsets, give each fragment its stage's mean duration rounded up to a nanosecond, and keep the original finish if earlier. |
+| Remove one sampled wait | Subtract that wait from each fragment before taking the maximum finish. Unmeasured time stays in place. |
+| Remove dispatch gaps | Start every group as soon as its predecessors finish. |
+
+The replay holds the dependency graph fixed. It does not simulate bandwidth,
+changes in resource contention, new plans or the work needed to redistribute
+rows. Use the estimates to choose an experiment and check it against a fresh run.
+
+The coordinator accumulates maxima over all attempts before trimming task details.
+This works with detailed sampling off. A missing worker, discarded attempt, fragment
+failure or replay, incomplete graph or inconsistent timing yields `unavailable`
+with a reason. Older captures without a graph retain their fragment statistics.
