@@ -242,7 +242,7 @@ Choose the smallest layer that can expose the regression. Give each test one rea
 | `cargo x test --layer behavior` | Public API results, error codes, SQL semantics and plans | `tests/behavior.rs`, `tests/behavior/main.rs`, a focused contract suite, or `tests/sqllogictest/*.slt` |
 | `cargo x test --layer integration` | Storage, worker coordination, spill, protocol and cross-mode interactions | `tests/it/main.rs` or a dedicated integration matrix |
 
-Put `--layer` first after `test`. Append a name filter or `-- --list` to narrow or inspect a run. The runner discovers targets from Cargo metadata. External suites named `it` and the standalone matrices in [external_test_layer](xtask/src/main.rs) run in integration. Other external suites run in behavior. Keep the full `cargo x test` gate for all three layers and doctests.
+Put `--layer` first after `test`. Append a name filter or `-- --list` to narrow or inspect a run. The runner discovers targets from Cargo metadata. External suites named `it` and the standalone matrices in [external_test_layer](xtask/src/main.rs) run in integration. Other external suites run in behavior. Run `cargo x test` locally for all three layers and doctests. CI reports each layer in a separate step of the same OS and Rust version job and runs `cargo test --workspace --doc` for doctests. A failing layer leaves the other layers enabled so each reports its own failures.
 
 Use a barrier, notification, or controlled clock for scheduling and latency. Set timeouts to bound waits for progress. Verify cache hits, admission, cleanup and work saved with returned data, counters or observed state. Use benchmarks for throughput comparisons.
 
