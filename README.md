@@ -1,16 +1,70 @@
-# GooseDB
+<h1 align="center">
+  <a href="https://goosedb.org/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/public/brand/goosedb-lockup-dark.svg">
+      <img src="docs/public/lockup-horizontal.svg" alt="GooseDB" width="380">
+    </picture>
+  </a>
+</h1>
 
-GooseDB is an analytical SQL engine built from scratch in Rust. It runs inside an application process or as a cluster of coordinators and workers. Local and distributed queries use the same operators and SQL semantics.
+<p align="center">
+  <strong>Run SQL on Parquet and Iceberg, from a Python process to a cluster.</strong>
+</p>
 
-- Use `goose sql` to query files or connect to a coordinator, `goose serve` to start a coordinator and `goose worker` to join one. Open the self-contained `profile.html` written by `goose profile --out DIR` to inspect the operator tree, timeline, waits and sampled CPU stacks offline. Regenerate it with `goose profile export DIR --out report.html`. Use `--no-sql` to omit the statement and plan arguments when sharing a report. A `.svg` export is a static preview.
-- The Python package runs queries in process, declares `dependencies = []`, and exposes results through the Apache Arrow C Stream interface.
-- The engine reads Parquet, JSONL, CSV and Iceberg on local disk or object storage. Native tables can be stored in a `.goose` file.
-- Workers exchange partitions directly over TCP by default. Credits bound the number of bytes in flight. Jobs can also exchange partitions through object storage.
-- A query can have a memory limit, a scan-byte budget and a deadline. Operators can spill to a scratch directory under memory pressure. A `Goosefile` associates storage credentials with individual mounts.
+<p align="center">
+  <a href="https://github.com/GeeseLabs/GooseDB/actions/workflows/ci.yml"><img src="https://github.com/GeeseLabs/GooseDB/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://pypi.org/project/pygoose/"><img src="https://img.shields.io/pypi/v/pygoose?color=ff5c00" alt="pygoose on PyPI"></a>
+  <a href="#build-from-source"><img src="https://img.shields.io/badge/Rust-1.98%2B-334155" alt="Rust 1.98 or newer"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/GeeseLabs/GooseDB" alt="Apache License 2.0"></a>
+</p>
+
+<p align="center">
+  <a href="https://goosedb.org/guide/quickstart">Quickstart</a> ·
+  <a href="https://goosedb.org/reference/">SQL reference</a> ·
+  <a href="https://goosedb.org/benchmarks/flow?query=q9">Replay a query</a> ·
+  <a href="https://goosedb.org/benchmarks/">Benchmarks</a> ·
+  <a href="https://goosedb.org/blog/">Blog</a> ·
+  <a href="https://goosedb.org/zh/">中文文档</a>
+</p>
+
+GooseDB is an analytical SQL engine written in Rust. Run it inside your application or distribute a query across workers using the same SQL and execution operators.
+
+## Quick Start
+
+With Python 3.10 or newer, query the built-in sample data without starting a server or downloading a dataset.
+
+```sh
+python -m pip install pygoose
+```
+
+```python
+import pygoose
+
+pygoose.sql("""
+    SELECT side, count(*) AS trades
+    FROM sample.market.trades
+    GROUP BY side
+    ORDER BY side
+""").show()
+```
+
+| side | trades |
+| --- | ---: |
+| buy | 1,221 |
+| sell | 1,279 |
+
+For your own files, try `pygoose.sql("SELECT * FROM read_parquet('events/*.parquet') LIMIT 10").show()`. See [Python](#python) for persistent databases or [From Laptop to Cluster](#from-laptop-to-cluster) for remote execution.
+
+## What you can do
+
+- **Read files and tables.** Query Parquet, JSONL, CSV and Iceberg on local disk or object storage. Save a working set in a native `.goose` file.
+- **Embed the engine.** The Python package has no third-party Python dependencies. It exposes results through the Apache Arrow C Stream interface.
+- **Distribute a query.** Workers exchange partitions over TCP or through object storage. Credits bound bytes in flight.
+- **Limit resources.** Set a memory limit, scan budget and deadline. Operators can spill to a scratch directory. A `Goosefile` scopes storage credentials to individual mounts.
 
 GooseDB is pre-1.0. Its native format and wire protocol are at version 1 and may change before release.
 
-## Quick Start
+## Command Line
 
 After [building the CLI](#build-from-source), run `goose` to see the available commands. Run `goose sql` in a terminal to open the REPL. Type `?` for help or `.quit` to exit.
 
@@ -63,7 +117,22 @@ with pygoose.connect(workspace="Goosefile") as db:
     db.sql("SHOW TABLES").show()
 ```
 
-For embedded queries, pass a result to `pyarrow.RecordBatchReader.from_stream(result)` or `polars.from_arrow(result)`. To run SQL on a cluster, open a remote session with `pygoose.connect("https://goose.example.com", token=...)` and call `db.sql(...)`. [Python Package](python/README.md) · [Python Guide](docs/guide/embed/python.md)
+To consume an Arrow stream, pass the query result to the adapter you use.
+
+```python
+reader = pyarrow.RecordBatchReader.from_stream(result)
+# or
+frame = polars.from_arrow(result)
+```
+
+To run SQL on a cluster, supply your coordinator URL and token.
+
+```python
+with pygoose.connect(url, token=token) as db:
+    db.sql("SHOW CATALOGS").show()
+```
+
+[Python Package](python/README.md) · [Python Guide](docs/guide/embed/python.md)
 
 ## From Laptop to Cluster
 
@@ -119,6 +188,8 @@ Validate a local Goosefile with `goose workspace check`, inspect mounts and cred
 Run `goose sql --init-workspace` for a starter `Goosefile`, or pass `-w path/to/Goosefile`. [Quickstart](docs/guide/quickstart.md) · [CLI & REPL](docs/guide/cli-and-repl.md) · [Workspace DSL](docs/reference/workspace-dsl.md) · [DDL & DML](docs/reference/sql/dml-and-ddl.md)
 
 ## Execution and Testing
+
+Run `goose profile --out DIR` and open the self-contained `profile.html` to inspect the operator tree, timeline, waits and sampled CPU stacks offline. Regenerate it with `goose profile export DIR --out report.html`. Use `--no-sql` to omit the statement and plan arguments when sharing a report. An SVG export is a static preview.
 
 The Rust workspace contains the SQL binder, optimizer, vectorized execution engine, native file format, scheduler and exchange protocol.
 
