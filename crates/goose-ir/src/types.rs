@@ -150,6 +150,13 @@ impl DataType {
         self.is_integer() || self.is_float() || matches!(self, Self::Decimal(..))
     }
 
+    /// A DOUBLE key may only be used as a candidate for this comparison. Adjacent
+    /// 64-bit integers can round to the same float, so equality needs the original keys.
+    pub fn is_wide_integer_float_pair(&self, other: &Self) -> bool {
+        (matches!(self, Self::Int64 | Self::UInt64) && other.is_float())
+            || (self.is_float() && matches!(other, Self::Int64 | Self::UInt64))
+    }
+
     /// Computes the canonical common super-type for two data types across binary operations,
     /// comparisons, CASE branches, COALESCE, IN lists, and set operations.
     pub fn super_type(lhs: &DataType, rhs: &DataType) -> Option<DataType> {

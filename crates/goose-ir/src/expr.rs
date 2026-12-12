@@ -217,6 +217,11 @@ macro_rules! impl_expr_identity {
                     Self::OuterColumn { id, qualifier, name, depth, .. } => matches!(other,
                         Self::OuterColumn { id: other_id, qualifier: q, name: n, depth: d, .. }
                             if depth == d && col_identity_eq(*id, qualifier, name, *other_id, q, n)),
+                    // Equal decimal values can have different output types and text forms.
+                    // Substitution (e.g. a GROUP BY key) must preserve the literal's type.
+                    Self::Literal(ScalarValue::Decimal128(v, p, s)) => matches!(other,
+                        Self::Literal(ScalarValue::Decimal128(w, q, t)) if (v, p, s) == (w, q, t)),
+                    Self::Literal(left) => matches!(other, Self::Literal(right) if left == right),
                     $(Self::$tuple(left) => matches!(other, Self::$tuple(right) if left == right),)*
                     $(Self::$variant { $($field),+ $(, $cached: _)? } => {
                         let left = ($($field,)+);
@@ -237,6 +242,12 @@ macro_rules! impl_expr_identity {
                         col_identity_hash(*id, qualifier, name, state);
                         depth.hash(state);
                     }
+                    Self::Literal(value) => {
+                        value.hash(state);
+                        if let ScalarValue::Decimal128(_, precision, scale) = value {
+                            (precision, scale).hash(state);
+                        }
+                    }
                     $(Self::$tuple(inner) => inner.hash(state),)*
                     $(Self::$variant { $($field),+ $(, $cached: _)? } => { $($field.hash(state);)+ },)*
                 }
@@ -246,7 +257,7 @@ macro_rules! impl_expr_identity {
 }
 
 impl_expr_identity! {
-    Grouping, WindowFunction, ScalarSubquery, Literal, Try, IsNull, IsNotNull;
+    Grouping, WindowFunction, ScalarSubquery, Try, IsNull, IsNotNull;
     Exists { subquery, negated },
     InSubquery { expr, subquery, negated, comparison },
     BinaryExpr { left, op, right } ignoring data_type,

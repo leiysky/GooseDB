@@ -433,16 +433,18 @@ fn casts_try_case_and_between_reject_invalid_shapes() {
     assert!(is_column(expr, "i32"));
     assert_eq!(**low, Expr::Literal(ScalarValue::Int32(-1)));
     assert_eq!(**high, Expr::Literal(ScalarValue::Int32(10)));
-    let checked = check(between(col("i64"), col("f32"), col("f64"))).unwrap();
-    let Expr::Between {
-        expr, low, high, ..
-    } = &checked
-    else {
-        panic!("expected BETWEEN, got {checked:?}");
-    };
-    assert!(is_column(expr, "i64"));
-    assert!(is_cast_to(low, &DataType::Float64));
-    assert!(is_column(high, "f64"));
+    for key in ["i64", "u64"] {
+        let checked = check(between(col(key), col("f32"), col("f64"))).unwrap();
+        let Expr::Between {
+            expr, low, high, ..
+        } = &checked
+        else {
+            panic!("expected BETWEEN, got {checked:?}");
+        };
+        assert!(is_column(expr, key));
+        assert!(is_cast_to(low, &DataType::Float64));
+        assert!(is_column(high, "f64"));
+    }
     let err = type_check(between(col("i8"), col("s"), col("s")), &schema()).unwrap_err();
     assert_eq!(err.code, ErrorCode::TypeMismatch);
     assert_eq!(err.diagnostic, Some(TypeDiagnostic::NoCommonType));

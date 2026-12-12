@@ -591,13 +591,12 @@ fn float_hash_keys(
         .data;
         unambiguous.then_some(rebound)
     };
-    let wide_integer = |t: &DataType| matches!(t, DataType::Int64 | DataType::UInt64);
     let mut hashed = Vec::with_capacity(keys.len());
     let mut exact = Vec::new();
     for (i, (l, r)) in keys.iter().enumerate() {
         let a = l.data_type(left_schema).ok()?;
         let b = r.data_type(right_schema).ok()?;
-        if (wide_integer(&a) && b.is_float()) || (a.is_float() && wide_integer(&b)) {
+        if a.is_wide_integer_float_pair(&b) {
             if null_equals_null.get(i).copied().unwrap_or(false) {
                 return None;
             }
@@ -632,8 +631,7 @@ fn coerce_join_keys(
         }
         let common = DataType::coerce(&a, &b)
             .ok_or_else(|| ExecError::internal(format!("Incompatible join keys {a} and {b}")))?;
-        let wide_integer = |t: &DataType| matches!(t, DataType::Int64 | DataType::UInt64);
-        if (wide_integer(&a) && b.is_float()) || (wide_integer(&b) && a.is_float()) {
+        if a.is_wide_integer_float_pair(&b) {
             // Never cast Int64 to Float64: f64 loses precision for |k| > 2^53.
             has_int64_float_key = true;
             keys.push((l.clone(), r.clone()));
@@ -642,10 +640,11 @@ fn coerce_join_keys(
         if matches!(common, DataType::Decimal(..)) {
             // Keep each operand's native scale. Align the scalar representation of integers with
             // the normalized decimal keys used by mark and scalar joins.
-            let exact = |e: &Expr, t: &DataType| match t {
-                DataType::Int32 => goose_ir::cast(e.clone(), DataType::Decimal(10, 0)),
-                DataType::Int64 => goose_ir::cast(e.clone(), DataType::Decimal(19, 0)),
-                DataType::Null => goose_ir::cast(e.clone(), common.clone()),
+            let exact = |e: &Expr, t: &DataType| match goose_ir::decimal::parts(t) {
+                Some((p, s)) if t.is_integer() => {
+                    goose_ir::cast(e.clone(), DataType::Decimal(p, s))
+                }
+                _ if *t == DataType::Null => goose_ir::cast(e.clone(), common.clone()),
                 _ => e.clone(),
             };
             keys.push((exact(l, &a), exact(r, &b)));
