@@ -20,11 +20,11 @@ use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::IoMorsel;
 
-use super::filter_lineage::column_index;
 use super::pipeline::PipelineSinkKind;
 use super::steps::PipelineSource;
 use super::steps::StreamStep;
 use crate::operators::hash_agg::HashAggMode;
+use crate::planner::filter_lineage::column_index;
 
 #[derive(Clone, Default)]
 struct Uses {

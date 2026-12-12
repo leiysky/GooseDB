@@ -497,7 +497,8 @@ pub(super) fn try_match_stacked_witness(
             return Ok(None);
         };
 
-        let Some(cand_rows) = crate::engine::estimated_filter_rows(inner_left.as_ref(), catalog)
+        let Some(cand_rows) =
+            crate::planner::cardinality::estimated_filter_rows(inner_left.as_ref(), catalog)
         else {
             return Ok(None);
         };

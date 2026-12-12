@@ -229,8 +229,8 @@ fn selective(
         return None;
     }
     let catalog = env.stages.catalog;
-    let source_rows = crate::engine::estimated_filter_rows(producer, catalog)?;
-    let target_rows = crate::engine::estimated_filter_rows(consumer, catalog)?;
+    let source_rows = crate::planner::cardinality::estimated_filter_rows(producer, catalog)?;
+    let target_rows = crate::planner::cardinality::estimated_filter_rows(consumer, catalog)?;
     let existing = is_hash(producer);
     let mut observed_limit = None;
     let prior = join_filter::committed_scan_rows(producer, catalog);
@@ -268,16 +268,16 @@ fn selective(
             } else if existing
                 && volume >= budget
                 && matches!(&**peer, P::Scan { spec } if spec.filters.is_empty() && spec.limit.is_none())
-                && crate::engine::plan_base_rows(producer, catalog)
+                && crate::planner::cardinality::plan_base_rows(producer, catalog)
                     .is_some_and(|r| r as f64 <= target_rows * 8.)
-                && matches!(&*producer, P::Exchange { input, .. } if matches!(&**input, P::HashJoin { left, right, join_type: JoinType::Inner, .. } if is_hash(left) && crate::engine::plan_has_filter_or_reduction(right)))
+                && matches!(&*producer, P::Exchange { input, .. } if matches!(&**input, P::HashJoin { left, right, join_type: JoinType::Inner, .. } if is_hash(left) && crate::planner::cardinality::plan_has_filter_or_reduction(right)))
             {
                 observed_limit = Some(target_rows / 2.);
             } else {
                 return None;
             }
         }
-        if !crate::engine::plan_has_filter_or_reduction(producer) {
+        if !crate::planner::cardinality::plan_has_filter_or_reduction(producer) {
             return None;
         }
     }
@@ -356,10 +356,10 @@ pub(super) fn join_edge(
         } else {
             Vec::new()
         },
-        unfiltered_rows: if crate::engine::plan_has_filter_or_reduction(right) {
+        unfiltered_rows: if crate::planner::cardinality::plan_has_filter_or_reduction(right) {
             None
         } else {
-            crate::engine::estimated_filter_rows(right, env.stages.catalog)
+            crate::planner::cardinality::estimated_filter_rows(right, env.stages.catalog)
         },
     };
     if !eq_slots.is_empty() || !bounds.is_empty() {

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "layout_execution_cases.rs"]
 mod cases;
 
 use cases::arb_tables;

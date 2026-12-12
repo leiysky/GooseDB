@@ -695,6 +695,14 @@ pub struct MorselThreadPool {
     worker_node: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct DriverUsage {
+    pub tenant: String,
+    pub weight: u32,
+    pub service_ns: u64,
+    pub runnable: usize,
+}
+
 impl MorselThreadPool {
     pub fn global() -> Arc<Self> {
         NODE_POOL
@@ -814,7 +822,7 @@ impl MorselThreadPool {
         });
     }
 
-    pub(crate) fn worker_usage(&self) -> Vec<crate::distributed::slots::DriverUsage> {
+    pub(crate) fn worker_usage(&self) -> Vec<DriverUsage> {
         let q = self.state.queue.lock();
         let mut runnable = q.running.clone();
         for scope in &q.ready {
@@ -825,7 +833,7 @@ impl MorselThreadPool {
         q.clock
             .snapshot()
             .into_iter()
-            .map(|row| crate::distributed::slots::DriverUsage {
+            .map(|row| DriverUsage {
                 runnable: runnable.get(&row.tenant_id).copied().unwrap_or(0),
                 tenant: row.tenant_id,
                 weight: row.weight,

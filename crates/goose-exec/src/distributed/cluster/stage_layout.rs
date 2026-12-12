@@ -315,7 +315,7 @@ impl Layouts {
         } else {
             match &mut *plan {
                 P::Filter { .. } | P::Project { .. } if children[0] == Distribution::Broadcast => {
-                    return Ok(Distribution::Broadcast)
+                    return Ok(Distribution::Broadcast);
                 }
                 P::Union { inputs, .. } => {
                     for (i, input) in inputs.iter_mut().enumerate() {
@@ -784,5 +784,4 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "stage_layout_properties.rs"]
 mod algebra_tests;

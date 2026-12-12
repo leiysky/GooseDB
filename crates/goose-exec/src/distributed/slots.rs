@@ -86,13 +86,7 @@ pub struct SlotEvent {
     pub pending: usize,
 }
 
-#[derive(Clone, Debug)]
-pub struct DriverUsage {
-    pub tenant: String,
-    pub weight: u32,
-    pub service_ns: u64,
-    pub runnable: usize,
-}
+pub use crate::pool::DriverUsage;
 
 #[derive(Clone, Debug)]
 pub struct SlotSnapshot {

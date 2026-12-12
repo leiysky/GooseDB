@@ -360,7 +360,9 @@ pub(crate) fn probe_columns<'a>(
         ) {
             // The proof crosses a hash exchange and checks final/partial state,
             // including error bounds for scalar projections above the merge.
-            if let Some((spec, columns)) = crate::engine::partial_group_targets(plan, catalog) {
+            if let Some((spec, columns)) =
+                super::filter_lineage::partial_group_targets(plan, catalog)
+            {
                 if let Some(&Some(raw)) = columns.get(slot) {
                     targets.push((spec, raw));
                 }
@@ -368,7 +370,7 @@ pub(crate) fn probe_columns<'a>(
             return;
         }
         if matches!(plan, PhysicalPlan::HashAgg { .. }) {
-            if let Some(i) = crate::engine::published_group_key(plan, slot, catalog) {
+            if let Some(i) = super::filter_lineage::published_group_key(plan, slot, catalog) {
                 let input = plan.unary_input_mut().expect("HashAgg input");
                 trace(input, i, usage, seek_exchange, catalog, targets);
             }
@@ -955,12 +957,12 @@ fn complete_rows(plan: &PhysicalPlan, workers: usize) -> bool {
             Limit { input, .. } | TopN { input, .. }
                 if workers > 1 && delivered_distribution(input) != Distribution::Single =>
             {
-                return false
+                return false;
             }
             SetOperation { schema, .. }
                 if !colocated(p, &row_partitioning(schema, workers), true) =>
             {
-                return false
+                return false;
             }
             HashJoin { left, right, .. } | AsofJoin { left, right, .. } => {
                 let right_owner = matches!(

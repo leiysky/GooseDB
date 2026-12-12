@@ -84,21 +84,25 @@ impl Continuation {
     }
 }
 
-/// Returns true after the scheduler has resumed the producer. Without a scoped
-/// continuation, the caller uses its ordinary blocking transport path.
-pub(crate) fn wait_for_credit(
-    ticket: Option<DriverTicket>,
-) -> Result<bool, crate::distributed::DistributedError> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CreditWait {
+    Resumed,
+    Blocking,
+    Stopped,
+}
+
+/// Suspends the current continuation until the scheduler grants credit. Without
+/// a scoped continuation, returns [`CreditWait::Blocking`] so the caller uses
+/// its ordinary blocking transport path.
+pub(crate) fn wait_for_credit(ticket: Option<DriverTicket>) -> CreditWait {
     CURRENT.with_borrow(|slot| match slot {
-        None => Ok(false),
+        None => CreditWait::Blocking,
         Some(c) => {
             let _wait = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::Credit);
             if c.suspend(Event::Blocked(DriverBlock::OutputCredit(ticket))) {
-                Ok(true)
+                CreditWait::Resumed
             } else {
-                Err(crate::distributed::DistributedError::cancelled(
-                    "Shuffle driver stopped",
-                ))
+                CreditWait::Stopped
             }
         }
     })
@@ -223,7 +227,7 @@ pub(crate) fn run<T: Send>(
                 match signal {
                     Event::Ready => return QuantumStep::Continue(Ok((grant, event, handle))),
                     Event::Blocked(reason) => {
-                        return QuantumStep::Blocked(Ok((grant, event, handle)), reason)
+                        return QuantumStep::Blocked(Ok((grant, event, handle)), reason);
                     }
                     Event::Done => {}
                 }

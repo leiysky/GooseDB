@@ -24,6 +24,8 @@ use parking_lot::Mutex;
 
 use crate::error::ExecError;
 
+pub(crate) type CheckCancelled<'a> = &'a dyn Fn() -> exn::Result<(), ExecError>;
+
 pub(crate) trait SpillConsumer: Send + Sync {
     fn reclaimable_bytes(&self) -> usize;
     /// Return the released reservation before accounting for newly retained writer memory.
@@ -34,14 +36,14 @@ pub(crate) trait SpillConsumer: Send + Sync {
 /// Charge only writes issued by this eviction. Both measurements are made while
 /// holding the partition writer lock so concurrent drivers cannot affect the delta.
 pub(crate) struct SpillWork<'a> {
-    cancelled: crate::spill_buffer::CheckCancelled<'a>,
+    cancelled: CheckCancelled<'a>,
     remaining: u64,
     written: u64,
     writer_growth: usize,
 }
 
 impl<'a> SpillWork<'a> {
-    pub(crate) fn new(remaining: u64, cancelled: crate::spill_buffer::CheckCancelled<'a>) -> Self {
+    pub(crate) fn new(remaining: u64, cancelled: CheckCancelled<'a>) -> Self {
         Self {
             cancelled,
             remaining,

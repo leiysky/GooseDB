@@ -30,10 +30,10 @@ use goose_vector::ScanMorsels;
 use goose_vector::Vector;
 
 use super::join_filters::UnionSemiFilterSpec;
+use super::union::execute_filtered_union;
 use crate::config::ExecutionConfig;
 use crate::engine::buffer_batches;
 use crate::engine::execute_node_stream;
-use crate::engine::filter_lineage;
 use crate::engine::grouping::compute_step_needed_cols;
 use crate::engine::grouping::execute_grouping_filtered;
 use crate::engine::grouping::GroupingRequest;
@@ -623,7 +623,7 @@ pub(super) fn build_pipeline_source<'plan>(
         ),
         PhysicalPlan::Union { inputs, schema } => {
             let (batches, profile) =
-                filter_lineage::union(inputs, schema, &runtime_filters, ctx, &mut None)?;
+                execute_filtered_union(inputs, schema, &runtime_filters, ctx, &mut None)?;
             Ok(PipelineSource::replay(batches, schema.clone(), profile))
         }
         PhysicalPlan::AsofJoin { .. } => crate::engine::asof_join::build_source(plan, ctx),

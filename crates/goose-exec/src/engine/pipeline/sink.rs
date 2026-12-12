@@ -329,7 +329,7 @@ pub(super) fn needs_ordered_numbering(steps: &[StreamStep], sink: &PipelineSinkK
         .iter()
         .any(|s| matches!(s, StreamStep::Limit { .. }))
         || !op.exprs.iter().all(|e| {
-            crate::engine::filter_lineage::column_index(e, schema) == schema.len().checked_sub(1)
+            crate::planner::filter_lineage::column_index(e, schema) == schema.len().checked_sub(1)
         })
         || !exec
             .agg_specs

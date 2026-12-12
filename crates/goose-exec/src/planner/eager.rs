@@ -210,7 +210,7 @@ fn unfiltered_dimension(p: &PhysicalPlan) -> bool {
         PhysicalPlan::Project { input, .. } | PhysicalPlan::Exchange { input, .. } => {
             unfiltered_dimension(input)
         }
-        _ => !crate::engine::plan_has_filter_or_reduction(p),
+        _ => !super::cardinality::plan_has_filter_or_reduction(p),
     }
 }
 

@@ -15,8 +15,9 @@
 use goose_ir::properties::column_slot;
 use goose_ir::BinaryOp;
 
+use super::cardinality;
+use super::filter_lineage;
 use super::*;
-use crate::engine::filter_lineage;
 
 #[derive(Debug, Clone, Default)]
 pub enum BuildSide {
@@ -53,7 +54,7 @@ fn select(
         let mut scoped = ctes.clone();
         for def in definitions {
             select(&mut def.plan, catalog, &scoped);
-            if let Some(rows) = crate::engine::filter_rows(&def.plan, catalog, &scoped) {
+            if let Some(rows) = cardinality::filter_rows(&def.plan, catalog, &scoped) {
                 scoped.insert(def.id, rows);
             } else {
                 scoped.remove(&def.id);
@@ -71,7 +72,7 @@ fn select(
     else {
         return;
     };
-    let selected = crate::engine::filter_rows(left, catalog, ctes).and_then(|preserved| {
+    let selected = cardinality::filter_rows(left, catalog, ctes).and_then(|preserved| {
         WitnessSpec::plan(plan, catalog, Some(preserved))
             .map(LeftBuild::Witness)
             .or_else(|| membership(plan, catalog, preserved))
@@ -309,7 +310,7 @@ fn membership(
     if null_equals_null.iter().any(|&flag| flag) {
         return None;
     }
-    let base = crate::engine::plan_base_rows(right, catalog)?;
+    let base = cardinality::plan_base_rows(right, catalog)?;
     let eligible = match join_type {
         JoinType::Inner => {
             matches!(

@@ -40,7 +40,7 @@ struct BufferedBatch {
     reservation: Option<MemoryReservation>,
 }
 
-pub(crate) type CheckCancelled<'a> = &'a dyn Fn() -> exn::Result<(), ExecError>;
+pub(crate) use crate::spill_arbiter::CheckCancelled;
 type PullBatch =
     Box<dyn FnMut(CheckCancelled<'_>) -> exn::Result<Option<RowVector>, ExecError> + Send>;
 type SharedPullBatch =

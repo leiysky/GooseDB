@@ -544,7 +544,7 @@ pub(crate) fn execute(
                             next += 1;
                             let col = b.column(next - 1);
                             if let Some(labels) = decode_slots.get(slot).and_then(Option::as_ref) {
-                                crate::engine::decode_dict_column(col, labels)?
+                                super::decode_dict_column(col, labels)?
                             } else {
                                 col.clone()
                             }
@@ -695,7 +695,7 @@ pub(crate) fn execute(
                         next += 1;
                         let col = b.column(next - 1);
                         if let Some(labels) = decode_slots.get(slot).and_then(Option::as_ref) {
-                            crate::engine::decode_dict_column(col, labels)?
+                            super::decode_dict_column(col, labels)?
                         } else {
                             col.clone()
                         }

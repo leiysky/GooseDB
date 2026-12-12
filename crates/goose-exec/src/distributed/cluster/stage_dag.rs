@@ -302,7 +302,7 @@ impl StageDag {
                     _ => {
                         return Err(DistributedError::internal(
                             "Missing or cyclic CTE definition",
-                        ))
+                        ));
                     }
                 };
                 self.definitions[id] = Definition::Resolving;
@@ -690,13 +690,14 @@ impl StageDag {
         ) {
             return None;
         }
-        let rows = crate::engine::plan_base_rows(node, env.stages.catalog)?;
+        let rows = crate::planner::cardinality::plan_base_rows(node, env.stages.catalog)?;
         let budget = env.direct_exchange_budget();
         if rows.saturating_mul(node.schema().nominal_row_bytes() as u64) > budget {
             return None;
         }
         let rows =
-            crate::engine::estimated_filter_rows(&stage.plan, env.stages.catalog)?.ceil() as u64;
+            crate::planner::cardinality::estimated_filter_rows(&stage.plan, env.stages.catalog)?
+                .ceil() as u64;
         let output = rows.saturating_mul(stage.plan.schema().nominal_row_bytes().max(1) as u64);
         (output <= budget).then_some((rows, output))
     }
@@ -914,11 +915,14 @@ impl StageDag {
                                     .total_bytes
                                     .saturating_add(ce.total_rows.saturating_mul(20));
                                 let probe_bytes =
-                                    crate::engine::estimated_filter_rows(&plan, env.stages.catalog)
-                                        .map(|rows| {
-                                            (rows * plan.schema().nominal_row_bytes() as f64).ceil()
-                                                as u64
-                                        });
+                                    crate::planner::cardinality::estimated_filter_rows(
+                                        &plan,
+                                        env.stages.catalog,
+                                    )
+                                    .map(|rows| {
+                                        (rows * plan.schema().nominal_row_bytes() as f64).ceil()
+                                            as u64
+                                    });
                                 build_est <= limit
                                     && aqe_broadcast_worthwhile(
                                         ce.total_bytes,

@@ -33,6 +33,7 @@ pub(crate) use properties::hash_partitioning;
 use properties::Delivered;
 use properties::Required;
 pub(crate) mod cardinality;
+pub(crate) mod filter_lineage;
 pub mod filter_sample;
 mod size;
 use std::collections::HashMap;

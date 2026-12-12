@@ -90,7 +90,7 @@ fn fragment(case: &Case, mut inputs: Vec<P>) -> P {
     let keys = columns(schema, &case.keys);
     match case.op {
         Operator::Join(kind) => {
-            return join(inputs.remove(0), inputs.remove(0), &case.keys, kind, false)
+            return join(inputs.remove(0), inputs.remove(0), &case.keys, kind, false);
         }
         Operator::Asof => {
             return join(
@@ -99,13 +99,13 @@ fn fragment(case: &Case, mut inputs: Vec<P>) -> P {
                 &case.keys,
                 JoinType::Left,
                 true,
-            )
+            );
         }
         Operator::Union => {
             return P::Union {
                 inputs,
                 schema: schema.clone(),
-            }
+            };
         }
         Operator::Set(op, all) => {
             return P::SetOperation {
@@ -113,7 +113,7 @@ fn fragment(case: &Case, mut inputs: Vec<P>) -> P {
                 op,
                 all,
                 schema: schema.clone(),
-            }
+            };
         }
         _ => {}
     }

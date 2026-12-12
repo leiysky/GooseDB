@@ -85,7 +85,7 @@ fn runtime_filter_estimates_use_split_frequencies_and_scan_limits() {
         lit(1i64),
     ));
     assert_eq!(
-        crate::engine::estimated_scan_rows(&scan, &catalog),
+        cardinality::estimated_scan_rows(&scan, &catalog),
         Some(400_000.)
     );
     let sizes = size::PlanSizer::new_with_stats(&catalog, None);
@@ -96,10 +96,7 @@ fn runtime_filter_estimates_use_split_frequencies_and_scan_limits() {
     extra.push(lit(false));
     assert!(sizes.scan(&scan, &extra).est_rows < 400_000.0);
     scan.limit = Some(5);
-    assert_eq!(
-        crate::engine::estimated_scan_rows(&scan, &catalog),
-        Some(5.)
-    );
+    assert_eq!(cardinality::estimated_scan_rows(&scan, &catalog), Some(5.));
 }
 
 fn values(name: &str, ns: &[i64]) -> L {
@@ -609,7 +606,7 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
             default_groups: vec![],
         };
         assert_eq!(
-            crate::engine::published_group_key(&group, 0, &catalog),
+            super::filter_lineage::published_group_key(&group, 0, &catalog),
             (precision == 9).then_some(0),
         );
         let having = PhysicalPlan::Filter {

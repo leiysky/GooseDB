@@ -32,7 +32,6 @@ use super::sink::collect_global_sink_result;
 use super::sink::needs_ordered_numbering;
 use super::table_scan::run_table_source;
 use super::PipelineSinkKind;
-use crate::engine::filter_lineage;
 use crate::engine::grouping::partial::PartialSink;
 use crate::engine::steps::apply_steps_and_feed;
 use crate::engine::steps::pipeline_limit_exhausted;
@@ -47,6 +46,7 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::operators::hash_join::JoinProbeScratch;
+use crate::planner::filter_lineage;
 use crate::planner::PhysicalPlan;
 
 fn union_branch_is_streaming(plan: &PhysicalPlan) -> bool {
@@ -348,6 +348,13 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                 if ordered { 1 } else { num_drivers },
                 ctx.memory_pool.as_deref(),
             );
+            let grace_ctx = crate::operators::hash_join::spill::GracePartitionContext {
+                batch_size: ctx.config.batch_size,
+                num_drivers: ctx.config.num_drivers,
+                memory_pool: ctx.memory_pool.clone(),
+                cancelled: ctx.cancelled.or(ctx.shared_cancelled.as_deref()),
+                parent_cancelled: ctx.parent_cancelled,
+            };
             let parts = Mutex::new(std::mem::take(&mut source.partitions).into_iter());
             let retry = Mutex::new(Vec::new());
             let mut sinks = run_sink_driver_tasks_quanta(
@@ -362,7 +369,7 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                         return Ok(false);
                     };
                     if let Some(part) =
-                        source.push_partition(part, ctx, drivers > 1, &mut |batch| {
+                        source.push_partition(part, &grace_ctx, drivers > 1, &mut |batch| {
                             ctx.check_cancelled()?;
                             apply_steps_and_feed(
                                 batch,
@@ -385,7 +392,7 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                 }
                 // A parallel partition can give back its readers only before emitting its first
                 // row.
-                source.push_partition(part, ctx, false, &mut |batch| {
+                source.push_partition(part, &grace_ctx, false, &mut |batch| {
                     ctx.check_cancelled()?;
                     apply_steps_and_feed(batch, &steps, &mut scratches, &mut sinks[0], ctx)
                 })?;

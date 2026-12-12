@@ -33,8 +33,6 @@ use super::plan_is_simple_single_stage;
 use super::scheduling::run_driver_tasks;
 use super::source::build_pipeline_source;
 use super::stage::seal_pipeline_output;
-use crate::engine::filter_lineage;
-use crate::engine::plan_base_rows;
 use crate::engine::semi;
 use crate::engine::steps::coerce_join_key;
 use crate::engine::steps::try_push_simple_step;
@@ -43,6 +41,8 @@ use crate::engine::steps::StreamStep;
 use crate::engine::ExecutionContext;
 use crate::error::ExecError;
 use crate::operators::hash_join::RF_MAX_SELECTIVITY;
+use crate::planner::cardinality::plan_base_rows;
+use crate::planner::filter_lineage;
 use crate::planner::PhysicalPlan;
 
 pub(in crate::engine) fn decompose_pipeline<'plan>(
@@ -151,7 +151,7 @@ pub(super) fn decompose_for_sink<'plan>(
         .iter()
         .any(|node| matches!(node, PhysicalPlan::HashJoin { .. }));
     let grouped = (has_join || !runtime_filters.is_empty())
-        .then(|| filter_lineage::grouped_columns(plan, ctx))
+        .then(|| filter_lineage::grouped_columns(plan, ctx.catalog))
         .flatten();
     let (scan_proj_schema, scan_table_source) = match plan {
         PhysicalPlan::Scan { spec } => (
@@ -186,8 +186,12 @@ pub(super) fn decompose_for_sink<'plan>(
     }
     let keep_keys_for_preceding = |rev_idx: usize| {
         rev_idx > 0
-            && filter_lineage::preceding_build_key(rev_nodes[rev_idx - 1], rev_nodes[rev_idx], ctx)
-                .is_some()
+            && filter_lineage::preceding_build_key(
+                rev_nodes[rev_idx - 1],
+                rev_nodes[rev_idx],
+                ctx.catalog,
+            )
+            .is_some()
     };
     if !small_joins.is_empty() {
         let built = run_driver_tasks(
@@ -251,7 +255,7 @@ pub(super) fn decompose_for_sink<'plan>(
         // join spills, preserving soundness even for volatile or one-shot inputs.
         let next_idx = spec.rev_idx + 1;
         let target = rev_nodes.get(next_idx).and_then(|next| {
-            filter_lineage::preceding_build_key(rev_nodes[spec.rev_idx], next, ctx)
+            filter_lineage::preceding_build_key(rev_nodes[spec.rev_idx], next, ctx.catalog)
         });
         if let Some((field, source)) = target {
             // The early build still receives compatible filters from completed

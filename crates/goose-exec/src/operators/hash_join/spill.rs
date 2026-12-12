@@ -816,21 +816,29 @@ impl GraceSource {
     pub(crate) fn push_partition(
         &self,
         (build, probe): JoinPartition,
-        ctx: &crate::engine::ExecutionContext<'_>,
+        ctx: &GracePartitionContext<'_>,
         parallel: bool,
         emit: &mut Emit<'_>,
     ) -> exn::Result<Option<JoinPartition>, ExecError> {
         let params = GraceJoinParams {
             plan: self,
-            batch_size: ctx.config.batch_size,
-            drivers: if parallel { 1 } else { ctx.config.num_drivers },
+            batch_size: ctx.batch_size,
+            drivers: if parallel { 1 } else { ctx.num_drivers },
             memory_pool: ctx.memory_pool.clone(),
-            cancelled: ctx.cancelled.or(ctx.shared_cancelled.as_deref()),
+            cancelled: ctx.cancelled,
             parent_cancelled: ctx.parent_cancelled,
         };
         check_cancelled(params.cancelled, params.parent_cancelled)?;
         execute_single_partition(build, probe, 0, parallel, &params, emit)
     }
+}
+
+pub(crate) struct GracePartitionContext<'a> {
+    pub(crate) batch_size: usize,
+    pub(crate) num_drivers: usize,
+    pub(crate) memory_pool: Option<Arc<MemoryPool>>,
+    pub(crate) cancelled: Option<&'a AtomicBool>,
+    pub(crate) parent_cancelled: Option<&'a AtomicBool>,
 }
 
 type Emit<'a> = dyn FnMut(RowVector) -> exn::Result<(), ExecError> + 'a;

@@ -192,7 +192,7 @@ pub(super) fn applied_scan_rows<'a>(
         return Some(0.);
     }
     // A narrow committed range is represented only by scan predicates.
-    crate::engine::estimated_scan_rows(spec, catalog)
+    crate::planner::cardinality::estimated_scan_rows(spec, catalog)
         .into_iter()
         .chain(membership)
         .reduce(f64::min)
@@ -239,7 +239,7 @@ pub(super) fn grouped_target(
     {
         return None;
     }
-    let (target, columns) = crate::engine::partial_group_targets(right, catalog)?;
+    let (target, columns) = crate::planner::filter_lineage::partial_group_targets(right, catalog)?;
     let source = catalog.get(&target.table_name)?;
     for (l, r) in goose_ir::properties::equal_key_slots(on, null_safe, &ls, &rs) {
         let Some(Some(column)) = columns.get(r).copied() else {
@@ -263,16 +263,19 @@ pub(super) fn grouped_target(
         };
         let selective = |rows| crate::planner::build_side::selective(rows, domain as f64);
         let semi = semi_key_build(left, l);
-        let observed = matches!(semi, Some(PhysicalPlan::Exchange { partitioning: Partitioning::Broadcast, input }) if crate::engine::plan_has_filter_or_reduction(input));
+        let observed = matches!(semi, Some(PhysicalPlan::Exchange { partitioning: Partitioning::Broadcast, input }) if crate::planner::cardinality::plan_has_filter_or_reduction(input));
         if observed
             || semi
-                .and_then(|input| crate::engine::estimated_filter_rows(input, catalog))
+                .and_then(|input| {
+                    crate::planner::cardinality::estimated_filter_rows(input, catalog)
+                })
                 .is_some_and(selective)
             || probe_columns(left, l, true, false, catalog)
                 .iter()
                 .any(|(spec, _)| {
                     !spec.filters.is_empty()
-                        && crate::engine::estimated_scan_rows(spec, catalog).is_some_and(selective)
+                        && crate::planner::cardinality::estimated_scan_rows(spec, catalog)
+                            .is_some_and(selective)
                 })
         {
             let slot = u32::try_from(l).ok()?;
@@ -347,7 +350,7 @@ pub(super) fn broadcast_targets(
     Vec<super::stage_join::FilterKeySpec>,
     Vec<super::stage_join::ScanTarget>,
 )> {
-    if !crate::engine::plan_has_filter_or_reduction(right) {
+    if !crate::planner::cardinality::plan_has_filter_or_reduction(right) {
         return None;
     }
     let eq_slots = all_slots(left, right, on, null_safe);
@@ -355,7 +358,7 @@ pub(super) fn broadcast_targets(
     if eq_slots.is_empty() && bounds.is_empty() {
         return None;
     }
-    let rows = crate::engine::estimated_filter_rows(right, catalog)?;
+    let rows = crate::planner::cardinality::estimated_filter_rows(right, catalog)?;
     let mut keys = Vec::new();
     let mut targets = Vec::new();
     for (l, r) in eq_slots {
@@ -412,7 +415,7 @@ pub(super) fn reversed_broadcast_targets(
     Vec<super::stage_join::ScanTarget>,
 )> {
     if !crate::planner::properties::ProbeScope::Sharded.safe(probe)
-        || !crate::engine::plan_has_filter_or_reduction(probe)
+        || !crate::planner::cardinality::plan_has_filter_or_reduction(probe)
     {
         return None;
     }
@@ -420,7 +423,7 @@ pub(super) fn reversed_broadcast_targets(
     let &(primary_l, _) = eq_slots.first()?;
     let primary_slot = u32::try_from(primary_l).ok()?;
     let bounds = residual_bounds(probe, build, on, filter);
-    let probe_rows = crate::engine::estimated_filter_rows(probe, catalog)?;
+    let probe_rows = crate::planner::cardinality::estimated_filter_rows(probe, catalog)?;
     let probe_bytes = probe_rows * probe.schema().nominal_row_bytes() as f64;
     let PhysicalPlan::Exchange {
         input,
@@ -440,7 +443,7 @@ pub(super) fn reversed_broadcast_targets(
             let Some(source) = catalog.get(&spec.table_name) else {
                 return false;
             };
-            let Some(rows) = crate::engine::estimated_scan_rows(spec, catalog) else {
+            let Some(rows) = crate::planner::cardinality::estimated_scan_rows(spec, catalog) else {
                 return false;
             };
             let domain = source

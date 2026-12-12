@@ -14,12 +14,8 @@
 
 pub(crate) mod affinity;
 mod asof_join;
-pub(crate) mod filter_lineage;
-pub(crate) use filter_lineage::partial_group_targets;
-pub(crate) use filter_lineage::published_group_key;
 mod grouped_topk;
 mod grouping;
-pub(crate) use grouping::dictionary::decode_column as decode_dict_column;
 mod not_in;
 mod pipeline;
 mod pull;
@@ -95,11 +91,6 @@ use crate::operators::sort::FinishSortParams;
 use crate::operators::sort::SortOutput;
 use crate::operators::subquery_join;
 use crate::operators::window;
-pub(crate) use crate::planner::cardinality::estimated_filter_rows;
-pub(crate) use crate::planner::cardinality::estimated_scan_rows;
-pub(crate) use crate::planner::cardinality::filter_rows;
-pub(crate) use crate::planner::cardinality::plan_base_rows;
-pub(crate) use crate::planner::cardinality::plan_has_filter_or_reduction;
 use crate::planner::PhysicalPlan;
 use crate::spill_buffer::charge_batch;
 use crate::spill_buffer::BatchStream;
@@ -1782,7 +1773,7 @@ fn execute_node_stream(
             schema,
         } => execute_set_operation(plan, inputs, *op, *all, schema, ctx),
         PhysicalPlan::Union { inputs, schema } => {
-            filter_lineage::union(inputs, schema, &[], ctx, sink_summary)
+            pipeline::execute_filtered_union(inputs, schema, &[], ctx, sink_summary)
         }
         PhysicalPlan::Exchange {
             input,

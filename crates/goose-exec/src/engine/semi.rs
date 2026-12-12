@@ -56,7 +56,7 @@ pub(super) fn build(
         for (i, name) in keys {
             let (l, r) = &on[*i];
             let dt = r.data_type(&right.schema()).map_err(ExecError::from)?;
-            let slot = filter_lineage::column_index(l, &left_schema);
+            let slot = crate::planner::filter_lineage::column_index(l, &left_schema);
             let budget = membership_budget(ctx.memory_pool.as_ref(), filter_charge.bytes());
             if let Some(slot) = slot.filter(|&slot| {
                 left_schema.field(slot).data_type == dt

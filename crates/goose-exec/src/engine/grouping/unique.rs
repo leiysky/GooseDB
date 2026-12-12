@@ -44,7 +44,7 @@ fn grouped_build_key(plan: &PhysicalPlan) -> Option<(&PhysicalPlan, String)> {
             if matches!(strip(right), PhysicalPlan::HashAgg { group_exprs, .. } if !group_exprs.is_empty())
             {
                 let slot = bare_column_index(probe, &left.schema())?;
-                return crate::engine::filter_lineage::origin(left, slot);
+                return crate::planner::filter_lineage::origin(left, slot);
             }
         }
         p = strip(left);
@@ -86,7 +86,7 @@ impl Candidate {
         let (probe_source, column) = grouped_build_key(plan)?;
         let key = groups.into_iter().find(|&i| {
             matches!(schema.field(i).data_type, DataType::Int32 | DataType::Int64)
-                && crate::engine::filter_lineage::origin(plan, i).is_some_and(|(source, name)| {
+                && crate::planner::filter_lineage::origin(plan, i).is_some_and(|(source, name)| {
                     std::ptr::eq(probe_source, source) && name == column
                 })
         })?;
