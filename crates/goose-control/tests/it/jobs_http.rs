@@ -417,6 +417,43 @@ async fn result_formats_and_workspace_bound_retries() {
     let (control, _) = plane(&dir);
     let http_server = crate::common::TestHttpServer::start(control).await;
     let base = http_server.url();
+    for (body, key) in [
+        (json!({"stage_execution_mod":"auto"}), "stage_execution_mod"),
+        (json!({"max_rows":10}), "max_rows"),
+        (
+            json!({"limits":{"memory_limit_bytes":123}}),
+            "memory_limit_bytes",
+        ),
+        (json!({"memory_limit":0}), "memory_limit"),
+        (json!({"limits":{"memory_limit":0}}), "memory_limit"),
+        (
+            json!({"memory_limit":10,"limits":{"memory_limit":20}}),
+            "memory_limit",
+        ),
+        (
+            json!({"timeout_ms":10,"limits":{"timeout_ms":20}}),
+            "timeout_ms",
+        ),
+        (
+            json!({"max_scan_bytes":10,"limits":{"max_scan_bytes":20}}),
+            "max_scan_bytes",
+        ),
+    ] {
+        let mut request = body;
+        request["sql"] = json!("SELECT 'not-in-errors'");
+        let (status, error) = call(&base, "POST", "/api/v1/jobs", Some(request)).await;
+        assert_eq!(status, 400, "{error}");
+        assert!(error.to_string().contains(key), "{error}");
+        assert!(!error.to_string().contains("not-in-errors"));
+    }
+    let (status, record) = call(
+        &base,
+        "POST",
+        "/api/v1/jobs",
+        Some(json!({"sql":"SELECT 1", "timeout_ms":5000, "limits":{"timeout_ms":5000}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{record}");
     for sql in ["", "select 1; seleTC fixture"] {
         let (status, error) = call(&base, "POST", "/api/v1/jobs", Some(json!({"sql": sql}))).await;
         assert_eq!(status, 400);

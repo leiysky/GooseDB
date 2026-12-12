@@ -25,7 +25,8 @@ goose worker --join http://127.0.0.1:8080 \
 ```
 
 - **Shared write targets**: `goose serve` rejects relative local sink paths (`COPY ... TO './out.parquet'`). Write distributed outputs to object-store URIs, mounted catalogs, or absolute shared paths.
-- **Stage memory ceilings**: Workers execute stages under their own memory budget (`L / 8` per slot across `4` slots in a Linux cgroup, or `--memory-limit`). A job's `limits.memory_limit` caps each participating worker stage (clamped to caller quota and worker capacity), and completed job profiles report effective limits under `stage_memory`.
+- **Stage memory ceilings**. A worker shares its memory pool across concurrent stages. The pool normally gets half the detected cgroup limit or, without a cgroup limit, half the detected host memory. Omit `--memory-limit` to let each stage use the shared pool. An explicit worker limit must be positive and fit in that pool. Otherwise the worker reports the requested and available bytes before registering. The coordinator's own memory budget is independent.
+- **Job ceilings**. A job can set `limits.memory_limit` in bytes. The caller quota and each worker's own budget can reduce the actual ceiling. Compare `dispatched_bytes` and `effective_bytes` in the completed job's `stage_memory` profile.
 
 ## Worker Registration & Network Topology
 

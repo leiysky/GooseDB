@@ -98,6 +98,7 @@ impl JobState {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobRequest {
     #[serde(skip)]
     pub tenant: goose_ir::TenantTag,
@@ -158,6 +159,41 @@ fn job_workspace<'de, D: serde::Deserializer<'de>>(
         .transpose()
 }
 impl JobRequest {
+    // The legacy top-level spellings and limits.* are aliases in the same request,
+    // not separate policy layers. Resolve them before applying transport or tenant caps.
+    fn normalize_limits(&mut self) -> exn::Result<(), ControlError> {
+        for (name, top, nested) in [
+            (
+                "memory_limit",
+                &mut self.memory_limit,
+                &mut self.limits.memory_limit,
+            ),
+            (
+                "max_scan_bytes",
+                &mut self.max_scan_bytes,
+                &mut self.limits.max_scan_bytes,
+            ),
+            (
+                "timeout_ms",
+                &mut self.timeout_ms,
+                &mut self.limits.timeout_ms,
+            ),
+        ] {
+            if let Some(value) = nested.take() {
+                if top.is_some_and(|other| other != value) {
+                    exn::bail!(ControlError::invalid_sql(format!(
+                        "Conflicting {name} and limits.{name}"
+                    )));
+                }
+                *top = Some(value);
+            }
+        }
+        if self.memory_limit == Some(0) {
+            exn::bail!(ControlError::invalid_sql("memory_limit must be positive"));
+        }
+        Ok(())
+    }
+
     pub fn sql(sql: impl Into<String>) -> Self {
         Self {
             sql: sql.into(),
@@ -167,6 +203,7 @@ impl JobRequest {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobLimits {
     pub memory_limit: Option<u64>,
     pub timeout_ms: Option<u64>,
@@ -1253,8 +1290,19 @@ impl JobManager {
         control: ControlPlane,
         req: JobRequest,
     ) -> exn::Result<JobRecord, ControlError> {
+        self.submit_with_timeout(control, req, None)
+    }
+
+    pub(super) fn submit_with_timeout(
+        self: &Arc<Self>,
+        control: ControlPlane,
+        mut req: JobRequest,
+        transport_timeout_ms: Option<u64>,
+    ) -> exn::Result<JobRecord, ControlError> {
         let _context = control.global.enter();
-        let mut req = req;
+        req.normalize_limits()?;
+        let requested_memory = req.memory_limit;
+        req.timeout_ms = ceiling(req.timeout_ms, transport_timeout_ms);
         if control.tenant.is_some() || req.tenant.is_default() {
             req.tenant = control.tenant();
         }
@@ -1307,18 +1355,10 @@ impl JobManager {
             );
         }
         let quota = &control.principal.quota;
-        req.timeout_ms = ceiling(
-            ceiling(req.timeout_ms, req.limits.timeout_ms),
-            quota.max_timeout_ms,
-        );
-        req.max_scan_bytes = ceiling(
-            ceiling(req.max_scan_bytes, req.limits.max_scan_bytes),
-            quota.max_scan_bytes,
-        );
-        req.memory_limit = ceiling(
-            ceiling(req.memory_limit, req.limits.memory_limit),
-            quota.max_memory_bytes,
-        );
+        let quota_memory = quota.max_memory_bytes;
+        req.timeout_ms = ceiling(req.timeout_ms, quota.max_timeout_ms);
+        req.max_scan_bytes = ceiling(req.max_scan_bytes, quota.max_scan_bytes);
+        req.memory_limit = ceiling(req.memory_limit, quota.max_memory_bytes);
         let capture_final_read = !stream && checks.last().is_some_and(|(_, read_only)| *read_only);
         let control = control.session_overlay_with_tenant(req.tenant.clone());
         let (r, reservation) = self.reserve(&control, &req, |job| {
@@ -1367,6 +1407,15 @@ impl JobManager {
         })?;
         if let Some((guard, control)) = reservation {
             let id = r.job_id;
+            goose_io::execution_log::event("job_limits", || {
+                serde_json::json!({"job_id":id, "context":{
+                    "requested_memory_bytes":requested_memory,
+                    "quota_memory_bytes":quota_memory,
+                    "job_memory_bytes":req.memory_limit,
+                    "requested_stage_execution_mode":req.stage_execution_mode.map(|mode| mode.as_str()),
+                    "stage_execution_mode":r.stage_execution_mode,
+                }})
+            });
             let m = self.clone();
             runtime().spawn_blocking(move || {
                 let _reservation = guard;

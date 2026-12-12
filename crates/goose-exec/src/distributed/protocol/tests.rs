@@ -386,6 +386,7 @@ mod scan_projection_tests {
                 let _scope = tag.enter();
                 let requests = [
                     WireMessage::RunStage {
+                        root_attempt: Some(987),
                         stream_results: false,
                         job_id: 12,
                         stage_id: 1,
@@ -424,6 +425,9 @@ mod scan_projection_tests {
                     let data = request.encode();
                     let decoded = WireMessage::decode(&data).unwrap();
                     assert_eq!(decoded.stage_tenant(), tag);
+                    if let WireMessage::RunStage { root_attempt, .. } = &decoded {
+                        assert_eq!(*root_attempt, Some(987));
+                    }
                     if !tag.is_default() {
                         let end = data.len() - 8 - tag.id().len();
                         assert_eq!(
@@ -1183,6 +1187,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         outgoing: Some(out.clone()),
         incoming_shuffle: None,
         incoming_exchanges: vec![],
+        root_attempt: None,
         stream_results: false,
         split_policy: None,
         memory_limit_bytes: None,
@@ -1223,6 +1228,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
             outgoing: Some(p_out),
             incoming_shuffle: None,
             incoming_exchanges: vec![],
+            root_attempt: None,
             stream_results: false,
             split_policy: None,
             memory_limit_bytes: None,
@@ -1256,6 +1262,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         outgoing: Some(dup_out),
         incoming_shuffle: None,
         incoming_exchanges: vec![],
+        root_attempt: None,
         stream_results: false,
         split_policy: None,
         memory_limit_bytes: None,
@@ -1283,6 +1290,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         outgoing: Some(over_out),
         incoming_shuffle: None,
         incoming_exchanges: vec![],
+        root_attempt: None,
         stream_results: false,
         split_policy: None,
         memory_limit_bytes: None,

@@ -240,7 +240,18 @@ async fn trusted_headers_bind_job_records_and_live_telemetry() {
     assert!(metrics.contains(r#"goose_tenant_queries_total{tenant="acme"} 1"#));
     assert!(metrics.contains(r#"goose_tenant_active_queries{tenant="acme"} 0"#));
     for id in ["acme", "second"] {
-        let body = json!({"sql":"SELECT 19","tenant":{"id":"forged","weight":9900},"tenant_id":"forged","idempotency_key":"same"});
+        let body = json!({"sql":"SELECT 19","idempotency_key":"same"});
+        for (key, forged) in [
+            ("tenant", json!({"id":"forged","weight":9900})),
+            ("tenant_id", json!("forged")),
+            ("tenant_weight", json!(9900)),
+        ] {
+            let mut invalid = body.clone();
+            invalid[key] = forged;
+            let resp = test_request(request("/api/v1/jobs", id, "300", invalid), &secured).await;
+            assert_eq!(resp.status, 400);
+            assert!(secured.jobs.store.find_for_tenant(id, "same").is_none());
+        }
         let resp = test_request(request("/api/v1/jobs", id, "300", body), &secured).await;
         assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
     }
@@ -484,4 +495,30 @@ fn header_and_body_share_the_shortest_request_timeout() {
     };
     assert_eq!(request_timeout_ms(&req, Some(2500)), Some(7));
     assert_eq!(request_timeout_ms(&req, Some(2)), Some(2));
+}
+
+#[tokio::test]
+async fn transport_timeout_caps_equal_job_aliases_before_idempotency() {
+    let control = ControlPlane::new(Default::default());
+    let request = |ms: u64| ParsedHttpRequest {
+        method: "POST".into(),
+        path: "/api/v1/jobs".into(),
+        query: Default::default(),
+        headers: Default::default(),
+        body: json!({"sql":"SELECT 1","idempotency_key":"deadline",
+            "timeout_ms":ms,"limits":{"timeout_ms":ms}})
+        .to_string()
+        .into_bytes(),
+        keep_alive: false,
+        http_11: true,
+    };
+    let mut first = request(5000);
+    first
+        .headers
+        .insert("x-goose-timeout-ms".into(), "1000".into());
+    let response = test_request(first, &control).await;
+    assert_eq!(response.status, 200);
+    // Reuse succeeds only when the normalized timeout matches the original fingerprint.
+    assert_eq!(test_request(request(1000), &control).await.status, 200);
+    assert_eq!(test_request(request(5000), &control).await.status, 409);
 }

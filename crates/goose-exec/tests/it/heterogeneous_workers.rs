@@ -129,6 +129,7 @@ fn heterogeneous_parquet_workers_enumerate_identical_splits() {
             addr,
             &WireMessage::RunStage {
                 job_id,
+                root_attempt: None,
                 stream_results: false,
                 stage_id: 1,
                 worker_id,

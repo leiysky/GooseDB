@@ -64,7 +64,18 @@ pub struct StageSplitPolicy {
 /// Coordinator events emitted only at distributed execution and fragment boundaries.
 #[derive(Debug)]
 pub enum DispatchEvent<'a> {
-    Started,
+    Started {
+        stage_execution_mode: StageExecutionMode,
+        shuffle_mode: ShuffleMode,
+        shuffle_wire_compression: ShuffleWireCompression,
+        memory_limit_bytes: Option<usize>,
+        remote_stage_memory_limit_bytes: Option<usize>,
+        broadcast_threshold_bytes: u64,
+        aqe_enabled: bool,
+        aqe_broadcast_join_threshold_bytes: u64,
+        aqe_target_stage_bytes_per_worker: u64,
+        pipeline_overlap_enabled: bool,
+    },
     LayoutRepair {
         exchange: u64,
         operator: &'static str,

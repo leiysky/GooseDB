@@ -58,7 +58,10 @@ pub(crate) fn resolve_optional_threads(
     cli: Option<usize>,
     toml: Option<usize>,
 ) -> exn::Result<Option<usize>, CliError> {
-    Ok(resolve_usize(cli, "GOOSE_THREADS", toml)?.map(|n| n.max(1)))
+    match resolve_usize(cli, "GOOSE_THREADS", toml)? {
+        Some(0) => Err(CliError::invalid_arg("threads must be positive").into()),
+        value => Ok(value),
+    }
 }
 
 pub(crate) fn detect_cgroup_memory_limit_bytes() -> Option<usize> {
@@ -70,18 +73,25 @@ pub(crate) fn derive_memory_envelope(bytes: usize) -> (usize, usize) {
     (bytes / 2, fraction(15))
 }
 
+pub(crate) fn explicit_memory_limit(
+    cli: Option<ByteSize>,
+    toml: Option<ByteSize>,
+) -> exn::Result<Option<usize>, CliError> {
+    match resolve_size(cli, "GOOSE_MEMORY_LIMIT", toml)? {
+        Some(ByteSize(0)) => Err(CliError::invalid_arg("memory_limit must be positive").into()),
+        size => size.map(ByteSize::as_usize).transpose(),
+    }
+}
+
 pub(crate) fn resolve_memory_limit_bytes(
     cli: Option<ByteSize>,
     toml: Option<ByteSize>,
     concurrent_slots: usize,
 ) -> exn::Result<Option<usize>, CliError> {
-    Ok(resolve_size(cli, "GOOSE_MEMORY_LIMIT", toml)?
-        .map(ByteSize::as_usize)
-        .transpose()?
-        .or_else(|| {
-            detect_cgroup_memory_limit_bytes()
-                .map(|b| derive_memory_envelope(b).0 / concurrent_slots.max(1))
-        }))
+    Ok(explicit_memory_limit(cli, toml)?.or_else(|| {
+        detect_cgroup_memory_limit_bytes()
+            .map(|b| derive_memory_envelope(b).0 / concurrent_slots.max(1))
+    }))
 }
 
 pub(crate) fn resolve_scratch_dir(cli: Option<&Path>, toml: Option<&Path>) -> Option<PathBuf> {

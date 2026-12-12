@@ -4,6 +4,9 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Workers reject explicit stage limits above the shared pool before registration. Job submissions reject unknown fields, conflicting limit aliases and zero memory limits. Omit a limit to use the default. The coordinator validates its adaptive execution and profiling switches and requires a shuffle root for object-store mode.
+- Execution logs include selected resource settings and the effective stage limit. Startup reports `scratch_configured` in place of the scratch path. Upgrade coordinators and workers together. The RPC layout now carries replay attempt IDs on result fragments.
+
 - `USING`, `NATURAL JOIN`, `BETWEEN` and `NULLIF` distinguish 64-bit integers that round to the same floating-point value. `NULLIF` also compares integers against high-scale decimals without overflowing. Grouped queries preserve the scale of decimal literals cast to text.
 
 - Distributed profiles show the critical path from first dispatch to last reply and estimate how much time a faster stage, balanced fragments or shorter waits could save. The offline HTML report and `profile.json` include the same results.

@@ -446,6 +446,7 @@ impl<'a> StageRoster<'a> {
             workers.sort_by_key(|w| w != preferred);
             let mut message = template.clone();
             let WireMessage::RunStage {
+                root_attempt,
                 outgoing,
                 worker_id,
                 num_workers,
@@ -497,6 +498,8 @@ impl<'a> StageRoster<'a> {
                 } else {
                     None
                 };
+            } else {
+                *root_attempt = Some(attempt);
             }
             let (shard, width) = (*worker_id, *num_workers);
             let response = send_tracked_stage(

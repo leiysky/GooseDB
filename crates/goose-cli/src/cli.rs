@@ -739,7 +739,8 @@ pub struct WorkerArgs {
     /// Number of morsel driver threads on this worker (env: GOOSE_THREADS)
     #[arg(help_heading = "Execution & Output", long, value_name = "N")]
     pub threads: Option<usize>,
-    /// Per-query execution memory limit (e.g. 1GiB; env: GOOSE_MEMORY_LIMIT)
+    /// Positive per-stage limit within the shared worker pool (e.g. 1GiB).
+    /// Omit to use the pool limit. Also set by GOOSE_MEMORY_LIMIT.
     #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
     pub memory_limit: Option<ByteSize>,
 }

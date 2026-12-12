@@ -336,6 +336,7 @@ fn prepared_pipeline_reads_with_the_registered_job_limit() {
         outgoing: None,
         incoming_shuffle: None,
         incoming_exchanges: Vec::new(),
+        root_attempt: None,
         stream_results: false,
         memory_limit_bytes: None,
         deadline: Default::default(),

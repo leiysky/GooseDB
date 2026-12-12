@@ -297,10 +297,21 @@ pub(super) async fn route(
                         if let Some(detail) = details.strip_prefix("Invalid workspace: ") {
                             return error(400, detail);
                         }
+                        // Only identify the offending key. Serde's full diagnostic may
+                        // include raw request values (including workspace credentials).
+                        for kind in ["unknown field", "duplicate field"] {
+                            if let Some(rest) = details.strip_prefix(&format!("{kind} `"))
+                                && let Some((key, _)) = rest.split_once('`')
+                                && key.len() <= 64
+                                && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            {
+                                return error(400, format!("Invalid job request: {kind} `{key}`"));
+                            }
+                        }
                         return error(400, "Invalid job request");
                     }
                 };
-                q.timeout_ms = crate::http_server::request_timeout_ms(req, q.timeout_ms);
+                let timeout = crate::http_server::request_timeout_ms(req, None);
                 let wait = q
                     .wait_ms
                     .unwrap_or(if q.result_mode.as_deref() == Some("stream_arrow") {
@@ -311,15 +322,18 @@ pub(super) async fn route(
                     .min(5_000);
                 q.tenant = tenant.clone();
                 let ctrl = control.clone();
-                let mut j =
-                    match crate::spawn_blocking(move || ctrl.jobs.submit(ctrl.clone(), q)).await {
-                        Ok(Ok(j)) => j,
-                        Ok(Err(e)) if e.code == goose_ir::ErrorCode::QuotaExceeded => {
-                            return HttpOut::error(&e).with_header("Retry-After", "1");
-                        }
-                        Ok(Err(e)) => return HttpOut::error(&e),
-                        Err(e) => return error(500, e),
-                    };
+                let mut j = match crate::spawn_blocking(move || {
+                    ctrl.jobs.submit_with_timeout(ctrl.clone(), q, timeout)
+                })
+                .await
+                {
+                    Ok(Ok(j)) => j,
+                    Ok(Err(e)) if e.code == goose_ir::ErrorCode::QuotaExceeded => {
+                        return HttpOut::error(&e).with_header("Retry-After", "1");
+                    }
+                    Ok(Err(e)) => return HttpOut::error(&e),
+                    Err(e) => return error(500, e),
+                };
                 if wait > 0 {
                     let Some(record) = control
                         .jobs

@@ -680,14 +680,20 @@ fn credit_windowed_pipeline_overlap_zero_disk_tight_inbox() {
 
     // With one admission slot per worker the same plan must materialize before
     // starting its consumer. A bounded deadline also catches a producer/consumer deadlock.
+    let host = goose_ir::GlobalContext::builder_from_host()
+        .cgroup_memory_limit_bytes(Some(1024 << 20))
+        .build();
+    let _scope = host.enter();
     let one_seat = ExecutionConfig {
-        memory_limit_bytes: Some(usize::MAX),
+        memory_limit_bytes: Some(512 << 20),
         worker_inbox_limit_bytes: 64 * 1024 * 1024,
         num_drivers: 2,
         ..ExecutionConfig::default()
     };
     let mut limited_a = local_worker(one_seat.clone());
     let mut limited_b = local_worker(one_seat);
+    assert_eq!(limited_a.slot_capacity(), 1);
+    assert_eq!(limited_b.slot_capacity(), 1);
     let mut limited = SessionContext::with_config(ExecutionConfig {
         execution_mode: ExecutionMode::DistributedTcp {
             worker_addrs: vec![limited_a.addr(), limited_b.addr()],
