@@ -43,7 +43,10 @@ enum Credential {
     File(PathBuf),
 }
 
+pub(crate) type ComputeConnections = std::collections::BTreeMap<String, super::NamedConnection>;
+
 pub(crate) struct ClientSettings {
+    pub compute: ComputeConnections,
     pub warehouse: Option<String>,
     pub workspace: Option<String>,
     pub format: OutputFormat,
@@ -414,7 +417,21 @@ impl ClientSettings {
         } else {
             "local".into()
         };
+        // An auto-discovered project cannot redirect SQL to a connection or
+        // activate that connection's credential. Opt in with an explicit workspace.
+        let mut compute = ComputeConnections::new();
+        if opts.workspace.is_some()
+            || non_empty_env("GOOSE_WORKSPACE").is_some()
+            || file.client.workspace.is_some()
+        {
+            for (key, connection) in &file.connection {
+                if settings.source("connection", key) != Some(Layer::Project) {
+                    compute.insert(key.clone(), connection.clone());
+                }
+            }
+        }
         Ok(Self {
+            compute,
             warehouse,
             workspace,
             format,

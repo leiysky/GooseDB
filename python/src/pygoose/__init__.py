@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ctypes as _C
+import json as _json
 import operator as _operator
 import os as _os
 import re as _re
@@ -29,6 +30,7 @@ from typing import TYPE_CHECKING
 
 from ._cursor import Cursor
 from ._ffi import GooseError
+from ._params import referenced_params as _referenced_params
 from ._params import Parameters as _Parameters, prepare as _prepare, statements as _statements, read_sources as _read_sources
 from ._frames import Arguments as _Arguments, TableBinding as _TableBinding, ArrayReader as _ArrayReader
 from ._stream import QueryResult, SchemaField, capsule_pointer as _capsule_pointer
@@ -175,6 +177,8 @@ class Session(_Handle):
         if not isinstance(database, Database):
             raise TypeError("Session requires a Database")
         self._read_only = read_only or database._read_only
+        self._compute = database._compute
+        self._last_remote = None
         self._job_gate = _RLock()
         self._active_job = None
         self._tenant_id = "default" if tenant_id is None else tenant_id
@@ -214,7 +218,48 @@ class Session(_Handle):
                 raise GooseError("Another job is active in this session")
             return self._query(sql, params)
 
+    def _connection(self, name):
+        from ._remote import RemoteSession
+        target = self._compute.get(name)
+        if isinstance(target, RemoteSession):
+            return target.session()
+        if isinstance(target, str):
+            return RemoteSession(target)
+        raise GooseError(f"Configure compute {name!r} with a coordinator URL or RemoteSession")
+
+    def _route(self, statement):
+        self._last_remote = None
+        if not self._compute:
+            return None
+        # The engine resolves CTEs, namespaces and session tables. This
+        # introspection query does not open data or disturb an active stream.
+        query = _encode("EXPLAIN PLACEMENT " + statement, "SQL")
+        placement = _json.loads(self._execute_query(query, None).fetchone()[0])
+        if placement["compute"] is None:
+            return None
+        remote = self._connection(placement["compute"])
+        remote.apply_workspace(placement["workspace"])
+        self._last_remote = remote
+        return remote
+
+    def resume(self, compute, job_id, *, coordinator_id):
+        """Reopen a materialized job on its original connection and coordinator."""
+        with self._borrow():
+            return self._connection(compute).resume(job_id, coordinator_id=coordinator_id)
+
     def _query(self, sql, params=None, *, scope=None) -> QueryResult:
+        if self._compute and self._active_job is None:
+            statements = _statements(sql)
+            if len(statements) > 1:
+                if params is not None:
+                    raise ValueError("Pass parameters to one statement at a time with remote catalogs")
+                for statement in statements[:-1]:
+                    for _ in self._query(statement, scope=scope):
+                        pass
+            sql = statements[-1]
+            remote = self._route(sql)
+            if remote is not None:
+                return remote.sql(sql, _referenced_params(sql, params))
         sql, params = _prepare(sql, params)
         args = _Parameters(params) if params is not None else None
         if ";" not in sql:
@@ -284,8 +329,15 @@ class Session(_Handle):
     def submit(self, sql, params=None):
         from ._local_job import LocalJob
         with self._job_gate:
-            if self._active_job is not None or self.progress()["phase"] in ("planning", "running"):
+            if self._active_job is not None or self._local_progress()["phase"] in ("planning", "running"):
                 raise GooseError("Another job is active in this session")
+            if self._compute:
+                statements = _statements(sql)
+                if len(statements) != 1:
+                    raise ValueError("submit expects one statement with remote catalogs")
+                remote = self._route(statements[0])
+                if remote is not None:
+                    return remote.submit(statements[0], _referenced_params(statements[0], params))
             job = LocalJob(self)
             self._active_job = job
             try:
@@ -300,7 +352,9 @@ class Session(_Handle):
 
     def apply_workspace(self, workspace):
         text = _encode(_workspace(workspace), "workspace")
-        with self._borrow() as handle:
+        with self._job_gate, self._borrow() as handle:
+            if self._active_job is not None:
+                raise GooseError("Another job is active in this session")
             self._check(self._lib.goose_session_apply_workspace(handle, text), handle)
 
     def import_arrow_stream(self, name, obj):
@@ -322,10 +376,19 @@ class Session(_Handle):
         self._cancel_query()
 
     def _cancel_query(self):
+        remote = self._last_remote
+        if remote is not None:
+            return remote.cancel()
         with self._borrow() as handle:
             self._check(self._lib.goose_session_cancel(handle), handle)
 
     def progress(self):
+        remote = self._last_remote
+        if remote is not None:
+            return remote.progress()
+        return self._local_progress()
+
+    def _local_progress(self):
         with self._borrow() as handle:
             data = _ffi.Progress(struct_size=_C.sizeof(_ffi.Progress))
             self._check(self._lib.goose_session_progress(handle, _C.byref(data)), handle)
@@ -338,8 +401,10 @@ class Database(_Handle):
     """An embedded database with a default session and independently openable sessions."""
 
     def __init__(self, uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None,
-                 scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None):
+                 scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None,
+                 compute=None):
         self._default = None
+        self._compute = dict(compute or {})
         self._read_only = read_only
         self._memory_limit_bytes = memory_limit_bytes
         self._num_threads = num_threads
@@ -397,6 +462,9 @@ class Database(_Handle):
     def submit(self, sql, params=None):
         return self._default.submit(sql, params)
 
+    def resume(self, compute, job_id, *, coordinator_id):
+        return self._default.resume(compute, job_id, coordinator_id=coordinator_id)
+
     def import_arrow_stream(self, name, obj):
         self._default.import_arrow_stream(name, obj)
 
@@ -411,9 +479,9 @@ class Database(_Handle):
 
 def connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None,
             allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None, token=None,
-            timeout=30, tls_ca_file=None, ssl_context=None) -> Database | RemoteSession:
+            timeout=30, tls_ca_file=None, ssl_context=None, compute=None) -> Database | RemoteSession:
     if isinstance(uri, str) and uri.startswith(("http://", "https://")):
-        if any(v is not None for v in (memory_limit_bytes, num_threads, scratch_dir, tenant_weight)) or read_only or not allow_local_paths:
+        if any(v is not None for v in (memory_limit_bytes, num_threads, scratch_dir, tenant_weight, compute)) or read_only or not allow_local_paths:
             raise ValueError("Embedded session options cannot be applied to a remote coordinator")
         from ._remote import RemoteSession
 
@@ -423,7 +491,7 @@ def connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_thre
         raise ValueError("HTTP credentials and TLS configuration require a remote endpoint")
     return Database(uri, workspace=workspace, memory_limit_bytes=memory_limit_bytes, num_threads=num_threads,
                     scratch_dir=scratch_dir, allow_local_paths=allow_local_paths, read_only=read_only,
-                    tenant_id=tenant_id, tenant_weight=tenant_weight)
+                    tenant_id=tenant_id, tenant_weight=tenant_weight, compute=compute)
 
 
 def sql(sql, params=None) -> QueryResult:

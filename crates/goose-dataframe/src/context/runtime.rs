@@ -810,6 +810,9 @@ impl SessionContext {
             );
         }
         for (name, decl) in &spec.mounts {
+            if decl.compute().is_some() {
+                continue;
+            }
             let mount = decl
                 .compile(name, posture, self.location_policy())
                 .map_err(DataFrameError::from_io)?;
@@ -825,7 +828,9 @@ impl SessionContext {
             let (db, ns) = selected
                 .split_once('.')
                 .map_or((selected.as_str(), None), |(db, ns)| (db, Some(ns)));
-            if runtime.mounts.resolve(db).is_none() {
+            if runtime.mounts.resolve(db).is_none()
+                && !spec.mounts.get(db).is_some_and(|m| m.compute().is_some())
+            {
                 exn::bail!(DataFrameError::table_not_found("Database is not mounted"));
             }
             runtime.database = Some(db.to_owned());

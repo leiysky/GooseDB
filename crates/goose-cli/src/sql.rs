@@ -32,6 +32,7 @@ use parking_lot::Mutex;
 use crate::cli::SqlArgs;
 use crate::client;
 use crate::config;
+use crate::config::client::ComputeConnections;
 use crate::error::CliError;
 use crate::output::QueryOutput;
 use crate::output::render_sql_output;
@@ -74,11 +75,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     let interactive = script.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
     let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
     if args.detach {
-        let target = settings.target()?.ok_or_else(|| {
-            CliError::invalid_arg(
-                "--detach requires a coordinator. Select --endpoint or --connection.",
-            )
-        })?;
+        let target = settings.target()?;
         let sql = match script {
             Some(sql) => sql,
             None if !io::stdin().is_terminal() => {
@@ -94,17 +91,37 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
                 "--detach requires exactly one SQL statement"
             ));
         };
-        let workspace = workspace::load(
-            settings.workspace.as_deref(),
-            WorkspacePosture::RemoteUntrusted,
-        )
-        .await?;
-        let remote = client::Remote::from_target(&target)?.with_workspace(workspace)?;
-        let id = remote
+        let remote = if let Some(target) = target {
+            let spec = workspace::load(
+                settings.workspace.as_deref(),
+                WorkspacePosture::RemoteUntrusted,
+            )
+            .await?;
+            client::Remote::from_target(&target)?.with_workspace(spec)?
+        } else {
+            let spec =
+                workspace::load(settings.workspace.as_deref(), WorkspacePosture::TrustedHost)
+                    .await?;
+            let db = Database::open(
+                ":memory:",
+                DatabaseOptions {
+                    workspace: Some(spec),
+                    ..Default::default()
+                },
+            )
+            .map_err(CliError::from_dataframe)?;
+            let local = LocalSql::new(&db, settings.compute)?;
+            local.remote(&sql[range.clone()])?.ok_or_else(|| {
+                CliError::invalid_arg(
+                    "--detach requires a coordinator. Select --endpoint or --connection, or use a remote catalog.",
+                )
+            })?
+        };
+        let reference = remote
             .submit(&sql[range.clone()])
             .await
             .map_err(|e| CliError::at_source(e, &sql, range.clone(), &source_name))?;
-        return crate::output::stdout_line(format_args!("{id}"));
+        return crate::output::stdout_line(format_args!("{}", reference.id));
     }
     let mut mode =
         repl::ReplSettings::new(settings.format, args.explain, args.profile, interactive);
@@ -147,6 +164,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     }
 
     run_local_sql(LocalSqlConfig {
+        compute: settings.compute,
         warehouse: settings.warehouse,
         spec: workspace::load(settings.workspace.as_deref(), WorkspacePosture::TrustedHost).await?,
         script,
@@ -189,6 +207,7 @@ async fn run_remote_sql(
 }
 
 struct LocalSqlConfig {
+    compute: ComputeConnections,
     warehouse: Option<String>,
     spec: WorkspaceSpec,
     script: Option<String>,
@@ -230,7 +249,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
             },
         )
         .map_err(CliError::from_dataframe)?;
-        let local = LocalSql::new(&db)?;
+        let local = LocalSql::new(&db, cfg.compute)?;
         local
             .session
             .set_stdin_available(cfg.script.is_some() && !cfg.sql_from_stdin);
@@ -252,6 +271,22 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
             for range in statements {
                 let sql = &script[range.clone()];
                 if local.edit_workspace(sql, &mut out)? {
+                    continue;
+                }
+                if let Some(mut remote) = local
+                    .remote(sql)
+                    .map_err(|e| CliError::at_source(e, &script, range.clone(), &cfg.source_name))?
+                {
+                    let elapsed = tokio::runtime::Handle::current()
+                        .block_on(remote.query_timed(
+                            sql,
+                            &cfg.mode,
+                            &mut out,
+                            Some(&mut interrupt),
+                        ))
+                        .map_err(|e| CliError::at_source(e, &script, range, &cfg.source_name))?;
+                    out.flush().map_err(repl::output_error)?;
+                    cfg.mode.report_time(elapsed)?;
                     continue;
                 }
                 if capture.is_some() {
@@ -306,6 +341,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
 }
 
 struct LocalSql {
+    compute: ComputeConnections,
     session: Session,
     baseline: WorkspaceSpec,
     layers: Mutex<goose_io::workspace::SessionSettings>,
@@ -314,11 +350,12 @@ struct LocalSql {
 }
 
 impl LocalSql {
-    fn new(db: &Arc<Database>) -> exn::Result<Arc<Self>, CliError> {
+    fn new(db: &Arc<Database>, compute: ComputeConnections) -> exn::Result<Arc<Self>, CliError> {
         let session = db
             .session(Default::default())
             .map_err(CliError::from_dataframe)?;
         Ok(Arc::new(Self {
+            compute,
             layers: Mutex::new(goose_io::workspace::SessionSettings {
                 baseline: session.workspace().settings,
                 ..Default::default()
@@ -329,6 +366,30 @@ impl LocalSql {
             next_query_id: AtomicU64::new(1),
         }))
     }
+    fn remote(&self, sql: &str) -> exn::Result<Option<client::Remote>, CliError> {
+        let Some(route) = self
+            .session
+            .remote_route(sql)
+            .map_err(CliError::from_dataframe)?
+        else {
+            return Ok(None);
+        };
+        let connection = self.compute.get(&route.compute).ok_or_else(|| {
+            CliError::invalid_arg(format!(
+                "Compute '{}' requires an explicit workspace (-w) and a trusted named connection in user config or --config",
+                route.compute
+            ))
+        })?;
+        let token = connection
+            .token_file
+            .as_deref()
+            .map(config::read_token)
+            .transpose()?;
+        let remote = client::Remote::from_endpoint_and_token(&connection.endpoint, token)?
+            .with_workspace(route.workspace)?;
+        Ok(Some(remote))
+    }
+
     fn execute(
         &self,
         sql: &str,
@@ -574,7 +635,10 @@ impl Connection {
             prepare_local_warehouse(Some(target), true)?;
         }
         let db = Database::open(target, Default::default()).map_err(CliError::from_dataframe)?;
-        Ok(Self::local(LocalSql::new(&db)?, Some(target)))
+        Ok(Self::local(
+            LocalSql::new(&db, Default::default())?,
+            Some(target),
+        ))
     }
 
     fn execute(
@@ -604,6 +668,14 @@ impl Connection {
             Self::Local { sql, .. } => {
                 if sql.edit_workspace(text, out)? {
                     return Ok(None);
+                }
+                if let Some(mut remote) = sql.remote(text)? {
+                    return tokio::runtime::Handle::current().block_on(remote.query_timed(
+                        text,
+                        mode,
+                        out,
+                        Some(interrupt),
+                    ));
                 }
                 let result = sql.execute_interruptible(text, mode, interrupt)?;
                 render_sql_output(
@@ -727,17 +799,7 @@ mod tests {
 
     fn local(warehouse: &str) -> LocalSql {
         let db = Database::open(warehouse, DatabaseOptions::default()).unwrap();
-        let session = db.session(Default::default()).unwrap();
-        LocalSql {
-            layers: Mutex::new(goose_io::workspace::SessionSettings {
-                baseline: session.workspace().settings,
-                ..Default::default()
-            }),
-            baseline: session.workspace(),
-            session,
-            next_query_id: AtomicU64::new(1),
-            catalog: Mutex::new(None),
-        }
+        Arc::into_inner(LocalSql::new(&db, Default::default()).unwrap()).unwrap()
     }
 
     #[test]

@@ -304,11 +304,29 @@ class RemoteSession:
     def submit(self, sql, params=None, *, stage_execution_mode=None):
         return self._submit(sql, params, stage_execution_mode, stream=False)
 
-    def _submit(self, sql, params, stage_execution_mode, *, stream):
+    def resume(self, job_id, *, coordinator_id):
+        """Read the original job without resubmitting SQL or fetching rows."""
+        if self._closed:
+            raise GooseError("Remote session is closed")
+        if type(job_id) is not int or not 0 < job_id < 1 << 64:
+            raise ValueError("Expected a positive job ID")
+        if not isinstance(coordinator_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]+", coordinator_id):
+            raise ValueError("Expected a coordinator ID")
+        record = self._request("GET", f"/{job_id}", coordinator=coordinator_id)
+        if record["job_id"] != job_id or record.get("coordinator_id") != coordinator_id:
+            raise GooseError("Job reference does not match its coordinator")
+        self._last_job = RemoteJob(self, record)
+        return self._last_job
+
+    def _submit(self, sql, params, stage_execution_mode, *, stream, inputs=None):
         if self._closed:
             raise GooseError("Remote session is closed")
         sql, params = prepare(sql, params, remote=True)
         payload = {"sql": sql, "wait_ms": 0, "idempotency_key": str(uuid.uuid4())}
+        if inputs:
+            if not self._coordinator:
+                raise GooseError("Result reuse requires the original coordinator ID")
+            payload["inputs"] = inputs
         if stage_execution_mode is not None:
             payload["stage_execution_mode"] = stage_execution_mode
         if params is not None:
@@ -317,12 +335,13 @@ class RemoteSession:
             payload["workspace"] = self._workspace
         if stream:
             payload["result_mode"] = "stream_arrow"
+        affinity = {"coordinator": self._coordinator} if inputs else {}
         try:
             try:
-                record = self._request("POST", "", payload)
+                record = self._request("POST", "", payload, **affinity)
             except _HttpError as exc:
                 # These two preflight failures occur before a job can be enqueued.
-                if (not stream or exc.status != 400 or exc.code != "invalid_sql" or
+                if (inputs or not stream or exc.status != 400 or exc.code != "invalid_sql" or
                         exc.reason not in ("Invalid result_mode", "stream_arrow requires a single read-only statement")):
                     raise
                 del payload["result_mode"]
@@ -330,7 +349,7 @@ class RemoteSession:
         except KeyboardInterrupt:
             # Submission may already have reached the coordinator. Recover its ID.
             try:
-                RemoteJob(self, self._request("POST", "", payload)).cancel()
+                RemoteJob(self, self._request("POST", "", payload, **affinity)).cancel()
             except Exception:
                 pass
             raise
@@ -363,6 +382,37 @@ class RemoteJob(Job):
     def _request(self, method, suffix="", **kwargs):
         return self._session._request(method, f"/{self.job_id}" + suffix,
                                       coordinator=self._coordinator, **kwargs)
+
+    @property
+    def reference(self):
+        """Persist these two identifiers for resume(). No credentials or SQL."""
+        return {"job_id": self.job_id, "coordinator_id": self._coordinator}
+
+    def _materialized(self):
+        if self._stream:
+            raise GooseError("Use submit() to retain a result for later queries")
+        self.wait()
+        if self.state != "SUCCEEDED":
+            raise GooseError(self._record.get("error") or self.state)
+
+    def preview(self, limit=10, *, offset=0):
+        """Fetch only the requested page of a materialized result."""
+        if any(type(n) is not int or not 0 <= n < 1 << 64 for n in (offset, limit)):
+            raise ValueError("Expected nonnegative integer offset and limit")
+        self._materialized()
+        source = self._request("GET", f"/results?offset={offset}&limit={limit}", arrow=True)
+        if isinstance(source, dict):
+            raise GooseError("Unexpected response while opening a result page")
+        return Reader(source, self._interrupt).result()
+
+    def sql(self, sql, params=None, *, alias="prior"):
+        """Query the retained result as a table on its original coordinator."""
+        if not isinstance(alias, str) or not _WORD.fullmatch(alias):
+            raise ValueError("Expected an SQL identifier as the result alias")
+        self._materialized()
+        remote = self._session.session()
+        remote._coordinator = self._coordinator
+        return remote._submit(sql, params, None, stream=True, inputs={alias: self.job_id}).result()
 
     @property
     def state(self):

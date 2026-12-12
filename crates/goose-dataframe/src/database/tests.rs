@@ -772,3 +772,131 @@ fn database_cache_lifetime_and_query_cancellation_are_instance_local() {
     drop((live, other, stream));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn remote_placement_resolves_sources_without_opening_catalogs() {
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    let session = db.session(Default::default()).unwrap();
+    session
+        .apply_workspace_dsl(
+            r#"
+        mount prod remote "sg"
+        mount events remote "sg"
+        mount archive remote "uk"
+        mount localdata directory "./private-files"
+        set custom.note = "local only"
+        set stage_execution_mode = "batch"
+    "#,
+        )
+        .unwrap();
+    for sql in [
+        r#"WITH t AS (SELECT * FROM "prod".orders) SELECT * FROM t JOIN events.raw.x ON true"#,
+        "SELECT (SELECT count(*) FROM prod.orders) WHERE EXISTS (SELECT 1 FROM events.x)",
+        "SELECT 1 WHERE 2 IN (SELECT k FROM prod.orders)",
+        "EXPLAIN ANALYZE SELECT * FROM (SELECT * FROM PROD.orders) t WHERE k = ?",
+        "SHOW TABLES FROM prod",
+        "DESCRIBE prod.orders",
+        "FROM prod.orders WHERE id = :id",
+    ] {
+        let route = session.remote_route(sql).unwrap().unwrap();
+        assert_eq!(route.compute, "sg", "{sql}");
+        assert_eq!(
+            WorkspaceSpec::placement_json(Some(&route)),
+            r#"{"compute":"sg","workspace":{"settings":{"stage_execution_mode":"batch"}}}"#
+        );
+    }
+    for sql in [
+        "SELECT 'FROM prod.orders' /* JOIN prod.x */",
+        "WITH prod AS (SELECT 1) SELECT * FROM prod",
+        "SELECT * FROM localdata.orders",
+        "SELECT * FROM sample.tpch.region",
+    ] {
+        assert!(session.remote_route(sql).unwrap().is_none(), "{sql}");
+    }
+    for (sql, reason) in [
+        (
+            "SELECT * FROM prod.orders JOIN archive.x ON true",
+            "multiple compute",
+        ),
+        (
+            "SELECT * FROM prod.x UNION ALL SELECT * FROM localdata.x",
+            "mixes local",
+        ),
+        (
+            "SELECT * FROM prod.x JOIN 'local.csv' ON true",
+            "mixes local",
+        ),
+        (
+            "SELECT * FROM prod.x WHERE k IN (SELECT k FROM localdata.y)",
+            "mixes local",
+        ),
+        (
+            "SELECT sum(k) FILTER (WHERE EXISTS (SELECT 1 FROM prod.x)) FROM t",
+            "mixes local",
+        ),
+        (
+            "COPY (SELECT * FROM prod.orders) TO 'out.parquet'",
+            "read-only",
+        ),
+        ("INSERT INTO prod.orders SELECT 1", "read-only"),
+        (
+            "CREATE TEMP TABLE tmp AS SELECT * FROM prod.orders",
+            "read-only",
+        ),
+    ] {
+        let err = session.remote_route(sql).unwrap_err();
+        assert!(err.message.contains(reason), "{sql}: {err}");
+    }
+    // A raw embedded caller without a transport must not bind a different local table.
+    assert!(
+        session
+            .query("SELECT * FROM prod.orders", &[])
+            .err()
+            .unwrap()
+            .message
+            .contains("compute 'sg'")
+    );
+}
+
+#[test]
+fn remote_placement_preserves_session_tables_namespace_and_previous_stream() {
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    let session = db.session(Default::default()).unwrap();
+    rows(&session, "CREATE TEMP TABLE picks AS SELECT 7 AS id");
+    session
+        .apply_workspace_dsl(r#"mount prod remote "sg" use prod.sales"#)
+        .unwrap();
+    assert!(
+        session
+            .remote_route("SELECT * FROM picks")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        session
+            .remote_route("SELECT * FROM orders JOIN picks ON true")
+            .is_err()
+    );
+    let mut pending = session.query("SELECT * FROM picks", &[]).unwrap();
+    let placement = rows(
+        &session,
+        "/* inspect */ EXPLAIN PLACEMENT SELECT * FROM orders WHERE id = $id",
+    );
+    assert_eq!(
+        placement,
+        [vec![ScalarValue::Utf8(
+            r#"{"compute":"sg","workspace":{"use":"prod.sales"}}"#.into()
+        )]]
+    );
+    assert_eq!(
+        pending.next_batch().unwrap().unwrap().get_row(0),
+        [ScalarValue::Int64(7)]
+    );
+    session.apply_workspace_dsl("unmount prod").unwrap();
+    assert!(
+        session
+            .remote_route("SELECT * FROM prod.orders")
+            .unwrap()
+            .is_none()
+    );
+}

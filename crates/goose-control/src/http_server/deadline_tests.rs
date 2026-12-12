@@ -485,3 +485,28 @@ fn header_and_body_share_the_shortest_request_timeout() {
     assert_eq!(request_timeout_ms(&req, Some(2500)), Some(7));
     assert_eq!(request_timeout_ms(&req, Some(2)), Some(2));
 }
+
+#[tokio::test]
+async fn coordinator_affinity_is_checked_before_accessing_job_ids() {
+    let control = ControlPlane::new(Default::default());
+    for (method, path, body) in [
+        ("GET", "/api/v1/jobs/1/results", vec![]),
+        ("DELETE", "/api/v1/jobs/1", vec![]),
+        (
+            "POST",
+            "/api/v1/jobs",
+            br#"{"sql":"select * from prior","inputs":{"prior":1}}"#.to_vec(),
+        ),
+    ] {
+        let req = ParsedHttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: Default::default(),
+            headers: HashMap::from([("x-goose-coordinator-id".into(), "other".into())]),
+            body,
+            keep_alive: false,
+            http_11: true,
+        };
+        assert_eq!(test_request(req, &control).await.status, 409);
+    }
+}

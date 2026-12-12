@@ -95,6 +95,45 @@ class RemoteHttpTest(unittest.TestCase):
         self.addCleanup(coordinator.close)
         return coordinator
 
+    def test_routed_submission_projects_the_workspace_and_parameters(self):
+        coordinator = self.serve(lambda h, _: send(h, 200, {
+            "job_id": 7, "state": "SUCCEEDED", "coordinator_id": "sg-1"}))
+        workspace = """
+            mount prod remote "sg"
+            mount raw directory "./local-files"
+            secret local bearer { token = "private-token" }
+            set custom.note = "local-only"
+            set stage_execution_mode = "batch"
+            use prod
+        """
+        with goose.connect(workspace=workspace, compute={"sg": coordinator.url}) as db:
+            self.assertEqual(db.sql("SELECT 3").fetchone(), (3,))
+            with self.assertRaisesRegex(goose.GooseError, "mixes local"):
+                db.submit("SELECT * FROM prod.x JOIN raw.picks ON true")
+            with self.assertRaisesRegex(goose.GooseError, "read-only"):
+                db.sql("DROP TABLE prod.x")
+            self.assertEqual(coordinator.requests, [])
+            job = db.submit("SELECT $n FROM prod.x", {"n": 7, "unused": "do-not-forward"})
+            self.assertEqual(job.reference, {"job_id": 7, "coordinator_id": "sg-1"})
+        self.assertEqual(len(coordinator.requests), 1)
+        method, path, headers, body = coordinator.requests[0]
+        self.assertEqual((method, path), ("POST", "/api/v1/jobs"))
+        self.assertNotIn("Authorization", headers)
+        self.assertEqual(body["workspace"], {"use": "prod", "settings": {"stage_execution_mode": "batch"}})
+        self.assertEqual(body["params"], {"n": 7})
+
+    def test_resume_checks_both_ids_before_fetching_rows(self):
+        coordinator = self.serve(lambda h, _: send(h, 200, {
+            "job_id": 5, "state": "SUCCEEDED", "coordinator_id": "original"}))
+        with goose.connect(coordinator.url) as db:
+            for job_id, affinity in [(5, "stale"), (7, "original")]:
+                with self.assertRaisesRegex(goose.GooseError, "coordinator"):
+                    db.resume(job_id, coordinator_id=affinity)
+            with self.assertRaises(ValueError):
+                db.resume(1, coordinator_id="bad\nheader")
+        self.assertEqual([r[0] for r in coordinator.requests], ["GET", "GET"])
+        self.assertEqual(coordinator.requests[0][2]["X-Goose-Coordinator-Id"], "stale")
+
     def test_http_errors_keep_status_and_code(self):
         cases = [
             (400, {"error": "bad <sql>", "error_code": "invalid_sql"}, "invalid_sql",

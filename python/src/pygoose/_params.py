@@ -193,6 +193,14 @@ def _binding(value, remote):
     return value, "{}"
 
 
+def referenced_params(sql, params):
+    """Keep unused local bindings out of a routed SQL request."""
+    if not isinstance(params, Mapping):
+        return params
+    used = {m.group()[1:] for m in _tokens(sql) if m.group()[0] in "$:"}
+    return {name: value for name, value in params.items() if name in used}
+
+
 def prepare(sql, params, *, remote=False):
     if params is None:
         return sql, None
