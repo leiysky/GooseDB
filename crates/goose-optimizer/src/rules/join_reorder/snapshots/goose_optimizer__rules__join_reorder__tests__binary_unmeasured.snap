@@ -1,5 +1,5 @@
 ---
-source: crates/goose-optimizer/src/rules/join_reorder.rs
+source: crates/goose-optimizer/src/rules/join_reorder/tests.rs
 expression: "format!(\"{}\\n{}\", plan.display_tree(), trace.into_inner().text)"
 ---
 Project: [p_zone, v_zone]

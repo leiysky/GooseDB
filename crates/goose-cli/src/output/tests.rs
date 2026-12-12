@@ -1,0 +1,206 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+
+fn render(
+    format: OutputFormat,
+    columns: &[OutputColumn],
+    rows: &HumanRows<'_>,
+    options: impl FnOnce(&mut RenderOptions),
+) -> String {
+    let mut out = Vec::new();
+    let mut settings = RenderOptions::new(format);
+    options(&mut settings);
+    render_human(&mut out, columns, rows, &settings, Some(1.84)).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn grids_align_unicode_numbers_and_visible_control_escapes() {
+    let columns = [
+        OutputColumn::new("名", "UTF8"),
+        OutputColumn::new("n", "INT64"),
+        OutputColumn::new("a|b", "BOOLEAN"),
+    ];
+    let mut rows = HumanRows::new(0);
+    rows.push(|| vec![Some("漢👩‍💻\n\r\t".into()), Some("1".into()), None]);
+    rows.push(|| vec![Some("山".into()), Some("12345".into()), Some("true".into())]);
+
+    for format in [
+        OutputFormat::Box,
+        OutputFormat::Table,
+        OutputFormat::Markdown,
+    ] {
+        let grid = render(format, &columns, &rows, |opts| {
+            opts.null_value = Some("·空".to_owned());
+            opts.max_width = 80;
+        });
+        assert!(grid.contains(r"漢👩‍💻\n\r\t"), "{grid}");
+        assert!(grid.contains("    1 "), "{grid}");
+        assert!(grid.contains("·空"), "{grid}");
+        assert!(grid.contains("12345 "), "{grid}");
+        let widths: Vec<_> = grid
+            .lines()
+            .filter(|line| line.starts_with(['┌', '│', '├', '└', '+', '|']))
+            .map(|line| line.width())
+            .collect();
+        assert!(widths.iter().all(|width| *width == widths[0]), "{grid}");
+        if format == OutputFormat::Markdown {
+            assert!(grid.contains(r"a\|b"), "{grid}");
+            assert!(grid.contains("----:"), "{grid}");
+        }
+    }
+    let enabled = goose_ir::GlobalContext::isolated().build();
+    let _global = enabled.enter();
+    let grid = render(OutputFormat::Box, &columns, &rows, |opts| {
+        opts.terminal = true;
+        opts.max_width = 80;
+    });
+    assert!(grid.contains("\x1b[1m名\x1b[0m"));
+    assert!(grid.contains("\x1b[2mvarchar\x1b[0m"));
+    assert!(grid.contains("\x1b[2mNULL\x1b[0m"));
+    let empty_no_color = goose_ir::GlobalContext::isolated()
+        .env("NO_COLOR", "")
+        .build();
+    let _global = empty_no_color.enter();
+    assert!(crate::repl::color_enabled());
+    let no_color = goose_ir::GlobalContext::isolated()
+        .env("NO_COLOR", "1")
+        .build();
+    let _global = no_color.enter();
+    let plain = render(OutputFormat::Box, &columns, &rows, |opts| {
+        opts.terminal = true
+    });
+    assert!(!plain.contains('\x1b'));
+}
+
+#[test]
+fn unicode_clipping_preserves_display_width_and_emoji_sequences() {
+    assert_eq!(clipped("❤️a", 2, false), ("", "…", 1));
+    assert_eq!(clipped("❤️❤️❤️", 4, false), ("❤️", "…", 1));
+    assert_eq!(clipped("👩‍💻xy", 3, false), ("👩‍💻", "…", 0));
+    assert_eq!(clipped("e\u{0301}xy", 2, false), ("e\u{0301}", "…", 0));
+
+    let columns = [OutputColumn::new("emoji", "UTF8")];
+    let mut rows = HumanRows::new(0);
+    for value in ["❤️a", "❤️❤️❤️", "👩‍💻xy"] {
+        rows.push(|| vec![Some(value.to_owned())]);
+    }
+    for (format, width) in [
+        (OutputFormat::Box, 7),
+        (OutputFormat::Table, 6),
+        (OutputFormat::Markdown, 8),
+    ] {
+        let grid = render(format, &columns, &rows, |opts| opts.max_width = width);
+        for line in grid
+            .lines()
+            .filter(|line| line.starts_with(['┌', '│', '├', '└', '+', '|']))
+        {
+            assert_eq!(line.width(), width, "{grid}");
+        }
+    }
+}
+
+#[test]
+fn human_output_elides_middle_rows_and_proportionally_shrinks_columns() {
+    let columns = [
+        OutputColumn::new("first", "INT64"),
+        OutputColumn::new("wider", "UTF8"),
+        OutputColumn::new("third", "INT64"),
+        OutputColumn::new("fourth", "INT64"),
+        OutputColumn::new("last", "INT64"),
+    ];
+    let mut rows = HumanRows::new(40);
+    for i in 0..1000 {
+        rows.push(|| {
+            vec![
+                Some(i.to_string()),
+                Some("字👩‍💻 long cell".repeat(8)),
+                Some("middle".to_owned()),
+                Some("further".to_owned()),
+                Some(i.to_string()),
+            ]
+        });
+    }
+    let grid = render(OutputFormat::Box, &columns, &rows, |opts| {
+        opts.max_width = 70
+    });
+    assert!(
+        grid.contains("1000 rows (40 shown) · 5 columns · 1.84 ms"),
+        "{grid}"
+    );
+    assert!(grid.contains(" 19 "), "{grid}");
+    assert!(!grid.contains(" 20 "), "{grid}");
+    assert!(!grid.contains(" 979 "), "{grid}");
+    assert!(grid.contains(" 980 "), "{grid}");
+    assert!(grid.contains(" 999 "), "{grid}");
+    assert_eq!(
+        grid.lines().filter(|line| line.starts_with('│')).count(),
+        43
+    );
+    assert!(
+        grid.lines()
+            .any(|line| line.starts_with('│') && line.contains('·'))
+    );
+    assert!(
+        grid.lines()
+            .filter(|line| line.starts_with('│'))
+            .all(|line| line.width() <= 70)
+    );
+
+    let narrow = render(OutputFormat::Box, &columns, &rows, |opts| {
+        opts.max_width = 16
+    });
+    assert!(narrow.contains("5 columns (2 shown)"), "{narrow}");
+    assert!(narrow.contains('…'));
+    assert!(!narrow.contains("middle"));
+    assert!(
+        narrow
+            .lines()
+            .filter(|line| line.starts_with('│'))
+            .all(|line| line.width() <= 16)
+    );
+}
+
+#[test]
+fn grid_uses_a_placeholder_when_even_one_cell_cannot_fit() {
+    let columns = [OutputColumn::new("n", "INT64")];
+    let mut rows = HumanRows::new(0);
+    rows.push(|| vec![Some("17".to_owned())]);
+    let markdown = render(OutputFormat::Markdown, &columns, &rows, |opts| {
+        opts.max_width = 5
+    });
+    assert_eq!(markdown, "…\n");
+    let table = render(OutputFormat::Box, &columns, &rows, |opts| {
+        opts.max_width = 1
+    });
+    assert_eq!(table, "…\n");
+}
+
+#[test]
+fn line_format_honors_headers_and_the_row_limit() {
+    let columns = [OutputColumn::new("tag", "UTF8")];
+    let mut rows = HumanRows::new(3);
+    for value in [Some("first"), Some("second"), Some("skipped"), None] {
+        rows.push(|| vec![value.map(str::to_owned)]);
+    }
+    let labeled = render(OutputFormat::Line, &columns, &rows, |_| {});
+    assert_eq!(labeled, "tag = first\n\ntag = second\n\n·\n\ntag = NULL\n");
+    let plain = render(OutputFormat::Line, &columns, &rows, |opts| {
+        opts.headers = false;
+        opts.null_value = Some("empty".to_owned());
+    });
+    assert_eq!(plain, "first\n\nsecond\n\n·\n\nempty\n");
+}

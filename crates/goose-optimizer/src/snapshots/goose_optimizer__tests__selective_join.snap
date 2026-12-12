@@ -1,5 +1,5 @@
 ---
-source: crates/goose-optimizer/src/lib.rs
+source: crates/goose-optimizer/src/tests.rs
 expression: tree
 ---
 Project: [h_k, h_a, h_b, h_c, m_k, m_t, t_k]

@@ -1,5 +1,5 @@
 ---
-source: crates/goose-optimizer/src/lib.rs
+source: crates/goose-optimizer/src/tests.rs
 expression: "format!(\"{}\\n{risk_edges}\", no_catalog.plan.display_tree())"
 ---
 Project: [d_year, lo_revenue]

@@ -1,5 +1,5 @@
 ---
-source: crates/goose-optimizer/src/rules/join_reorder.rs
+source: crates/goose-optimizer/src/rules/join_reorder/tests.rs
 expression: reordered.display_tree()
 ---
 Project: [cs_item_sk, cs_sold_date_sk, d_date_sk, d_week_seq, d_year, inv_item_sk, inv_date_sk, d_date_sk, d_week_seq]

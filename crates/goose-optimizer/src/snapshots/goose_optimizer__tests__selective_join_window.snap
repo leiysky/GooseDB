@@ -1,5 +1,5 @@
 ---
-source: crates/goose-optimizer/src/lib.rs
+source: crates/goose-optimizer/src/tests.rs
 expression: tree
 ---
 Window: [ROW_NUMBER() OVER () AS rownum], partition_limit=None
