@@ -12,8 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_vector::ScanAggOp;
+use goose_vector::ScanAggSpec;
+use goose_vector::ScanAggStateKind;
 use goose_vector::TableSource;
 
+use super::aggregate::WIDE_DECIMAL_RADIX;
 use super::*;
 use crate::goose_db::GooseDb;
 use crate::goose_db::Schema;
