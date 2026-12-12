@@ -58,6 +58,37 @@ SELECT a FROM (VALUES (10, 0), (20, 4)) t(a,b) WHERE b <> 0 AND a / b > 1
 ----
 20
 
+# FILTER suppresses argument evaluation on both false and unknown rows.
+query I
+SELECT COUNT_IF(10 DIV x > 1) FILTER (WHERE keep_row)
+FROM (VALUES (0, FALSE), (0, NULL), (2, TRUE), (20, TRUE)) t(x, keep_row)
+----
+1
+
+query II
+SELECT id, COUNT_IF(10 DIV x > 1) FILTER (WHERE keep_row) OVER ()
+FROM (VALUES (1, 0, NULL), (2, 2, TRUE)) t(id, x, keep_row) ORDER BY id
+----
+1 1
+2 1
+
+statement error DivisionByZero
+SELECT COUNT_IF(10 DIV x > 1) FILTER (WHERE x = 0) FROM (VALUES (0)) t(x)
+
+# Preserve candidate pairs and the order of ON terms after an infallible key.
+query II
+SELECT l.d, r.k FROM (VALUES (1, 0), (1, 2), (2, 2)) l(i,d)
+LEFT JOIN (VALUES (1, 5::BIGINT)) r(i,k) ON l.i = r.i AND l.d <> 0 AND 10 DIV l.d = r.k
+ORDER BY l.i, l.d
+----
+0 NULL
+2 5
+2 NULL
+
+statement error DivisionByZero
+SELECT r.k FROM (VALUES (0)) l(d) LEFT JOIN (VALUES (1::BIGINT)) r(k)
+ON l.d = 0 AND 10 DIV l.d = r.k AND l.d = r.k
+
 query I
 SELECT -9223372036854775808 AS v
 ----
