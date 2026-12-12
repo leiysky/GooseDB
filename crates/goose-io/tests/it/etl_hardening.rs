@@ -460,5 +460,4 @@ fn iceberg_replace_keeps_next_row_id_and_append_preserves_delete_summaries() {
     assert_eq!(app_snap["summary"]["total-equality-deletes"], "1");
 }
 
-#[path = "suites/sink.rs"]
 mod sink;

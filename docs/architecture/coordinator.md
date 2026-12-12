@@ -71,6 +71,6 @@ On `SIGHUP`, a coordinator reloads its instance baseline (`InstanceBaseline`), t
 
 - `crates/goose-cli/src/cli.rs`, `sql.rs`, `repl/`, `output.rs`: CLI.
 - `crates/goose-control/src/lib.rs`, `jobs/`: jobs and results.
-- `crates/goose-control/src/http_server.rs`, `http_jobs.rs`, `http_protocol.rs`: HTTP API.
+- `crates/goose-control/src/http_server.rs`, `http_server/jobs.rs`, `http_protocol.rs`: HTTP API.
 - `crates/goose-control/src/provisioner.rs`, `cluster.rs`: scaling.
 - `console/`: web console source.

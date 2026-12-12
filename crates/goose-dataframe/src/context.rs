@@ -12,6 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod ddl;
+mod information_schema;
+mod metadata;
+pub mod micro_sample;
+pub mod optimize;
+mod registration;
+mod runtime;
+mod sample_load;
+mod scan_uri;
+mod temporary;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -35,37 +46,9 @@ use goose_sql::SinkTableTarget;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
 use goose_vector::RowVector;
-
-use self::ddl::build_ddl_status_batch;
-pub(crate) use self::ddl::single_utf8_batch;
-use crate::error::DataFrameError;
-use crate::stream::PlannedQuery;
-use crate::stream::RecordBatchStream;
-
-#[path = "ddl.rs"]
-mod ddl;
-#[path = "information_schema.rs"]
-mod information_schema;
-#[path = "metadata.rs"]
-mod metadata;
-#[path = "micro_sample.rs"]
-pub mod micro_sample;
-pub use metadata::format_ir_data_type;
-#[path = "optimize.rs"]
-pub mod optimize;
-#[path = "registration.rs"]
-mod registration;
-#[path = "runtime.rs"]
-mod runtime;
-#[path = "sample_load.rs"]
-mod sample_load;
-#[path = "scan_uri.rs"]
-mod scan_uri;
-#[path = "temporary.rs"]
-mod temporary;
-
 use information_schema::InformationView;
 pub use information_schema::is_information_schema_table;
+pub use metadata::format_ir_data_type;
 pub use optimize::MaintenanceCounts;
 pub use optimize::OptimizeLocation;
 pub use optimize::OptimizeOptions;
@@ -74,6 +57,12 @@ pub use runtime::MountedTable;
 pub use runtime::RuntimeContext;
 pub use sample_load::SampleLoadTable;
 pub use sample_load::sample_load_output;
+
+use self::ddl::build_ddl_status_batch;
+pub(crate) use self::ddl::single_utf8_batch;
+use crate::error::DataFrameError;
+use crate::stream::PlannedQuery;
+use crate::stream::RecordBatchStream;
 
 struct PhysicalResources {
     catalog: HashMap<String, Arc<dyn TableSource>>,
@@ -1325,5 +1314,4 @@ pub(super) fn ddl_status_output(msg: &str) -> exn::Result<SqlOutput, DataFrameEr
 }
 
 #[cfg(test)]
-#[path = "context_tests.rs"]
 mod tests;

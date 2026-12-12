@@ -1,0 +1,15 @@
+---
+source: crates/goose-optimizer/src/rules/join_reorder/tests.rs
+expression: "format!(\"{}\\n{}\", plan.display_tree(), trace.into_inner().text)"
+---
+Project: [p_zone, v_zone]
+  Join (Inner): on=[v_zone = p_zone]
+    TableScan: vendors projection=[*]
+    TableScan: people projection=[*]
+
+join component=0 path=two-table leaves=2
+leaf id=0 table=people base=25 rows=25 base_evidence=exact(catalog):point=25 rows_evidence=exact(catalog):point=25
+leaf id=1 table=vendors base=100 rows=100 base_evidence=exact(catalog):point=100 rows_evidence=exact(catalog):point=100
+edge left=0 right=1 keys=p_zone=v_zone
+join estimate basis=0 mask=3 assumed_domain=25 capped_floor=100 floor_source=default:max-base-selectivity risk=381.59581777535067 risk_source=risk:unknown-key-multiplicity upper=2500 upper_source=bound:input-row-product
+chosen tree=(1,0)

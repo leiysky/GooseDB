@@ -1,5 +1,5 @@
 ---
-source: crates/goose-optimizer/src/lib.rs
+source: crates/goose-optimizer/src/tests.rs
 expression: tree
 ---
 Expand: 1 grouping sets, [h_k: Int64]

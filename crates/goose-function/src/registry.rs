@@ -49,7 +49,7 @@ use crate::arith;
 use crate::cast;
 use crate::cmp;
 use crate::error::FunctionError;
-use crate::range;
+use crate::interval;
 use crate::regex;
 use crate::string;
 use crate::temporal;
@@ -200,7 +200,9 @@ macro_rules! scalar_entry {
             arguments: $args,
             sig: scalar_sig!(ScalarFunc::$func.name(), $arity, $fallible),
             eval: $eval,
-            eval_range: |args, out| range::eval_range_scalar_builtin(ScalarFunc::$func, args, out),
+            eval_range: |args, out| {
+                interval::eval_range_scalar_builtin(ScalarFunc::$func, args, out)
+            },
         }
     };
     (string $func:ident, $args:expr, $arity:tt, $fallible:expr) => {
@@ -271,7 +273,7 @@ impl FuncRegistry {
                 name,
                 fallible,
                 arith::eval_binary_arith,
-                range::eval_range_arith,
+                interval::eval_range_arith,
             );
         }
         for (op, name, fallible) in [
@@ -302,7 +304,7 @@ impl FuncRegistry {
                 name,
                 false,
                 |op, l, r, active, _| cmp::eval_cmp_or_logic(op, l, r, active),
-                |op, l, r, _| range::eval_range_cmp(op, l, r),
+                |op, l, r, _| interval::eval_range_cmp(op, l, r),
             );
         }
         for (op, name) in [
@@ -324,8 +326,8 @@ impl FuncRegistry {
                 false,
                 |op, l, r, active, _| cmp::eval_cmp_or_logic(op, l, r, active),
                 |op, l, r, _| match op {
-                    BinaryOp::And => range::eval_range_and(Some(l), Some(r)),
-                    BinaryOp::Or => range::eval_range_or(Some(l), Some(r)),
+                    BinaryOp::And => interval::eval_range_and(Some(l), Some(r)),
+                    BinaryOp::Or => interval::eval_range_or(Some(l), Some(r)),
                     _ => None,
                 },
             );
@@ -339,7 +341,7 @@ impl FuncRegistry {
                 op: UnaryOp::Not,
                 sig: scalar_sig!("NOT", (1, Some(1)), false),
                 eval: |_, arg, active, _| cmp::eval_not(arg, active),
-                eval_range: |_, arg, _| range::eval_range_not(arg),
+                eval_range: |_, arg, _| interval::eval_range_not(arg),
             },
         );
         self.unaries.insert(
@@ -357,7 +359,7 @@ impl FuncRegistry {
                 op: UnaryOp::Neg,
                 sig: scalar_sig!("NEG", (1, Some(1)), true),
                 eval: |_, arg, active, _| arith::eval_unary_neg(arg, active),
-                eval_range: |_, arg, _| range::eval_range_neg(arg),
+                eval_range: |_, arg, _| interval::eval_range_neg(arg),
             },
         );
     }
@@ -986,7 +988,7 @@ impl FuncRegistry {
     }
 
     pub fn eval_range_cast(&self, arg: &DataRange, target: &DataType) -> Option<DataRange> {
-        range::eval_range_cast(arg, target)
+        interval::eval_range_cast(arg, target)
     }
 
     pub fn eval_range_scalar(

@@ -22,6 +22,7 @@ pub mod check;
 pub mod cmp;
 pub mod common_type;
 pub mod error;
+mod interval;
 mod overload;
 pub mod range;
 mod regex;

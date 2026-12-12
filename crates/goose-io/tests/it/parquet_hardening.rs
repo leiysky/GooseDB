@@ -1299,7 +1299,6 @@ fn native_boolean_column_decodes_plain_and_rle_with_nulls() {
     }
 }
 
-#[path = "suites/decoder.rs"]
 mod decoder;
 
 #[test]

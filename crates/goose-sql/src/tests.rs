@@ -1,0 +1,1327 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+
+use goose_ir::DataType;
+use goose_ir::ErrorCode;
+use goose_ir::Field;
+use goose_ir::LogicalPlan;
+use goose_ir::Schema;
+use goose_ir::SinkFormat;
+use goose_ir::SinkWriteMode;
+
+use super::*;
+
+#[test]
+fn catalog_dependencies_include_nested_queries() {
+    let catalog = test_catalog();
+    for sql in [
+        "SELECT (SELECT MAX(o_orderkey) FROM orders) FROM lineitem",
+        "SELECT 1 FROM orders WHERE EXISTS (SELECT 1 FROM lineitem)",
+        "WITH keys AS (SELECT l_orderkey FROM lineitem) SELECT 1 FROM orders WHERE o_orderkey IN (SELECT l_orderkey FROM keys)",
+    ] {
+        let SqlStatement::Query(plan) = sql_to_plan(sql, &catalog).unwrap() else {
+            panic!("expected a query")
+        };
+        assert_eq!(plan.referenced_tables(), ["lineitem", "orders"], "{sql}");
+    }
+}
+
+#[test]
+fn binding_diagnostics_use_original_expression_ranges() {
+    let catalog = test_catalog();
+    for (sql, primary, prior, id) in [
+        (
+            "SELECT '都市',\r\n    abs(lower(1, 2))",
+            "lower(1, 2)",
+            None,
+            Some("T0201"),
+        ),
+        (
+            "SELECT CASE WHEN TRUE THEN 1 ELSE '错' END",
+            "'错'",
+            Some("1"),
+            Some("T0101"),
+        ),
+        (
+            "SELECT DATE '2024-13-01'",
+            "'2024-13-01'",
+            None,
+            Some("T0103"),
+        ),
+        (
+            "SELECT '雪',\r\n   VARIANT_GET(NULL, TRUE)",
+            "TRUE",
+            None,
+            Some("T0201"),
+        ),
+        ("SELECT '雪' || 42", "42", Some("'雪'"), Some("T0102")),
+        (
+            "SELECT parse_json('42') || 'x'",
+            "parse_json('42')",
+            Some("'x'"),
+            Some("T0104"),
+        ),
+        (
+            "SELECT CAST(1 AS DECIMAL(9,2)) % 1e0",
+            "CAST(1 AS DECIMAL(9,2))",
+            Some("1e0"),
+            Some("T0105"),
+        ),
+        (
+            "SELECT 1e0 % CAST(9007199254740993 AS BIGINT)",
+            "CAST(9007199254740993 AS BIGINT)",
+            Some("1e0"),
+            Some("T0105"),
+        ),
+        ("SELECT TIME '12:00'", "TIME", None, Some("T0103")),
+        (
+            "SELECT TIME(3) WITHOUT TIME ZONE '12:00:01.123'",
+            "TIME(3) WITHOUT TIME ZONE",
+            None,
+            Some("T0103"),
+        ),
+        (
+            "SELECT TIMESTAMPTZ '2001-02-03 04:05:06.1234567+00'",
+            "'2001-02-03 04:05:06.1234567+00'",
+            None,
+            Some("T0103"),
+        ),
+        (
+            "SELECT '雪',\nCAST(1 AS DECIMAL)",
+            "DECIMAL",
+            None,
+            Some("T0107"),
+        ),
+        (
+            "SELECT TRY_CAST(1 AS NUMERIC)",
+            "NUMERIC",
+            None,
+            Some("T0107"),
+        ),
+        ("CREATE TEMP TABLE t (v DEC)", "DEC", None, Some("T0107")),
+        ("SELECT abs(\n  \"不存在\")", "\"不存在\"", None, None),
+        (
+            "CREATE TEMP TABLE x AS\n SELECT abs(缺列)",
+            "缺列",
+            None,
+            None,
+        ),
+        (
+            "COPY (SELECT abs(缺列)) TO '/tmp/x.parquet'",
+            "缺列",
+            None,
+            None,
+        ),
+        (
+            "PIVOT (SELECT 1 AS k) ON k USING sum(缺列)",
+            "缺列",
+            None,
+            None,
+        ),
+    ] {
+        let err = sql_to_plan(sql, &catalog).unwrap_err();
+        let span = err.span.unwrap_or_else(|| panic!("{sql}: {err}"));
+        assert_eq!(&sql[span.start..span.end], primary, "{sql}: {err}");
+        assert_eq!(
+            err.related_span.map(|s| &sql[s.start..s.end]),
+            prior,
+            "{sql}"
+        );
+        assert_eq!(err.diagnostic.map(|d| d.id()), id, "{sql}: {err}");
+    }
+}
+
+#[test]
+fn filtering_clauses_require_boolean_grouped_unnested_conditions() {
+    let catalog = test_catalog();
+    for (sql, expected) in [
+        (
+            "SELECT 1 FROM orders JOIN customer ON COUNT(*) > 0",
+            "aggregate functions are not allowed in join on",
+        ),
+        (
+            "SELECT SUM(COUNT(o_orderkey)) FROM orders",
+            "cannot be nested",
+        ),
+        (
+            "SELECT COUNT(*) FILTER (WHERE SUM(o_custkey) > 0) FROM orders",
+            "filter expects a boolean predicate",
+        ),
+        (
+            "SELECT o_custkey FROM orders GROUP BY o_custkey HAVING o_orderkey > 0",
+            "\"o_orderkey\" in having",
+        ),
+        (
+            "SELECT o_custkey FROM orders GROUP BY o_custkey QUALIFY o_orderkey > 0",
+            "\"o_orderkey\" in qualify",
+        ),
+        ("SELECT 1 WHERE 42", "where condition must be boolean"),
+        (
+            "SELECT o_custkey FROM orders GROUP BY o_custkey HAVING COUNT(*)",
+            "having condition must be boolean",
+        ),
+        (
+            "SELECT 1 FROM orders JOIN customer ON o_custkey",
+            "join on condition must be boolean",
+        ),
+    ] {
+        let error = sql_to_plan(sql, &catalog).unwrap_err();
+        assert!(
+            error.message.to_lowercase().contains(expected),
+            "{sql}: {error}"
+        );
+    }
+    for sql in [
+        "SELECT o_custkey FROM orders GROUP BY o_custkey HAVING COUNT(*) > 1",
+        "SELECT o_custkey FROM orders GROUP BY o_custkey QUALIFY o_custkey > 1",
+        "SELECT 1 WHERE NULL",
+        "SELECT SUM(COUNT(*)) OVER () FROM orders GROUP BY o_custkey",
+        "SELECT COUNT(*) FILTER (WHERE o_custkey > 0) FROM orders",
+    ] {
+        sql_to_plan(sql, &catalog).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+#[test]
+fn sql_numeric_type_declarations() {
+    let sql = "SELECT 1::FLOAT, 1::REAL, 1::FLOAT(1), 1::FLOAT(24), 1::FLOAT(25),
+                          1::FLOAT(53), 1::DOUBLE, 1::DECIMAL(10), 1::NUMERIC(10,2)";
+    let SqlStatement::Query(plan) = sql_to_plan(sql, &test_catalog()).unwrap() else {
+        panic!("expected a query")
+    };
+    let types: Vec<_> = plan
+        .schema()
+        .fields
+        .into_iter()
+        .map(|f| f.data_type)
+        .collect();
+    assert_eq!(
+        types,
+        [
+            DataType::Float64,
+            DataType::Float32,
+            DataType::Float32,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Float64,
+            DataType::Float64,
+            DataType::Decimal(10, 0),
+            DataType::Decimal(10, 2)
+        ]
+    );
+    for ty in ["FLOAT(0)", "FLOAT(54)"] {
+        let sql = format!("SELECT CAST(1 AS {ty})");
+        let error = sql_to_plan(&sql, &test_catalog()).unwrap_err();
+        let span = error.span.unwrap();
+        assert_eq!(&sql[span.start..span.end], ty);
+        assert!(error.message.contains("between 1 and 53 bits"), "{error}");
+    }
+}
+
+#[test]
+fn timestamp_precision_matches_storage_in_every_declaration() {
+    let catalog = test_catalog();
+    for ty in [
+        "TIMESTAMP",
+        "TIMESTAMPTZ",
+        "TIMESTAMP(6)",
+        "TIMESTAMPTZ(6)",
+        "TIMESTAMP(6) WITH TIME ZONE",
+    ] {
+        for sql in [
+            format!("SELECT {ty} '2024-01-01'"),
+            format!("SELECT CAST('2024-01-01' AS {ty})"),
+            format!("CREATE TEMP TABLE t (v {ty})"),
+        ] {
+            sql_to_plan(&sql, &catalog).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+    }
+    for ty in [
+        "TIMESTAMPTZ(3)",
+        "TIMESTAMP(0)",
+        "TIMESTAMP(7) WITH TIME ZONE",
+    ] {
+        for sql in [
+            format!("SELECT {ty} '2024-01-01'"),
+            format!("SELECT TRY_CAST('2024-01-01' AS {ty})"),
+            format!("CREATE TEMP TABLE t (v {ty})"),
+        ] {
+            let error = sql_to_plan(&sql, &catalog).unwrap_err();
+            let span = error.span.unwrap();
+            assert_eq!(&sql[span.start..span.end], ty);
+            assert_eq!(error.diagnostic, None);
+            assert!(
+                error.message.contains("microsecond precision (6)"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn variadic_numeric_types_are_independent_of_input_order() {
+    let catalog = test_catalog();
+    for (types, expected) in [
+        (["INTEGER", "UINTEGER", "SMALLINT"], DataType::Int64),
+        (
+            ["SMALLINT", "UBIGINT", "UINTEGER"],
+            DataType::Decimal(20, 0),
+        ),
+        (
+            ["INTEGER", "UINTEGER", "DECIMAL(11,1)"],
+            DataType::Decimal(11, 1),
+        ),
+        (
+            ["DECIMAL(9,4)", "DECIMAL(12,1)", "SMALLINT"],
+            DataType::Decimal(15, 4),
+        ),
+        (["REAL", "DOUBLE", "REAL"], DataType::Float64),
+    ] {
+        for [i, j, k] in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let [a, b, c] = [i, j, k].map(|index| format!("CAST(1 AS {})", types[index]));
+            for sql in [
+                format!("SELECT CASE WHEN TRUE THEN {a} WHEN FALSE THEN {b} ELSE {c} END"),
+                format!("SELECT COALESCE({a}, {b}, {c})"),
+                format!("VALUES ({a}), ({b}), ({c})"),
+                format!("SELECT {a} UNION ALL SELECT {b} UNION ALL SELECT {c}"),
+                format!("SELECT {a} EXCEPT SELECT {b} INTERSECT SELECT {c}"),
+            ] {
+                let SqlStatement::Query(plan) = sql_to_plan(&sql, &catalog).unwrap() else {
+                    panic!("expected query: {sql}")
+                };
+                assert_eq!(plan.schema().fields[0].data_type, expected, "{sql}");
+            }
+            let sql = format!("SELECT {a} IN ({b}, {c})");
+            let SqlStatement::Query(plan) = sql_to_plan(&sql, &catalog).unwrap() else {
+                panic!("expected query: {sql}")
+            };
+            assert!(
+                plan.any_expr(&mut |expr| match expr {
+                    goose_ir::Expr::InList { expr, list, .. } => {
+                        assert_eq!(expr.get_type(), expected, "{sql}");
+                        assert!(list.iter().all(|e| e.get_type() == expected), "{sql}");
+                        true
+                    }
+                    _ => false,
+                }),
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn variadic_type_errors_identify_the_input_that_breaks_the_rule() {
+    let whole = "CAST(1 AS DECIMAL(38,0))";
+    let fractional = "CAST(0 AS DECIMAL(38,38))";
+    let catalog = test_catalog();
+    for (a, b) in [(whole, fractional), (fractional, whole)] {
+        for sql in [
+            format!("SELECT '雪', CASE WHEN TRUE THEN {a} ELSE {b} END"),
+            format!("SELECT COALESCE({a}, NULL, {b})"),
+            format!("SELECT CASE {a} WHEN NULL THEN 0 WHEN {b} THEN 1 END"),
+            format!("SELECT {a} IN (NULL, {b})"),
+            format!("VALUES ({a}), ({b})"),
+            format!("SELECT {a} UNION ALL (SELECT NULL INTERSECT SELECT {b})"),
+        ] {
+            let error = sql_to_plan(&sql, &catalog).unwrap_err();
+            assert_eq!(
+                error.diagnostic.map(|d| d.id()),
+                Some("T0203"),
+                "{sql}: {error}"
+            );
+            let span = error.span.unwrap();
+            assert_eq!(&sql[span.start..span.end], b, "{sql}");
+            let related = error.related_span.expect("contributing input");
+            assert_eq!(&sql[related.start..related.end], a, "{sql}");
+        }
+    }
+    let sql = format!("SELECT COALESCE(0.1, NULL, {whole})");
+    let error = sql_to_plan(&sql, &catalog).unwrap_err();
+    let span = error.span.unwrap();
+    assert_eq!(&sql[span.start..span.end], whole);
+    let related = error.related_span.unwrap();
+    assert_eq!(&sql[related.start..related.end], "0.1");
+    let sql = format!(
+        "SELECT 0, {whole}, 0 UNION (SELECT l.*, r.*, 0 FROM (SELECT 0 a) l, (SELECT {fractional} b) r LIMIT 1)"
+    );
+    let err = sql_to_plan(&sql, &catalog).unwrap_err();
+    assert_eq!(err.diagnostic.map(|d| d.id()), Some("T0203"), "{err}");
+    let span = err.span.unwrap();
+    assert_eq!(&sql[span.start..span.end], "r.*");
+    let span = err.related_span.unwrap();
+    assert_eq!(&sql[span.start..span.end], whole);
+    for sql in [
+        "SELECT COALESCE(DATE '2020-01-01', 'bad-date')",
+        "VALUES (TIMESTAMP '2000-01-01'), ('bad-date')",
+        "SELECT DATE '2020-01-01' UNION SELECT 'bad-date'",
+    ] {
+        let err = sql_to_plan(sql, &catalog).unwrap_err();
+        assert_eq!(err.diagnostic.map(|d| d.id()), Some("T0103"), "{sql}");
+        let span = err.span.unwrap();
+        assert_eq!(&sql[span.start..span.end], "'bad-date'", "{sql}");
+    }
+    for (sql, position) in [
+        (
+            "SELECT COALESCE(x, y) FROM (SELECT 1::INT x, 2::REAL y) t",
+            "y",
+        ),
+        (
+            "SELECT x IN (y) FROM (SELECT 1::DECIMAL(10,2) x, 2::DOUBLE y) t",
+            "y",
+        ),
+    ] {
+        let error = sql_to_plan(sql, &catalog).unwrap_err();
+        assert_eq!(
+            error.diagnostic.map(|d| d.id()),
+            Some("T0101"),
+            "{sql}: {error}"
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&sql[span.start..span.end], position, "{sql}");
+    }
+}
+
+#[test]
+fn dialect_modifiers_keep_their_grammar_and_source_offsets() {
+    let catalog = test_catalog();
+    for sql in [
+        "SELECT EXTRACT(ISOWEEK FROM TIMESTAMP(6) '2020-01-01')",
+        "SELECT EXTRACT(DAYOFYEAR FROM TIMESTAMP WITHOUT TIME ZONE '2020-05-01')",
+        "SELECT CURRENT_TIMESTAMP + INTERVAL '1' MILLISECOND",
+        "SELECT CAST('1' AS VARIANT).a, PARSE_JSON('{}').key",
+        "SELECT * FROM (VALUES (1)) t(x) TABLESAMPLE ROW (10) SEED (1)",
+        "SELECT * FROM (VALUES (1)) t(x) TABLESAMPLE BLOCK (10) REPEATABLE (1)",
+        "SELECT COALESCE(NULL, 1,), [1,2,] FROM (VALUES (1,)) t(x)",
+    ] {
+        binder::validate_sql_syntax(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for sql in [
+        "SELECT CAST(1 AS BOOLEAN(10,5))",
+        "CREATE TEMP TABLE x (a BOOLEAN(10,5))",
+    ] {
+        assert!(binder::validate_sql_syntax(sql).is_err(), "{sql}");
+    }
+    let sql = "CREATE TEMP TABLE t (\n a INT,\n b)";
+    let e = sql_to_plan(sql, &catalog).unwrap_err();
+    assert_eq!(e.span.unwrap().line_column(sql), Some((3, 3)));
+}
+
+#[test]
+fn function_names_can_be_column_names() {
+    for name in [
+        "position",
+        "floor",
+        "ceil",
+        "trim",
+        "extract",
+        "substring",
+        "substr",
+    ] {
+        sql_to_plan(
+            &format!("SELECT {name} FROM (SELECT 1 AS {name}) t"),
+            &test_catalog(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn long_additive_chains_bind_ordinary_and_interval_operands() {
+    let terms = vec!["1"; 2000].join(" + ");
+    sql_to_plan(&format!("SELECT {terms}"), &test_catalog()).unwrap();
+    let terms = vec!["INTERVAL '1 second'"; 128].join(" + ");
+    sql_to_plan(
+        &format!("SELECT TIMESTAMP '2024-01-01' + ({terms})"),
+        &test_catalog(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn unsupported_statements_report_the_operation_without_echoing_values() {
+    let catalog = test_catalog();
+    for (sql, hint) in [
+        ("DELETE FROM t WHERE secret = 'private'", "Row-level"),
+        ("UPDATE t SET secret = 'private'", "Row-level"),
+        (
+            "MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET secret='private'",
+            "Row-level",
+        ),
+        ("ALTER TABLE t ADD COLUMN private INT", "ALTER DDL"),
+        ("TRUNCATE TABLE private", "TRUNCATE"),
+        ("BEGIN", "Multi-statement transactions"),
+        ("COMMIT", "Multi-statement transactions"),
+        ("ROLLBACK", "Multi-statement transactions"),
+        ("SAVEPOINT private", "Multi-statement transactions"),
+        (
+            "CREATE VIEW private AS SELECT 'private'",
+            "Unsupported SQL statement: CREATE",
+        ),
+    ] {
+        let err = sql_to_plan(sql, &catalog).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSql);
+        assert!(err.message.starts_with(hint), "{sql}: {err}");
+        assert!(!err.message.contains("private"), "{err}");
+    }
+}
+
+struct TestCatalog {
+    tables: HashMap<String, Schema>,
+    sink_targets: HashMap<String, SinkTableTarget>,
+    default_warehouse: Option<String>,
+    default_format: Option<SinkFormat>,
+    custom_formats: Vec<String>,
+}
+
+impl SchemaProvider for TestCatalog {
+    fn table_schema(&self, name: &str) -> Option<Schema> {
+        self.tables.get(name).cloned()
+    }
+
+    fn has_custom_format(&self, name: &str) -> bool {
+        self.custom_formats.iter().any(|driver| driver == name)
+    }
+
+    fn table_schema_checked(&self, name: &str) -> exn::Result<Option<Schema>, SqlError> {
+        if name == "goose_scan://bcol?uri=s3://restricted/private.bcol" {
+            exn::bail!(SqlError::new(
+                ErrorCode::AuthRequired,
+                "Credentials required"
+            ));
+        }
+        Ok(self.table_schema(name))
+    }
+
+    fn sink_target(&self, name: &str) -> Option<SinkTableTarget> {
+        self.sink_targets.get(name).cloned()
+    }
+
+    fn default_table_format(&self) -> Option<SinkFormat> {
+        self.default_format.clone()
+    }
+
+    fn default_table_location(&self, name: &str) -> Option<String> {
+        self.default_warehouse
+            .as_ref()
+            .map(|base| format!("{base}/{name}"))
+    }
+}
+
+fn test_catalog() -> TestCatalog {
+    let mut tables = HashMap::new();
+    tables.insert(
+        "lineitem".into(),
+        Schema::new(vec![
+            Field::new("l_orderkey", DataType::Int64, false),
+            Field::new("l_partkey", DataType::Int64, false),
+            Field::new("l_quantity", DataType::Float64, false),
+            Field::new("l_extendedprice", DataType::Float64, false),
+            Field::new("l_discount", DataType::Float64, false),
+            Field::new("l_returnflag", DataType::Utf8, false),
+            Field::new("l_shipdate", DataType::Date32, false),
+        ]),
+    );
+    tables.insert(
+        "orders".into(),
+        Schema::new(vec![
+            Field::new("o_orderkey", DataType::Int64, false),
+            Field::new("o_custkey", DataType::Int64, false),
+            Field::new("o_orderdate", DataType::Date32, false),
+            Field::new("o_shippriority", DataType::Int32, false),
+        ]),
+    );
+    tables.insert(
+        "customer".into(),
+        Schema::new(vec![
+            Field::new("c_custkey", DataType::Int64, false),
+            Field::new("c_mktsegment", DataType::Utf8, false),
+        ]),
+    );
+    let mut sink_targets = HashMap::new();
+    sink_targets.insert(
+        "customer".into(),
+        SinkTableTarget {
+            path: "/tmp/warehouse/customer".into(),
+            format: goose_ir::SinkFormat::Iceberg,
+            partition_by: vec![],
+            options: Default::default(),
+        },
+    );
+    TestCatalog {
+        tables,
+        sink_targets,
+        default_warehouse: Some("/tmp/warehouse".into()),
+        default_format: None,
+        custom_formats: Vec::new(),
+    }
+}
+
+#[test]
+fn scoped_write_options_use_output_names_and_identifier_quoting() {
+    let catalog = test_catalog();
+    for key in [
+        r#"'encoding."MixedCol"'"#,
+        r#"encoding."MixedCol""#,
+        r#""encoding.MixedCol""#,
+        "'ENCODING.mixedcol'",
+    ] {
+        for sql in [
+            format!(r#"COPY (SELECT 1 AS "MixedCol") TO 'out.parquet' ({key} = ' DELTA ')"#),
+            format!(r#"CREATE TABLE out ("MixedCol" BIGINT) WITH ({key} = ' DELTA ') AS SELECT 1"#),
+            format!(
+                r#"CREATE TABLE out ("MixedCol" BIGINT) OPTIONS ({key} = ' DELTA ') AS SELECT 1"#
+            ),
+            format!(
+                r#"CREATE TABLE out ("MixedCol" BIGINT) TBLPROPERTIES ({key} = ' DELTA ') AS SELECT 1"#
+            ),
+        ] {
+            let stmt = sql_to_plan(&sql, &catalog).unwrap();
+            let (_, spec) = sink(&stmt);
+            assert_eq!(
+                spec.options.column_options["MixedCol"].encoding.as_deref(),
+                Some("delta"),
+                "{sql}"
+            );
+        }
+    }
+    for sql in [
+        r#"COPY (SELECT 1 AS "a", 2 AS "A") TO 'out.parquet' (encoding.a = 'plain')"#,
+        r#"COPY (SELECT 1 AS "MixedCol") TO 'out.parquet' (encoding."mixedcol" = 'plain')"#,
+        "COPY (SELECT 1 AS x) TO 'out.parquet' ('encoding.'='plain')",
+        "CREATE TABLE out (x INT ENCODING 'plain' ENCODING 'delta') AS SELECT 1",
+        "CREATE TABLE out (x INT, y INT) AS SELECT 1",
+    ] {
+        assert!(sql_to_plan(sql, &catalog).is_err(), "{sql}");
+    }
+    assert!(mutates_temp_tables(
+        "CREATE TEMP TABLE t (id BIGINT) AS SELECT 1"
+    ));
+}
+
+#[test]
+fn overwrite_option_has_the_same_effect_for_copy_and_create() {
+    use goose_ir::SinkWriteMode;
+    for (option, expected) in [
+        ("OVERWRITE", SinkWriteMode::Overwrite),
+        ("OVERWRITE TRUE", SinkWriteMode::Overwrite),
+        ("OVERWRITE = TRUE", SinkWriteMode::Overwrite),
+        ("OVERWRITE FALSE", SinkWriteMode::ErrorIfExists),
+        ("OVERWRITE = FALSE", SinkWriteMode::ErrorIfExists),
+    ] {
+        for sql in [
+            format!("COPY (SELECT 1 AS n) TO 'output.parquet' (FORMAT PARQUET, {option})"),
+            format!("CREATE TABLE t LOCATION 'output.parquet' WITH ({option}) AS SELECT 1 AS n"),
+            format!("CREATE TABLE t WITH ({option}) AS SELECT 1 AS n"),
+        ] {
+            let statement = sql_to_plan(&sql, &test_catalog())
+                .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+            let (_, spec) = sink(&statement);
+            assert_eq!(spec.write_mode, expected, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn syntax_is_independent_of_catalogs_and_option_support() {
+    let sql = "SELECT l_orderkey FROM lineitem";
+    let mut missing = test_catalog();
+    missing.tables.remove("lineitem");
+    validate_sql_syntax(sql).unwrap();
+    validate_read_only_sql(sql).unwrap();
+    assert!(matches!(
+        sql_to_plan(sql, &test_catalog()).unwrap(),
+        SqlStatement::Query(_)
+    ));
+    assert_eq!(
+        sql_to_plan(sql, &missing).unwrap_err().code,
+        ErrorCode::TableNotFound
+    );
+
+    for (sql, offending) in [
+        ("COPY (SELECT '雪') TO\n  ''", "''"),
+        ("COPY lineitem FROM\n  '  ' (format bcol)", "'  '"),
+        ("DESCRIBE\n  ' '", "' '"),
+        ("CALL load_sample('dataset?seed=3')", "'dataset?seed=3'"),
+        ("  EXPLAIN CALL dbgen()", "EXPLAIN"),
+        ("\nEXPLAIN CREATE TABLE t (x INT)", "EXPLAIN"),
+        ("CALL tpch(0)", "0"),
+        ("CALL tpch()", "()"),
+        ("CALL sample_query()", "()"),
+        ("CALL tpch(1, 3)", "3"),
+        (r#"CREATE TABLE "" (a INT)"#, r#""""#),
+        ("CALL sample_query('tpch', 1.25)", "1.25"),
+        ("CREATE TEMP TABLE t (id INT) OPTIONS ()", "OPTIONS ()"),
+        ("CALL dbgen(prefix = 'ok', sf = 1001)", "sf = 1001"),
+        (
+            "COPY (SELECT '雪') TO 't.parquet' (marker 'x')",
+            "marker 'x'",
+        ),
+        (
+            "CREATE TABLE t (a INT) USING parquet OPTIONS (row_group_rows = 0)",
+            "row_group_rows = 0",
+        ),
+        (
+            "CREATE TABLE t (a INT ENCODING '  ') USING goose",
+            "ENCODING '  '",
+        ),
+        (
+            "CREATE TABLE t (a INT COMPRESSION 'lz4' COMPRESSION 'zstd') USING goose",
+            "COMPRESSION 'zstd'",
+        ),
+        (
+            "COPY (SELECT 1 AS n) TO 't.parquet' (partition_by (42))",
+            "partition_by (42)",
+        ),
+        (
+            "OPTIMIZE TABLE t (dry_run true, dry_run false)",
+            "dry_run false",
+        ),
+    ] {
+        validate_sql_syntax(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let error = sql_to_plan(sql, &test_catalog()).unwrap_err();
+        let span = error.span.unwrap_or_else(|| panic!("{sql}: {error}"));
+        assert_eq!(&sql[span.start..span.end], offending, "{sql}: {error}");
+    }
+    let sql = "OPTIMIZE TABLE t (dry_run true,\n  dry_run false)";
+    let err = parse_context_sql(sql).unwrap_err();
+    assert!(err.to_string().contains("line 2, column 3"), "{err}");
+    for sql in [
+        "CREATE TEMP VIEW v AS SELECT 1",
+        "CREATE OR REPLACE VIEW v AS SELECT 1",
+        "EXPLAIN CREATE TABLE t (a INT)",
+    ] {
+        validate_sql_syntax(sql).unwrap();
+        let error = sql_to_plan(sql, &test_catalog()).unwrap_err();
+        assert!(error.message.contains("CREATE"), "{error}");
+    }
+    let sql = r#"COPY (SELECT 1 AS n) TO 't.bcol' ("a"."b" = 'v', format bcol)"#;
+    let stmt = sql_to_plan(sql, &custom_catalog()).unwrap();
+    assert_eq!(sink(&stmt).1.options.format_options["a.b"], "v");
+    let sql = "COPY (SELECT 1 AS n) TO 't.bcol' (marker 'x', format bcol)";
+    validate_sql_syntax(sql).unwrap();
+    assert!(sql_to_plan(sql, &test_catalog()).is_err());
+    let stmt = sql_to_plan(sql, &custom_catalog()).unwrap();
+    assert_eq!(sink(&stmt).1.options.format_options["marker"], "x");
+}
+
+#[test]
+fn syntax_validation_shares_custom_forms_without_catalog_resolution() {
+    for sql in [
+        "",
+        "-- empty",
+        "SELECT $1::INT + 10 FROM unknown_table",
+        "DESCRIBE 'example.csv'",
+        "SUMMARIZE SELECT * FROM unknown_table",
+        "EXPLAIN COPY unknown_table TO 'data.parquet' (MODE OVERWRITE)",
+        "CREATE ICEBERG TABLE t LOCATION '/tmp/example' OPTIONS (FORMAT_VERSION 3) AS SELECT * FROM unknown_table",
+        "DROP TEMP TABLE t",
+    ] {
+        validate_sql_syntax(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+    for sql in ["SELECT FROM", "COPY unknown_table TO", "SELECT 1; SELECT 2"] {
+        assert_eq!(
+            validate_sql_syntax(sql).unwrap_err().code,
+            goose_ir::ErrorCode::InvalidSql
+        );
+    }
+    assert!(mutates_temp_tables(
+        "/* fixture */ CREATE OR REPLACE TEMPORARY TABLE t AS SELECT 1"
+    ));
+    assert!(mutates_temp_tables("DROP TEMP TABLE IF EXISTS t"));
+    assert!(!mutates_temp_tables(
+        "EXPLAIN CREATE TEMP TABLE IF NOT EXISTS t (x INT) AS SELECT 1"
+    ));
+    assert!(!mutates_temp_tables(
+        "DROP TEMP TABLE t; DROP TABLE persistent"
+    ));
+    assert!(!mutates_temp_tables("CREATE TABLE persistent AS SELECT 1"));
+}
+
+#[test]
+fn test_bind_cte_explain_analyze() {
+    let cat = test_catalog();
+    let sql = "EXPLAIN ANALYZE
+                   WITH seg_cust AS (
+                       SELECT c_custkey FROM customer WHERE c_mktsegment = 'BUILDING'
+                   )
+                   SELECT o.o_orderkey, COUNT(*) AS cnt
+                   FROM orders o
+                   JOIN seg_cust s ON o.o_custkey = s.c_custkey
+                   GROUP BY o.o_orderkey
+                   ORDER BY cnt DESC
+                   LIMIT 10";
+    let stmt = sql_to_plan(sql, &cat).unwrap();
+    let SqlStatement::Explain {
+        plan,
+        analyze,
+        verbose,
+    } = stmt
+    else {
+        panic!("Expected Explain")
+    };
+    assert!(analyze);
+    assert!(!verbose);
+    let tree = plan.display_tree();
+    assert!(tree.contains("Limit: skip=0, fetch=Some(10)"));
+    assert!(tree.contains("Join (Inner)"));
+}
+
+#[test]
+fn ctas_implicit_paths_and_existing_table_names_are_checked() {
+    let cat = test_catalog();
+    let error = sql_to_plan(
+        "CREATE TABLE \"..\" AS SELECT c_custkey FROM customer",
+        &cat,
+    )
+    .unwrap_err();
+    assert!(error.message.contains("implicit warehouse path"), "{error}");
+    let error = sql_to_plan(
+        "CREATE TABLE customer LOCATION '/tmp/new-customer' AS SELECT c_custkey FROM customer",
+        &cat,
+    )
+    .unwrap_err();
+    assert!(error.message.contains("already exists"), "{error}");
+}
+
+#[test]
+fn insert_does_not_rebind_a_read_only_exact_table() {
+    let mut catalog = test_catalog();
+    let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
+    catalog.tables.insert("Item".to_owned(), schema.clone());
+    catalog.tables.insert("item".to_owned(), schema);
+    catalog.sink_targets.insert(
+        "item".to_owned(),
+        SinkTableTarget {
+            path: "/tmp/warehouse/item".into(),
+            format: SinkFormat::Parquet,
+            partition_by: Vec::new(),
+            options: Default::default(),
+        },
+    );
+
+    let error = sql_to_plan("INSERT INTO Item VALUES (1)", &catalog).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidSql);
+    assert!(
+        error
+            .message
+            .contains("'Item' does not have a writable sink target")
+    );
+    let stmt = sql_to_plan("INSERT INTO ITEM VALUES (1)", &catalog).unwrap();
+    let (_, spec) = sink(&stmt);
+    assert_eq!(spec.table_name.as_deref(), Some("item"));
+}
+
+#[test]
+fn partition_columns_resolve_quoted_names_and_reject_ambiguity() {
+    let catalog = test_catalog();
+    for sql in [
+        r#"COPY (SELECT 1 AS "Part", 2 AS "part") TO '/tmp/p' (PARTITION_BY ("Part"))"#,
+        r#"CREATE TABLE parts OPTIONS (PARTITION_BY = "Part") AS SELECT 1 AS "Part", 2 AS "part""#,
+    ] {
+        let stmt = sql_to_plan(sql, &catalog).unwrap();
+        let (_, spec) = sink(&stmt);
+        assert_eq!(spec.partition_by, ["Part"], "{sql}");
+    }
+    let SqlStatement::CreateTable { partition_by, .. } = sql_to_plan(
+        r#"CREATE TABLE parts ("Part" BIGINT, "part" BIGINT) PARTITIONED BY ("Part" BIGINT)"#,
+        &catalog,
+    )
+    .unwrap() else {
+        panic!("expected schema-only CREATE");
+    };
+    assert_eq!(partition_by, ["Part"]);
+    for sql in [
+        r#"COPY (SELECT 1 AS "Part", 2 AS "part") TO '/tmp/p' (PARTITION_BY (PART))"#,
+        r#"CREATE TABLE parts OPTIONS (PARTITION_BY = PART) AS SELECT 1 AS "Part", 2 AS "part""#,
+        r#"CREATE TABLE parts ("Part" BIGINT, "part" BIGINT) PARTITIONED BY (PART BIGINT)"#,
+    ] {
+        let error = sql_to_plan(sql, &catalog).unwrap_err();
+        assert_eq!(error.code, ErrorCode::AmbiguousColumn, "{sql}: {error}");
+    }
+    let missing = sql_to_plan(
+        r#"COPY (SELECT 1 AS "Part") TO '/tmp/p' (PARTITION_BY ("PART"))"#,
+        &catalog,
+    )
+    .unwrap_err();
+    assert!(missing.message.contains("not found"));
+}
+
+#[test]
+fn copy_resolves_quoted_table_parts_exactly() {
+    let mut catalog = test_catalog();
+    let schema = Schema::new(vec![Field::new("value", DataType::Int64, false)]);
+    for name in ["t", "ns.T"] {
+        catalog.tables.insert(name.to_owned(), schema.clone());
+    }
+    let missing = sql_to_plan(r#"COPY "T" TO 'out.parquet'"#, &catalog).unwrap_err();
+    assert_eq!(missing.code, goose_ir::ErrorCode::TableNotFound);
+    for (name, expected) in [("T", "t"), (r#"NS."T""#, "ns.T")] {
+        let sql = format!("COPY {name} TO 'out.parquet'");
+        let stmt = sql_to_plan(&sql, &catalog).unwrap();
+        let (input, _) = sink(&stmt);
+        let LogicalPlan::TableScan(spec) = input else {
+            panic!("expected COPY table scan");
+        };
+        assert_eq!(spec.table_name, expected);
+    }
+}
+
+fn sink(statement: &SqlStatement) -> (&LogicalPlan, &goose_ir::SinkSpec) {
+    let SqlStatement::Query(LogicalPlan::Sink { input, spec }) = statement else {
+        panic!("expected a sink, got {statement:?}");
+    };
+    (input, spec)
+}
+
+fn custom_catalog() -> TestCatalog {
+    let mut catalog = test_catalog();
+    catalog.custom_formats.push("bcol".to_owned());
+    let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
+    for name in [
+        "goose_scan://bcol?uri=fixture.bcol&marker=A%26B%3D%25",
+        "goose_scan://bcol?uri=fixture.bcol",
+        "loaded",
+        "read_only",
+    ] {
+        catalog.tables.insert(name.to_owned(), schema.clone());
+    }
+    catalog.sink_targets.insert(
+        "loaded".into(),
+        SinkTableTarget {
+            path: "/tmp/warehouse/loaded".into(),
+            format: SinkFormat::Parquet,
+            partition_by: Vec::new(),
+            options: Default::default(),
+        },
+    );
+    catalog
+}
+
+fn first_table_scan(plan: &LogicalPlan) -> Option<&str> {
+    match plan {
+        LogicalPlan::TableScan(scan) => Some(&scan.table_name),
+        _ => plan.children().into_iter().find_map(first_table_scan),
+    }
+}
+
+#[test]
+fn custom_read_functions_require_registered_drivers_and_encode_options() {
+    let catalog = custom_catalog();
+    let SqlStatement::Query(plan) = sql_to_plan(
+        "SELECT n FROM READ_BCOL('fixture.bcol', marker = 'A&B=%')",
+        &catalog,
+    )
+    .unwrap() else {
+        panic!("expected custom scan");
+    };
+    assert_eq!(
+        first_table_scan(&plan),
+        Some("goose_scan://bcol?uri=fixture.bcol&marker=A%26B%3D%25")
+    );
+
+    for sql in [
+        "SELECT * FROM read_unknown('fixture.bcol')",
+        "SELECT * FROM read_range('fixture.bcol')",
+        "SELECT * FROM read_bcol('fixture.bcol', marker = true)",
+        "SELECT * FROM read_bcol('fixture.bcol', marker = 'a', MARKER = 'b')",
+        "SELECT * FROM read_parquet('fixture.parquet', marker = 'b')",
+    ] {
+        assert_eq!(
+            sql_to_plan(sql, &catalog).unwrap_err().code,
+            ErrorCode::InvalidSql,
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn copy_and_create_promote_options_only_for_custom_formats() {
+    let catalog = custom_catalog();
+    for sql in [
+        "COPY (SELECT 1 AS n) TO 'fixture.bcol' (marker 'A&B', FORMAT BCOL)",
+        "CREATE TABLE fixture USING BCOL OPTIONS (marker 'A&B') AS SELECT 1 AS n",
+        "CREATE OR REPLACE TABLE fixture STORED AS bcol WITH (marker = 'A&B') AS SELECT 1 AS n",
+    ] {
+        let stmt = sql_to_plan(sql, &catalog).unwrap();
+        let (_, spec) = sink(&stmt);
+        assert_eq!(spec.format.custom_driver(), Some("bcol"));
+        assert_eq!(
+            spec.options.format_options,
+            BTreeMap::from([("marker".to_owned(), "A&B".to_owned())]),
+            "{sql}"
+        );
+    }
+
+    let SqlStatement::CreateTable {
+        name,
+        temporary,
+        schema,
+        format,
+        options,
+        ..
+    } = sql_to_plan(
+        "CREATE TABLE fixture (n BIGINT) USING bcol OPTIONS (marker 'A&B')",
+        &catalog,
+    )
+    .unwrap()
+    else {
+        panic!("expected custom CreateTable DDL");
+    };
+    assert_eq!(name, "fixture");
+    assert!(!temporary);
+    assert_eq!(schema.fields[0].name, "n");
+    assert_eq!(format.custom_driver(), Some("bcol"));
+    assert_eq!(
+        options.format_options,
+        BTreeMap::from([("marker".to_owned(), "A&B".to_owned())])
+    );
+
+    for (sql, expected) in [
+        (
+            "COPY (SELECT 1) TO 'fixture.parquet' (marker 'x', FORMAT PARQUET)",
+            "Unsupported COPY option 'marker'",
+        ),
+        (
+            "CREATE TABLE fixture USING PARQUET OPTIONS (marker 'x') AS SELECT 1",
+            "Unsupported CREATE TABLE option 'marker'",
+        ),
+        (
+            "COPY (SELECT 1) TO 'fixture.other' (FORMAT OTHER)",
+            "Unregistered format driver 'other'",
+        ),
+        (
+            "CREATE TABLE fixture USING OTHER AS SELECT 1",
+            "Unregistered format driver 'other'",
+        ),
+    ] {
+        let error = sql_to_plan(sql, &catalog).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSql, "{sql}");
+        assert!(error.message.contains(expected), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn fallback_create_uses_explicit_format_options_over_the_warehouse_default() {
+    let mut catalog = custom_catalog();
+    catalog.default_format = Some(SinkFormat::Goose);
+    let stmt = sql_to_plan(
+        r#"CREATE TABLE fixture OPTIONS ("format" bcol, marker 'kept') AS SELECT 1 AS n"#,
+        &catalog,
+    )
+    .unwrap();
+    let (_, spec) = sink(&stmt);
+    assert_eq!(spec.format.custom_driver(), Some("bcol"));
+    assert_eq!(spec.options.format_options.get("marker").unwrap(), "kept");
+
+    let stmt = sql_to_plan(
+        "CREATE TABLE fixture OPTIONS (compression format) AS SELECT 1 AS n",
+        &catalog,
+    )
+    .unwrap();
+    let (_, spec) = sink(&stmt);
+    assert_eq!(spec.format, SinkFormat::Goose);
+    assert_eq!(spec.options.compression.as_deref(), Some("format"));
+}
+
+#[test]
+fn create_checks_custom_driver_before_if_not_exists_skips() {
+    let catalog = custom_catalog();
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS loaded OPTIONS (FORMAT = 'unknown') AS SELECT 1",
+        "CREATE TABLE IF NOT EXISTS loaded OPTIONS (FORMAT unknown) AS SELECT 1",
+        "CREATE TABLE IF NOT EXISTS loaded (n BIGINT) USING unknown",
+        "CREATE TABLE IF NOT EXISTS loaded (n BIGINT) OPTIONS (FORMAT = 'unknown')",
+    ] {
+        let error = sql_to_plan(sql, &catalog).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSql, "{sql}");
+        assert!(
+            error.message.contains("Unregistered format driver"),
+            "{sql}: {error}"
+        );
+    }
+    assert!(matches!(
+        sql_to_plan(
+            "CREATE TABLE IF NOT EXISTS loaded USING bcol AS SELECT 1",
+            &catalog
+        )
+        .unwrap(),
+        SqlStatement::NoOp { .. }
+    ));
+}
+
+#[test]
+fn create_and_copy_reject_empty_names_and_temp_storage_clauses() {
+    let catalog = custom_catalog();
+    for (sql, message) in [
+        (
+            r#"COPY (SELECT 1) TO 'fixture.bcol' (FORMAT bcol, "" 'value')"#,
+            "Empty COPY option name",
+        ),
+        (
+            r#"COPY (SELECT 1) TO 'fixture.parquet' (FORMAT PARQUET, "" 'value')"#,
+            "Empty COPY option name",
+        ),
+        (
+            r#"CREATE TABLE fixture OPTIONS ("" = 'value', FORMAT = 'bcol') AS SELECT 1"#,
+            "Empty CREATE TABLE option name",
+        ),
+        (
+            r#"CREATE TABLE fixture USING bcol OPTIONS ("" 'value') AS SELECT 1"#,
+            "Empty CREATE TABLE option name",
+        ),
+        (
+            r#"CREATE TABLE "" USING bcol AS SELECT 1"#,
+            "non-empty table name",
+        ),
+        (
+            "CREATE TEMP TABLE fixture STORED AS PARQUET AS SELECT 1",
+            "TEMP tables do not support",
+        ),
+        (
+            "CREATE TEMP TABLE fixture (n BIGINT) STORED AS ORC",
+            "TEMP tables do not support",
+        ),
+        (
+            "CREATE TEMP TABLE fixture (n BIGINT) STORED AS AVRO",
+            "TEMP tables do not support",
+        ),
+    ] {
+        let error = sql_to_plan(sql, &catalog).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSql, "{sql}");
+        assert!(error.message.contains(message), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn copy_from_plans_a_custom_scan_and_appends_to_a_writable_table() {
+    let mut catalog = custom_catalog();
+    let sql = "COPY LOADED FROM 'fixture.bcol' (marker 'A&B=%', FORMAT BCOL)";
+    let stmt = sql_to_plan(sql, &catalog).unwrap();
+    let (input, spec) = sink(&stmt);
+    assert_eq!(spec.table_name.as_deref(), Some("loaded"));
+    assert_eq!(spec.format, SinkFormat::Parquet);
+    assert_eq!(spec.write_mode, SinkWriteMode::Append);
+    assert_eq!(
+        first_table_scan(input),
+        Some("goose_scan://bcol?uri=fixture.bcol&marker=A%26B%3D%25")
+    );
+    validate_sql_syntax(sql).unwrap();
+    validate_read_only_sql(sql).unwrap_err();
+    validate_read_only_sql(&format!("EXPLAIN {sql}")).unwrap_err();
+
+    let auth = sql_to_plan(
+        "COPY loaded FROM 's3://restricted/private.bcol' (FORMAT bcol)",
+        &catalog,
+    )
+    .unwrap_err();
+    assert_eq!(auth.code, ErrorCode::AuthRequired);
+    let read_only = sql_to_plan(
+        "COPY read_only FROM 's3://restricted/private.bcol' (FORMAT bcol)",
+        &catalog,
+    )
+    .unwrap_err();
+    assert_eq!(read_only.code, ErrorCode::InvalidSql);
+    assert!(read_only.message.contains("writable sink target"));
+    let missing = sql_to_plan(
+        r#"COPY "LOADED" FROM 'fixture.bcol' (FORMAT bcol)"#,
+        &catalog,
+    )
+    .unwrap_err();
+    assert_eq!(missing.code, ErrorCode::TableNotFound);
+
+    for sql in [
+        "COPY (SELECT 1) FROM 'fixture.bcol' (FORMAT bcol)",
+        "COPY loaded FROM 'fixture.bcol'",
+        "COPY loaded FROM 'fixture.bcol' (FORMAT parquet)",
+        "COPY loaded FROM 'fixture.bcol' (FORMAT unknown)",
+        "COPY loaded FROM 'fixture.bcol' (FORMAT bcol, URI 'other.bcol')",
+        "COPY loaded FROM 'fixture.bcol' (FORMAT bcol, FORMAT bcol)",
+    ] {
+        assert_eq!(
+            sql_to_plan(sql, &catalog).unwrap_err().code,
+            ErrorCode::InvalidSql,
+            "{sql}"
+        );
+    }
+
+    catalog.sink_targets.get_mut("loaded").unwrap().format =
+        SinkFormat::from_str_or_custom("unregistered").unwrap();
+    let absent_driver = sql_to_plan(
+        "COPY loaded FROM 's3://restricted/private.bcol' (FORMAT bcol)",
+        &catalog,
+    )
+    .unwrap_err();
+    assert_eq!(absent_driver.code, ErrorCode::InvalidSql);
+    assert!(absent_driver.message.contains("Unregistered format driver"));
+}
+
+#[test]
+fn test_bind_copy_ctas_and_insert_etl_statements() {
+    use goose_ir::LogicalPlan;
+    use goose_ir::ParquetEncoderProfile;
+    use goose_ir::SinkFormat;
+    use goose_ir::SinkWriteMode;
+
+    let cat = test_catalog();
+
+    // 1. COPY (<query>) TO '<path>' (all options)
+    let copy_sql = "COPY (
+            SELECT o.o_orderkey, c.c_mktsegment
+            FROM orders o JOIN customer c ON o.o_custkey = c.c_custkey
+        ) TO '/tmp/etl_out' (
+            FORMAT PARQUET,
+            PROFILE 'compact',
+            MODE 'overwrite',
+            PARTITION_BY (c_mktsegment),
+            TARGET_ROW_GROUP_BYTES 67108864,
+            TARGET_COLUMN_CHUNK_BYTES 8388608,
+            MAX_FILE_BYTES 134217728,
+            ROW_GROUP_ROWS 131072,
+            COMPRESSION 'zstd'
+        );";
+    let stmt = sql_to_plan(copy_sql, &cat).unwrap();
+    let (input, spec) = sink(&stmt);
+    assert_eq!(spec.target_path, "/tmp/etl_out");
+    assert_eq!(spec.table_name, None);
+    assert_eq!(spec.format, SinkFormat::Parquet);
+    assert_eq!(spec.write_mode, SinkWriteMode::Overwrite);
+    assert_eq!(spec.partition_by, vec!["c_mktsegment"]);
+    assert_eq!(spec.options.profile, ParquetEncoderProfile::CompactArchive);
+    assert_eq!(spec.options.target_row_group_bytes, Some(67_108_864));
+    assert_eq!(spec.options.target_column_chunk_bytes, Some(8_388_608));
+    assert_eq!(spec.options.max_file_size_bytes, Some(134_217_728));
+    assert_eq!(spec.options.row_group_rows, Some(131_072));
+    assert_eq!(spec.options.compression.as_deref(), Some("zstd"));
+    assert_eq!(input.schema().len(), 2);
+
+    // EXPLAIN COPY works too
+    let SqlStatement::Explain {
+        plan: LogicalPlan::Sink { .. },
+        analyze,
+        ..
+    } = sql_to_plan(
+        "EXPLAIN ANALYZE COPY (SELECT c_custkey FROM customer) TO '/tmp/c.parquet'",
+        &cat,
+    )
+    .unwrap()
+    else {
+        panic!("Expected Explain(Sink)");
+    };
+    assert!(analyze);
+
+    // 2. CTAS with LOCATION + OPTIONS
+    let ctas_sql = "CREATE OR REPLACE TABLE cust_copy
+            LOCATION '/tmp/cust_iceberg'
+            OPTIONS (FORMAT = 'iceberg', PROFILE = 'fast_query', PARTITION_BY = 'c_mktsegment')
+            AS SELECT c_custkey, c_mktsegment FROM customer";
+    let ctas_stmt = sql_to_plan(ctas_sql, &cat).unwrap();
+    let (_, ctas_spec) = sink(&ctas_stmt);
+    assert_eq!(ctas_spec.table_name.as_deref(), Some("cust_copy"));
+    assert_eq!(ctas_spec.target_path, "/tmp/cust_iceberg");
+    assert_eq!(ctas_spec.format, SinkFormat::Iceberg);
+    assert_eq!(ctas_spec.write_mode, SinkWriteMode::Overwrite);
+    assert_eq!(ctas_spec.options.profile, ParquetEncoderProfile::FastQuery);
+    assert_eq!(ctas_spec.options.effective_iceberg_format_version(), 3);
+    assert_eq!(ctas_spec.partition_by, vec!["c_mktsegment"]);
+
+    // Iceberg explicit v2 override & COPY table shorthand
+    let copy_v2 = "COPY customer TO '/tmp/cust_v2' (FORMAT ICEBERG, FORMAT_VERSION 2)";
+    let v2_stmt = sql_to_plan(copy_v2, &cat).unwrap();
+    let (_, v2_spec) = sink(&v2_stmt);
+    assert_eq!(v2_spec.format, SinkFormat::Iceberg);
+    assert_eq!(v2_spec.options.format_version, Some(2));
+    assert_eq!(v2_spec.options.effective_iceberg_format_version(), 2);
+
+    // Invalid format_version rejected
+    assert!(sql_to_plan(
+            "COPY (SELECT c_custkey FROM customer) TO '/tmp/bad_v' (FORMAT ICEBERG, FORMAT_VERSION 9)",
+            &cat
+        )
+        .is_err());
+
+    // CTAS without OR REPLACE or LOCATION -> ErrorIfExists + default_table_location
+    let ctas_default = "CREATE TABLE new_orders AS SELECT o_orderkey FROM orders";
+    let def_stmt = sql_to_plan(ctas_default, &cat).unwrap();
+    let (_, def_spec) = sink(&def_stmt);
+    assert_eq!(def_spec.table_name.as_deref(), Some("new_orders"));
+    assert_eq!(def_spec.target_path, "/tmp/warehouse/new_orders");
+    assert_eq!(def_spec.write_mode, SinkWriteMode::ErrorIfExists);
+
+    // 3. INSERT INTO (Append) & INSERT OVERWRITE (Overwrite)
+    let ins_append = "INSERT INTO customer SELECT 99, 'AUTOMOBILE'";
+    let ins_stmt = sql_to_plan(ins_append, &cat).unwrap();
+    let (ins_input, ins_spec) = sink(&ins_stmt);
+    assert_eq!(ins_spec.table_name.as_deref(), Some("customer"));
+    assert_eq!(ins_spec.target_path, "/tmp/warehouse/customer");
+    assert_eq!(ins_spec.format, SinkFormat::Iceberg);
+    assert_eq!(ins_spec.write_mode, SinkWriteMode::Append);
+    // Column names aligned to target table schema!
+    assert_eq!(ins_input.schema().fields[0].name, "c_custkey");
+    assert_eq!(ins_input.schema().fields[1].name, "c_mktsegment");
+
+    let ins_overwrite = "INSERT OVERWRITE customer SELECT c_custkey, c_mktsegment FROM customer";
+    let ov_stmt = sql_to_plan(ins_overwrite, &cat).unwrap();
+    let (_, ov_spec) = sink(&ov_stmt);
+    assert_eq!(ov_spec.write_mode, SinkWriteMode::Overwrite);
+
+    // Invalid partition_by column rejected
+    assert!(
+        sql_to_plan(
+            "COPY (SELECT c_custkey FROM customer) TO '/tmp/bad' (PARTITION_BY (nonexistent))",
+            &cat
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn test_read_only_guardrail_rejects_etl_writes() {
+    // Must allow read-only queries
+    assert!(validate_read_only_sql("SELECT 1").is_ok());
+    assert!(validate_read_only_sql("EXPLAIN SELECT * FROM orders").is_ok());
+    assert!(validate_read_only_sql("EXPLAIN ANALYZE WITH t AS (SELECT 1) SELECT * FROM t").is_ok());
+
+    // Must strictly reject COPY, CTAS, INSERT, and EXPLAIN-wrapped variants!
+    for bad in [
+        "COPY (SELECT 1) TO '/tmp/out.parquet'",
+        "COPY (SELECT 1) TO '/tmp/out.parquet' (FORMAT PARQUET, PROFILE 'compact', MODE 'overwrite')",
+        "/* comment */ COPY orders TO '/tmp/orders.parquet'",
+        "EXPLAIN COPY (SELECT 1) TO '/tmp/out.parquet'",
+        "EXPLAIN ANALYZE COPY (SELECT 1) TO '/tmp/out.parquet' (FORMAT ICEBERG)",
+        "CREATE TABLE t LOCATION '/tmp/t' AS SELECT 1",
+        "CREATE OR REPLACE TABLE t AS SELECT 1",
+        "EXPLAIN CREATE TABLE t AS SELECT 1",
+        "INSERT INTO customer SELECT 1, 'X'",
+        "INSERT OVERWRITE customer SELECT 1, 'X'",
+        "EXPLAIN INSERT INTO customer SELECT 1, 'X'",
+        "SELECT 1; COPY (SELECT 1) TO '/tmp/out.parquet'",
+    ] {
+        let res = validate_read_only_sql(bad);
+        assert!(
+            res.is_err(),
+            "Expected validate_read_only_sql to REJECT: {bad}"
+        );
+    }
+}

@@ -1,5 +1,5 @@
 ---
-source: crates/goose-optimizer/src/lib.rs
+source: crates/goose-optimizer/src/tests.rs
 expression: opt.plan.display_tree()
 ---
 Sink: target='/tmp/sink_out', format=Parquet, mode=Overwrite, profile=FastQuery, partition_by=[c_mktsegment]

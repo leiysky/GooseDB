@@ -34,6 +34,7 @@ use string_view::checked_vector_u32;
 use crate::VectorError;
 use crate::bitmap::Bitmap;
 use crate::bitmap::MutableBitmap;
+use crate::bitmap::combine_nulls;
 use crate::buffer::AlignedBuffer;
 use crate::buffer::MutableBuffer;
 
@@ -222,7 +223,7 @@ pub struct DictionaryVector {
 impl DictionaryVector {
     /// Return the valid output lanes and the codes referenced by those lanes.
     pub fn active_codes(&self, active: Option<&Bitmap>) -> (Option<Bitmap>, Bitmap) {
-        let valid = crate::kernels::combine_nulls(self.nulls.as_ref(), active);
+        let valid = combine_nulls(self.nulls.as_ref(), active);
         let mut used = MutableBitmap::new_all_unset(self.values.len());
         for (row, &code) in self.indices.as_slice().iter().enumerate() {
             if valid.as_ref().is_none_or(|mask| mask.is_set(row)) {
@@ -936,11 +937,11 @@ impl Vector {
         }
         Ok(match self {
             Self::Flat(flat) => {
-                let valid = crate::kernels::combine_nulls(flat.nulls(), Some(mask));
+                let valid = combine_nulls(flat.nulls(), Some(mask));
                 Self::Flat(flat.with_validity(valid))
             }
             Self::Dictionary(mut dict) => {
-                dict.nulls = crate::kernels::combine_nulls(dict.nulls.as_ref(), Some(mask));
+                dict.nulls = combine_nulls(dict.nulls.as_ref(), Some(mask));
                 Self::Dictionary(dict)
             }
             Self::Constant(c) if c.value.is_null() => Self::Constant(c),

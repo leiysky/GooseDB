@@ -1,0 +1,1181 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#[tokio::test]
+async fn followers_observe_the_typed_error_from_their_cache_fill() {
+    struct DeniedStore {
+        started: ManualResetEvent,
+        proceed: ManualResetEvent,
+        requests: AtomicU64,
+    }
+    impl ObjectStore for DeniedStore {
+        fn version<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, exn::Result<Option<(u64, u64)>, IoError>> {
+            Box::pin(async { Ok(Some((2, 1))) })
+        }
+        fn file_len<'a>(&'a self, _: &'a str) -> BoxFuture<'a, exn::Result<u64, IoError>> {
+            Box::pin(async { Ok(2) })
+        }
+        fn get_range<'a>(
+            &'a self,
+            _: &'a str,
+            _: u64,
+            _: usize,
+        ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
+            Box::pin(async {
+                self.requests.fetch_add(1, Ordering::Relaxed);
+                self.started.set();
+                self.proceed.wait().await;
+                Err(IoError::access_denied("fixture denied the read").into())
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let settings = CacheSettings {
+        cache_disk_bytes: 64 << 20,
+        cache_memory_bytes: 128 << 20,
+        cache_l1_bytes: 2 << 20,
+        ..Default::default()
+    };
+    let inner = Arc::new(DeniedStore {
+        started: Default::default(),
+        proceed: Default::default(),
+        requests: 0.into(),
+    });
+    let cache = Arc::new(
+        CachingObjectStore::open(&dir, &settings, inner.clone())
+            .await
+            .unwrap(),
+    );
+    let read = |cache: Arc<CachingObjectStore>| async move {
+        cache.get_range("fixture", 0, 2).await.unwrap_err()
+    };
+    let leader = tokio::spawn(read(cache.clone()));
+    inner.started.wait().await;
+    let follower = tokio::spawn(read(cache.clone()));
+    let enrolled = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if cache
+                .flights
+                .lock()
+                .values()
+                .any(|flight| Arc::strong_count(flight) > 3)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    inner.proceed.set();
+    enrolled.unwrap();
+    for request in [leader, follower] {
+        let error = request.await.unwrap();
+        assert_eq!(error.code, ErrorCode::AccessDenied);
+        assert_eq!(error.message, "fixture denied the read");
+    }
+    assert_eq!(inner.requests.load(Ordering::Relaxed), 1);
+    cache.close_warm().await.unwrap();
+    drop(cache);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cache_defaults_fit_small_container_budgets() {
+    for mib in [8, 32, 64, 96, 128, 256, 512] {
+        let limit = mib << 20;
+        let settings = CacheSettings::for_container(Some(limit));
+        settings.validate().unwrap();
+        assert!(settings.cache_memory_bytes <= limit / 4);
+        if mib >= 96 {
+            assert!(settings.cache_memory_bytes > 0);
+        }
+    }
+}
+
+#[test]
+fn disk_read_wait_is_selected_by_tier_even_without_an_l1() {
+    for l1 in [0, 2 << 20] {
+        let settings = CacheSettings {
+            cache_l1_bytes: l1,
+            ..test_cache_settings()
+        };
+        let (hot, scan) = settings.configs().unwrap();
+        for (tier, timeout) in [
+            (hot, Duration::from_millis(200)),
+            (scan, Duration::from_secs(1)),
+        ] {
+            assert_eq!(
+                tier.runtime().read_admission,
+                ReadAdmission::Wait {
+                    timeout,
+                    max_waiters: Some(1024),
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn overloaded_metadata_blocks_count_one_origin_batch() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let inner = Arc::new(ProbeStore::new(true));
+    let page = 128 << 10;
+    let settings = CacheSettings {
+        cache_memory_bytes: 32 << 20,
+        cache_l1_bytes: 0,
+        ..test_cache_settings()
+    };
+    inner.length.store(2 * page as u64, Ordering::Relaxed);
+    let store = CachingObjectStore::open(&dir, &settings, inner.clone())
+        .await
+        .unwrap();
+    let object = "s3://fixture/metadata";
+    let hint = CacheHint::HotMetadata;
+    let ranges = [ByteRange::new(0, 1), ByteRange::new(page as u64, 1)];
+    let expected = vec![Bytes::from_static(&[1]), Bytes::from_static(&[1])];
+    assert_eq!(
+        store
+            .read(object, &ranges, Default::default(), hint, None)
+            .await
+            .unwrap(),
+        expected
+    );
+    let cache = store.hot.open().await.unwrap();
+    cache.drain().await.unwrap();
+    assert_eq!(store.stats().unwrap().metadata_read_admission_fallbacks, 0);
+
+    // With no L1, each live value holds a separate cache2 disk-read buffer.
+    let key = store.block_keys(object, Some("fixture-grant"), 1, hint)(0);
+    let mut held = Vec::new();
+    loop {
+        match cache.get(&key).await {
+            Ok(Some(value)) => {
+                held.push(value);
+                assert!(held.len() <= settings.cache_memory_bytes / page);
+            }
+            Err(error) if error.kind() == CacheErrorKind::Overloaded => break,
+            result => panic!("expected a resident metadata block, got {result:?}"),
+        }
+    }
+    let before = store.stats().unwrap();
+    assert_eq!(
+        store
+            .read(object, &ranges, Default::default(), hint, None)
+            .await
+            .unwrap(),
+        expected
+    );
+    let after = store.stats().unwrap();
+    assert_eq!(after.l2_read_overloads - before.l2_read_overloads, 2);
+    assert_eq!(after.metadata_read_admission_fallbacks, 1);
+    assert_eq!(after.scan_read_admission_fallbacks, 0);
+    drop(held);
+    store.close_warm().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_first_waiter_still_publishes_the_cold_tier() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let (config, _) = test_cache_settings().configs().unwrap();
+    let tier = Arc::new(LazyTier::new(dir.join("cold.cache"), config));
+    let mut first = Box::pin(tier.open());
+    // Poll through spawning the open, then drop the only waiter. Publication
+    // must finish even if every caller goes away before the first disk read.
+    let waker = std::task::Waker::noop();
+    let _ = first
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(waker));
+    drop(first);
+    {
+        let _guard = tier.opening.lock().await;
+        assert!(tier.opened.get().is_some());
+    }
+    let (a, b) = tokio::join!(tier.open(), tier.open());
+    assert!(std::ptr::eq(a.unwrap(), b.unwrap()));
+    tier.close_warm().await.unwrap();
+    drop(tier);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cache_refills_a_block_whose_length_does_not_match_its_version() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let settings = CacheSettings {
+        cache_disk_bytes: 64 << 20,
+        cache_memory_bytes: 128 << 20,
+        cache_l1_bytes: 2 << 20,
+        ..Default::default()
+    };
+    let inner = Arc::new(LocalFileStore::default());
+    let cache = CachingObjectStore::open(&dir, &settings, inner.clone())
+        .await
+        .unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("values");
+    std::fs::write(&path, b"abcdef").unwrap();
+    let key = path.to_str().unwrap();
+    let (_, version) = file_version(&path).unwrap();
+    let cache_key = cache.block_keys(key, None, version, CacheHint::HotMetadata)(0);
+    let hot = cache.hot.open().await.unwrap();
+    hot.put(&cache_key, b"x").unwrap();
+    assert_eq!(hot.get(&cache_key).await.unwrap().unwrap().as_ref(), b"x");
+    let data = cache
+        .get_with_hint(key, 2, 2, CacheHint::HotMetadata)
+        .await
+        .unwrap();
+    assert_eq!(data.as_ref(), b"cd");
+    // The bad entry must force a full-block refetch. A busy cache can
+    // independently bypass the best-effort write of that fresh block.
+    let origin = inner.metrics.snapshot();
+    assert_eq!(origin.get_requests, 1);
+    assert_eq!(origin.bytes_transferred, 6);
+    assert!(cache.bypasses.load(Ordering::Relaxed) >= 1);
+    cache.close_warm().await.unwrap();
+    drop(cache);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn local_store_checks_credential_policy_before_metadata_access() {
+    let credentials = crate::credentials::StorageCredentials::default()
+        .with_location_policy(crate::LocationPolicy::confined(Vec::new()));
+    let store = crate::open_store_for_location("values", credentials).unwrap();
+    let error = crate::run_io(async move { store.file_len("values").await }).unwrap_err();
+    assert_eq!(error.code, ErrorCode::AccessDenied);
+}
+
+use super::refill::MAX_REFILL_BATCHES;
+use super::*;
+#[tokio::test]
+async fn oversized_local_prefetch_uses_fresh_authorized_ranges() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("data");
+    std::fs::write(&source, b"abcdefgh").unwrap();
+    let store = LocalFileStore::with_policy(crate::LocalPathPolicy::Confined {
+        roots: vec![dir.canonicalize().unwrap()],
+    });
+    let cache = CachingObjectStore::open(&dir, &test_cache_settings(), Arc::new(store))
+        .await
+        .unwrap();
+    let capacity = cache.scan.config.storage().capacity_bytes();
+    let key = source.to_str().unwrap();
+    let ranges = [ByteRange::new(4, 2), ByteRange::new(1, 3)];
+    let read = |key, bytes| cache.get_prefetch_ranges(key, &ranges, Default::default(), bytes);
+    let first = read(key, capacity + 1).await.unwrap();
+    assert_eq!((&first[0][..], &first[1][..]), (&b"ef"[..], &b"bcd"[..]));
+    std::fs::write(&source, b"ABCDEFGH").unwrap();
+    assert_eq!(&read(key, capacity + 1).await.unwrap()[1][..], b"BCD");
+    assert!(read("/", capacity + 1).await.is_err());
+    assert!(cache.scan.opened.get().is_none());
+    assert_eq!(&read(key, capacity).await.unwrap()[0][..], b"EF");
+    assert!(cache.scan.opened.get().is_some());
+    cache.close_warm().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn oversized_remote_prefetch_reuses_hits_and_leaves_misses_unadmitted() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let inner = Arc::new(ProbeStore::new(true));
+    let settings = test_cache_settings();
+    let cache = CachingObjectStore::open(&dir, &settings, inner.clone())
+        .await
+        .unwrap();
+    let key = "s3://fixture/scan";
+    let block = settings.cache_block_bytes;
+    inner.length.store(2 * block as u64, Ordering::Relaxed);
+    cache.get_range(key, 0, 1).await.unwrap();
+    let ranges = [ByteRange::new(0, 1), ByteRange::new(block as u64, 1)];
+    for _ in 0..2 {
+        let bytes = cache
+            .get_prefetch_ranges(
+                key,
+                &ranges,
+                Default::default(),
+                cache.scan.config.storage().capacity_bytes() + 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bytes,
+            vec![Bytes::from_static(&[1]), Bytes::from_static(&[1])]
+        );
+    }
+    cache.get_range(key, 0, 1).await.unwrap();
+    assert_eq!(inner.gets.load(Ordering::Relaxed), 3);
+    cache.close_warm().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn off_owner_scan_reads_owner_hits_without_filling_cold_blocks() {
+    let context = goose_ir::GlobalContext::isolated().build();
+    let _global = context.enter();
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let inner = Arc::new(ProbeStore::new(true));
+    let settings = test_cache_settings();
+    let block = settings.cache_block_bytes as u64;
+    inner.length.store(2 * block, Ordering::Relaxed);
+    let owner = Arc::new(
+        CachingObjectStore::open(&dir, &settings, inner.clone())
+            .await
+            .unwrap(),
+    );
+    install_process_cache(owner.clone()).unwrap();
+    let replay = REPLAY_SOURCE.sync_scope((), || wrap_with_process_cache(inner.clone()));
+    let key = "s3://fixture/data";
+    owner.get_range(key, 0, 1).await.unwrap();
+    let both = [ByteRange::new(0, 1), ByteRange::new(block, 1)];
+    for expected in 2..=3 {
+        assert_eq!(
+            replay
+                .get_prefetch_ranges(key, &both, Default::default(), 2 * block)
+                .await
+                .unwrap(),
+            vec![Bytes::from_static(&[1]), Bytes::from_static(&[1])]
+        );
+        assert_eq!(inner.gets.load(Ordering::Relaxed), expected);
+    }
+    replay.get_range(key, block, 1).await.unwrap();
+    owner.get_range(key, block, 1).await.unwrap();
+    assert_eq!(inner.gets.load(Ordering::Relaxed), 5);
+    replay.get_range(key, block, 1).await.unwrap();
+    assert_eq!(inner.gets.load(Ordering::Relaxed), 5);
+    close_process_cache().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn stalled_scan_publication_releases_readers_and_warm_close_waits_for_it() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let inner = Arc::new(ProbeStore::new(true));
+    let settings = test_cache_settings();
+    let cache = CachingObjectStore::open(&dir, &settings, inner.clone())
+        .await
+        .unwrap();
+    cache.scan.open().await.unwrap();
+    let publish = cache.refill.publish.lock().await;
+    for _ in 0..2 {
+        let bytes = tokio::time::timeout(Duration::from_secs(1), cache.get_range("scan", 0, 1))
+            .await
+            .expect("read waited for disk publication")
+            .unwrap();
+        assert_eq!(bytes.as_ref(), &[1]);
+    }
+    assert_eq!(inner.gets.load(Ordering::Relaxed), 1);
+    let mut close = Box::pin(cache.close_warm());
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(close.as_mut().poll(cx).is_pending()))
+            .await
+    );
+    drop(publish);
+    close.await.unwrap();
+    drop(cache);
+    let warm = CachingObjectStore::open(&dir, &settings, inner.clone())
+        .await
+        .unwrap();
+    assert_eq!(warm.get_range("scan", 0, 1).await.unwrap().as_ref(), &[1]);
+    assert_eq!(inner.gets.load(Ordering::Relaxed), 1);
+    warm.close_warm().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn remote_working_set_prefetch_survives_rotation_and_honors_scan_deadline() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let settings = test_cache_settings();
+    let block = settings.cache_block_bytes;
+    let length = (48 * block) as u64;
+    let inner = Arc::new(ProbeStore::new(true));
+    inner.length.store(length, Ordering::Relaxed);
+    let cache = CachingObjectStore::open(&dir, &settings, inner.clone())
+        .await
+        .unwrap();
+    let ranges = [ByteRange::new(0, length as usize)];
+    let read = || cache.get_prefetch_ranges("scan", &ranges, Default::default(), length);
+    cache.scan.open().await.unwrap();
+    let stalled = cache.refill.slots.acquire(MAX_REFILL_BATCHES).await;
+    {
+        let _deadline = goose_vector::QueryDeadline::after_ms(Some(30)).enter();
+        assert_eq!(read().await.unwrap_err().code, ErrorCode::Cancelled);
+    }
+    assert!(cache.flights.lock().is_empty());
+    drop(stalled);
+    // A working-set fill waits for credits for its group, even when one
+    // cache block is free. Fragmented optional writes still use that credit.
+    let publish = cache.refill.publish.lock().await;
+    let held = cache
+        .refill
+        .bytes
+        .acquire(cache.refill.bytes.available_permits() - block)
+        .await;
+    let wait_for_group = async {
+        while cache.refill.slots.available_permits() == MAX_REFILL_BATCHES {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            cache
+                .flights
+                .lock()
+                .values()
+                .all(|flight| flight.result.get().is_none())
+        );
+        drop((held, publish));
+    };
+    let (data, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(read(), wait_for_group)
+    })
+    .await
+    .unwrap();
+    assert_eq!(data.unwrap()[0].len(), length as usize);
+    drop(cache.refill.slots.acquire(MAX_REFILL_BATCHES).await);
+    let cold = inner.gets.load(Ordering::Relaxed);
+    for _ in 0..2 {
+        let data = read().await.unwrap();
+        assert_eq!(data[0].len(), length as usize);
+        assert!(data[0].iter().all(|&b| b == 1));
+        assert_eq!(inner.gets.load(Ordering::Relaxed), cold);
+    }
+    cache.close_warm().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn full_refill_queue_bounds_retained_blocks_without_delaying_misses() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let inner = Arc::new(ProbeStore::new(true));
+    let settings = test_cache_settings();
+    let block = settings.cache_block_bytes;
+    inner.length.store(2 * block as u64, Ordering::Relaxed);
+    let cache = CachingObjectStore::open(&dir, &settings, inner.clone())
+        .await
+        .unwrap();
+    let publish = cache.refill.publish.lock().await;
+    let bytes = cache
+        .refill
+        .bytes
+        .acquire(cache.refill.bytes.available_permits() - block)
+        .await;
+    let slots = cache.refill.slots.acquire(MAX_REFILL_BATCHES - 1).await;
+    cache.get_range("scan", 0, 2 * block).await.unwrap();
+    assert_eq!(cache.refill.bytes.available_permits(), 0);
+    assert_eq!(cache.refill.slots.available_permits(), 0);
+    assert_eq!(cache.flights.lock().len(), 1);
+    let gets = inner.gets.load(Ordering::Relaxed);
+    cache.get_range("scan", 0, 1).await.unwrap();
+    cache.get_range("scan", block as u64, 1).await.unwrap();
+    assert_eq!(inner.gets.load(Ordering::Relaxed), gets + 1);
+    assert_eq!(cache.flights.lock().len(), 1);
+    drop((publish, slots, bytes));
+    cache.close_warm().await.unwrap();
+    assert!(cache.flights.lock().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sparse_holes_singleflight_admission_and_warm_recovery() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let settings = CacheSettings {
+        cache_disk_bytes: 64 << 20,
+        cache_memory_bytes: 128 << 20,
+        cache_l1_bytes: 2 << 20,
+        ..Default::default()
+    };
+    let inner = Arc::new(LocalFileStore::default());
+    let cache = Arc::new(
+        CachingObjectStore::open(&dir, &settings, inner.clone())
+            .await
+            .unwrap(),
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("data");
+    let key = path.to_string_lossy().into_owned();
+    let block = settings.cache_block_bytes;
+    let mut bytes = vec![0; block * 48];
+    for (i, c) in bytes.chunks_mut(block).enumerate() {
+        c.fill(i as u8)
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    let spans = [
+        ByteRange::new(11, 17),
+        ByteRange::new((block * 2 + 4) as u64, 8),
+    ];
+    let got = cache
+        .get_ranges_coalesced(&key, &spans, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(got[1].as_ref(), &[2; 8]);
+    assert_eq!(inner.metrics.snapshot().bytes_transferred, 2 * block as u64);
+    assert_eq!(inner.metrics.snapshot().get_requests, 2);
+    assert_eq!(
+        cache
+            .get_range(&key, 8, 3 * block - 16)
+            .await
+            .unwrap()
+            .as_ref(),
+        &bytes[8..3 * block - 8]
+    );
+    assert_eq!(inner.metrics.snapshot().bytes_transferred, 3 * block as u64);
+    // All readers can reuse the completed flight while the disk write waits.
+    let publish = cache.refill.publish.lock().await;
+    let reads = (0..16)
+        .map(|_| cache.get_range(&key, (5 * block) as u64, 8))
+        .collect();
+    for result in JoinAllResults::new(reads).await.unwrap() {
+        assert_eq!(result.as_ref(), &[5; 8]);
+    }
+    drop(publish);
+    assert_eq!(
+        inner.metrics.snapshot().get_requests,
+        4,
+        "cache counters: {:?}",
+        cache.stats()
+    );
+    cache
+        .get_with_hint(&key, 8, 19, CacheHint::HotMetadata)
+        .await
+        .unwrap();
+    assert_eq!(
+        cache
+            .get_range(&key, (8 * block) as u64, 32 * block)
+            .await
+            .unwrap()
+            .as_ref(),
+        &bytes[8 * block..40 * block]
+    );
+    // Sequentially publish more than L1 capacity, then reread those scan
+    // blocks. The second pass must actually hit disk while the footer stays hot.
+    for i in 8..40 {
+        cache.get_range(&key, (i * block) as u64, 11).await.unwrap();
+    }
+    // Wait for asynchronous publication before measuring disk hits.
+    drop(cache.refill.slots.acquire(MAX_REFILL_BATCHES).await);
+    let primed = cache.stats().unwrap();
+    for i in 8..40 {
+        cache.get_range(&key, (i * block) as u64, 11).await.unwrap();
+    }
+    let before = cache.stats().unwrap();
+    assert!((before.l2_hits - primed.l2_hits) * block as u64 > settings.cache_l1_bytes as u64);
+    assert_eq!(before.l1_hits, primed.l1_hits);
+    cache
+        .get_with_hint(&key, 8, 19, CacheHint::HotMetadata)
+        .await
+        .unwrap();
+    let after = cache.stats().unwrap();
+    assert_eq!(after.l1_hits, before.l1_hits + 1);
+    assert!(after.managed_memory_bytes <= settings.cache_memory_bytes);
+    assert!(after.peak_disk_bytes <= settings.cache_disk_bytes);
+    cache.close_warm().await.unwrap();
+    drop(cache);
+    let warm = CachingObjectStore::open(&dir, &settings, inner.clone())
+        .await
+        .unwrap();
+    assert_eq!(warm.stats().unwrap().startup_mode, "Unopened");
+    let count = inner.metrics.snapshot().get_requests;
+    warm.get_range(&key, 0, 8).await.unwrap();
+    assert_eq!(warm.stats().unwrap().startup_mode, "Warm");
+    assert_eq!(inner.metrics.snapshot().get_requests, count);
+    assert_eq!(warm.stats().unwrap().l2_hits, 1);
+    warm.close_warm().await.unwrap();
+    drop(warm);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn versioned_simulator_merges_concurrent_misses_and_replaces_cached_ranges() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let inner = Arc::new(crate::SimulatedObjectStore::new(
+        crate::SimulatedObjectStoreConfig {
+            ttfb_ms: 40.0,
+            enable_cache: true,
+            ..Default::default()
+        },
+    ));
+    let settings = CacheSettings {
+        cache_disk_bytes: 32 << 20,
+        cache_l1_bytes: 2 << 20,
+        cache_memory_bytes: 96 << 20,
+        ..Default::default()
+    };
+    let store = Arc::new(
+        CachingObjectStore::open(&dir, &settings, inner.clone())
+            .await
+            .unwrap(),
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("data");
+    let key = p.to_string_lossy().into_owned();
+    std::fs::write(&p, vec![7; settings.cache_block_bytes]).unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    let gate = Arc::new(ManualResetEvent::default());
+    for _ in 0..16 {
+        let (s, k, gate) = (store.clone(), key.clone(), gate.clone());
+        tasks.spawn(async move {
+            gate.wait().await;
+            s.get_range(&k, 17, 9).await.unwrap()
+        });
+    }
+    gate.set();
+    while let Some(b) = tasks.join_next().await {
+        assert_eq!(b.unwrap().as_ref(), &[7; 9]);
+    }
+    assert_eq!(inner.metrics().unwrap().snapshot().get_requests, 1);
+    let replacement = dir.join("replacement");
+    std::fs::write(&replacement, vec![8; settings.cache_block_bytes]).unwrap();
+    std::fs::rename(replacement, &p).unwrap();
+    assert_eq!(
+        store.get_range(&key, 17, 9).await.unwrap().as_ref(),
+        &[8; 9]
+    );
+    assert_eq!(inner.metrics().unwrap().snapshot().get_requests, 2);
+    store.close_warm().await.unwrap();
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+struct ProbeStore {
+    heads: AtomicU64,
+    gets: AtomicU64,
+    version: AtomicU64,
+    length: AtomicU64,
+    authorizations: AtomicU64,
+    denied: AtomicBool,
+    expire_on_head: AtomicBool,
+    head_transport: AtomicBool,
+    head_missing: AtomicBool,
+    versioned: bool,
+}
+
+impl ProbeStore {
+    fn new(versioned: bool) -> Self {
+        Self {
+            heads: 0.into(),
+            gets: 0.into(),
+            version: 1.into(),
+            length: 16.into(),
+            authorizations: 0.into(),
+            denied: AtomicBool::new(false),
+            expire_on_head: AtomicBool::new(false),
+            head_transport: AtomicBool::new(false),
+            head_missing: AtomicBool::new(false),
+            versioned,
+        }
+    }
+}
+
+impl ObjectStore for ProbeStore {
+    fn authorize_read(&self, _: &str) -> exn::Result<(), IoError> {
+        if self.denied.load(Ordering::Relaxed) {
+            exn::bail!(IoError::auth_required("fixture token expired"));
+        }
+        Ok(())
+    }
+
+    fn authorized_cache_namespace(&self, key: &str) -> exn::Result<Option<String>, IoError> {
+        self.authorizations.fetch_add(1, Ordering::Relaxed);
+        self.authorize_read(key)?;
+        Ok(Some("fixture-grant".to_owned()))
+    }
+
+    fn cache_namespace(&self, _: &str) -> Option<String> {
+        panic!("cache keys must use the namespace returned by authorization")
+    }
+
+    fn version_lease_ttl(&self, _: &str) -> Option<Duration> {
+        Some(Duration::from_secs(10))
+    }
+
+    fn version<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, exn::Result<Option<(u64, u64)>, IoError>> {
+        Box::pin(async move {
+            let meta = self.file_metadata(key).await?;
+            Ok(meta.version.map(|version| (meta.length, version)))
+        })
+    }
+
+    fn file_len<'a>(&'a self, key: &'a str) -> BoxFuture<'a, exn::Result<u64, IoError>> {
+        Box::pin(async move { self.file_metadata(key).await.map(|meta| meta.length) })
+    }
+
+    fn file_metadata<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, exn::Result<ObjectReadMetadata, IoError>> {
+        Box::pin(async move {
+            self.heads.fetch_add(1, Ordering::Relaxed);
+            if self.expire_on_head.load(Ordering::Relaxed) {
+                self.denied.store(true, Ordering::Relaxed);
+            }
+            if self.head_transport.load(Ordering::Relaxed) {
+                exn::bail!(IoError::transport("origin HEAD unavailable"));
+            }
+            if self.head_missing.load(Ordering::Relaxed) {
+                exn::bail!(IoError::table_not_found(key));
+            }
+            Ok(ObjectReadMetadata {
+                length: self.length.load(Ordering::Relaxed),
+                version: self.versioned.then(|| self.version.load(Ordering::Relaxed)),
+            })
+        })
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        _: &'a str,
+        _: u64,
+        len: usize,
+    ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
+        Box::pin(async move {
+            self.gets.fetch_add(1, Ordering::Relaxed);
+            Ok(Bytes::from(vec![
+                self.version.load(Ordering::Relaxed) as u8;
+                len
+            ]))
+        })
+    }
+}
+
+fn test_cache_settings() -> CacheSettings {
+    CacheSettings {
+        cache_disk_bytes: 32 << 20,
+        cache_l1_bytes: 2 << 20,
+        cache_memory_bytes: 96 << 20,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn warm_cache_bypasses_busy_origin_and_missing_blocks_obey_host_admission() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let io = Arc::new(crate::IoGlobalContext::default().with_io_concurrency(1));
+    host.set_extension(io.clone());
+    let _host = host.enter();
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let inner = Arc::new(ProbeStore::new(true));
+    let cache = CachingObjectStore::open(&dir, &test_cache_settings(), inner.clone())
+        .await
+        .unwrap();
+    let hot = "s3://fixture/hot";
+    let cold = "s3://fixture/cold";
+    let warm = cache
+        .get_with_hint(hot, 0, 1, CacheHint::HotMetadata)
+        .await
+        .unwrap();
+    cache.file_len(cold).await.unwrap();
+    let gets = inner.gets.load(Ordering::Relaxed);
+    {
+        let _slot = io.io_semaphore.try_acquire(1).unwrap();
+        let _deadline = goose_vector::QueryDeadline::after_ms(Some(100)).enter();
+        assert_eq!(
+            cache
+                .get_with_hint(hot, 0, 1, CacheHint::HotMetadata)
+                .await
+                .unwrap(),
+            warm
+        );
+        assert_eq!(
+            cache
+                .get_with_hint(cold, 0, 1, CacheHint::HotMetadata)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Cancelled
+        );
+        assert_eq!(inner.gets.load(Ordering::Relaxed), gets);
+    }
+    assert_eq!(
+        cache
+            .get_with_hint(cold, 0, 1, CacheHint::HotMetadata)
+            .await
+            .unwrap(),
+        warm
+    );
+    assert_eq!(inner.gets.load(Ordering::Relaxed), gets + 1);
+    cache.close_warm().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn version_lease_overflow_evicts_exactly_the_oldest_half() {
+    let base = Instant::now();
+    let key = |i: u64| LeaseKey {
+        location: format!("s3://fixture/{i}"),
+        identity: [0; 32],
+    };
+    // Six leases share the oldest timestamp, so ties decide most of the evicted half.
+    let mut entries: HashMap<_, _> = (0..10u64)
+        .map(|i| {
+            let lease = VersionLease {
+                published: base + Duration::from_nanos(i.saturating_sub(5)),
+                ttl: Duration::from_secs(60),
+                metadata: ObjectReadMetadata {
+                    length: 1,
+                    version: Some(1),
+                },
+            };
+            (key(i), lease)
+        })
+        .collect();
+    evict_oldest_half(&mut entries);
+    assert_eq!(entries.len(), 5);
+    assert!((6..10).all(|i| entries.contains_key(&key(i))));
+    assert_eq!((0..6).filter(|&i| entries.contains_key(&key(i))).count(), 1);
+}
+
+#[tokio::test]
+async fn cache_version_leases_share_heads_but_check_auth_and_invalidation() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let inner = Arc::new(ProbeStore::new(true));
+    let store = CachingObjectStore::open(&dir, &test_cache_settings(), inner.clone())
+        .await
+        .unwrap();
+    let key = "s3://fixture/path/item";
+    assert_eq!(store.file_len(key).await.unwrap(), 16);
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 1);
+    assert!(!dir.exists());
+    let view = store.with_inner(inner.clone());
+    for _ in 0..4 {
+        assert_eq!(
+            view.get_with_hint(key, 0, 1, CacheHint::HotMetadata)
+                .await
+                .unwrap()[0],
+            1
+        );
+    }
+    // One origin HEAD to establish the lease and one uncached post-fill check.
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 2);
+    assert_eq!(inner.gets.load(Ordering::Relaxed), 1);
+    assert!(dir.join("metadata.cache").exists());
+    assert!(!dir.join("blocks.cache").exists());
+    inner.denied.store(true, Ordering::Relaxed);
+    assert_eq!(
+        view.file_len(key).await.unwrap_err().code,
+        ErrorCode::AuthRequired
+    );
+    assert_eq!(
+        view.get_with_hint(key, 0, 1, CacheHint::HotMetadata)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::AuthRequired
+    );
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 2);
+    inner.denied.store(false, Ordering::Relaxed);
+    let unrelated = "s3://fixture/pathology/item";
+    view.file_len(unrelated).await.unwrap();
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 3);
+    inner.version.store(2, Ordering::Relaxed);
+    store.invalidate_version_prefix("s3://fixture/path/");
+    view.file_len(unrelated).await.unwrap();
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        view.get_with_hint(key, 0, 1, CacheHint::HotMetadata)
+            .await
+            .unwrap()[0],
+        2
+    );
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 5);
+    store.invalidate_version(key);
+    view.file_len(key).await.unwrap();
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 6);
+    store.close_warm().await.unwrap();
+    drop(view);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cache_refreshes_lease_once_when_a_range_extends_past_the_old_length() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let inner = Arc::new(ProbeStore::new(true));
+    let cache = CachingObjectStore::open(&dir, &test_cache_settings(), inner.clone())
+        .await
+        .unwrap();
+    let key = "s3://fixture/growing";
+    assert_eq!(cache.file_len(key).await.unwrap(), 16);
+    inner.length.store(32, Ordering::Relaxed);
+    inner.version.store(2, Ordering::Relaxed);
+    assert_eq!(
+        cache
+            .get_with_hint(key, 18, 2, CacheHint::HotMetadata)
+            .await
+            .unwrap()
+            .as_ref(),
+        &[2, 2]
+    );
+    assert_eq!(cache.file_len(key).await.unwrap(), 32);
+    // Initial HEAD, refreshed HEAD, and a fresh post-fill HEAD.
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 3);
+    assert_eq!(inner.gets.load(Ordering::Relaxed), 1);
+
+    inner.length.store(64, Ordering::Relaxed);
+    inner.head_transport.store(true, Ordering::Relaxed);
+    assert_eq!(cache.get_range(key, 48, 1).await.unwrap().as_ref(), &[2]);
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 4);
+    assert_eq!(inner.gets.load(Ordering::Relaxed), 2);
+
+    inner.head_transport.store(false, Ordering::Relaxed);
+    cache.file_len(key).await.unwrap();
+    inner.head_missing.store(true, Ordering::Relaxed);
+    let err = cache.get_range(key, 80, 1).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::TableNotFound);
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 6);
+    assert_eq!(inner.gets.load(Ordering::Relaxed), 2);
+    cache.close_warm().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cache_reads_same_length_goose_generations_without_reusing_a_lease() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let inner = Arc::new(ProbeStore::new(true));
+    let cache = CachingObjectStore::open(&dir, &test_cache_settings(), inner.clone())
+        .await
+        .unwrap();
+    let key = "s3://fixture/db.GooSE?tag=fixture";
+    for version in [1, 2] {
+        inner.version.store(version, Ordering::Relaxed);
+        assert_eq!(
+            cache
+                .get_with_hint(key, 0, 1, CacheHint::HotMetadata)
+                .await
+                .unwrap()[0],
+            version as u8
+        );
+    }
+    // A fresh probe and a post-fill probe for the first generation. The second read
+    // finds the first generation's block, and its confirming probe sends it to the origin.
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 3);
+    assert_eq!(inner.gets.load(Ordering::Relaxed), 2);
+    cache.close_warm().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cached_goose_reads_probe_the_origin_once_after_the_first_read() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let inner = Arc::new(ProbeStore::new(true));
+    inner.length.store(1 << 20, Ordering::Relaxed);
+    let cache = CachingObjectStore::open(&dir, &test_cache_settings(), inner.clone())
+        .await
+        .unwrap();
+    let key = "s3://fixture/table/data/00000-0-fixture.goose";
+    let read = |offset: u64| {
+        let cache = &cache;
+        async move {
+            cache
+                .get_with_hint(key, offset, 4, CacheHint::HotMetadata)
+                .await
+                .unwrap()
+        }
+    };
+    let counts = || {
+        (
+            inner.heads.load(Ordering::Relaxed),
+            inner.gets.load(Ordering::Relaxed),
+        )
+    };
+    // The first read has no prior observation: a probe on each side of the fill.
+    assert_eq!(read(0).await.as_ref(), &[1; 4]);
+    assert_eq!(counts(), (2, 1));
+    // A cached block needs one confirming probe and no range read.
+    assert_eq!(read(0).await.as_ref(), &[1; 4]);
+    assert_eq!(counts(), (3, 1));
+    // A missing block needs one range read and one probe after it.
+    assert_eq!(read(512 << 10).await.as_ref(), &[1; 4]);
+    assert_eq!(counts(), (4, 2));
+    // A changed object is read from the origin, and its new version is cached next time.
+    inner.version.store(2, Ordering::Relaxed);
+    assert_eq!(read(0).await.as_ref(), &[2; 4]);
+    assert_eq!(counts(), (5, 3));
+    assert_eq!(read(0).await.as_ref(), &[2; 4]);
+    assert_eq!(counts(), (6, 4));
+    assert_eq!(read(0).await.as_ref(), &[2; 4]);
+    assert_eq!(counts(), (7, 4));
+    cache.close_warm().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cache_keeps_one_authorized_namespace_for_all_blocks_of_a_read() {
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let inner = Arc::new(ProbeStore::new(true));
+    inner.length.store(1 << 20, Ordering::Relaxed);
+    inner.expire_on_head.store(true, Ordering::Relaxed);
+    let cache = CachingObjectStore::open(&dir, &test_cache_settings(), inner.clone())
+        .await
+        .unwrap();
+    let key = "s3://fixture/namespace";
+    let range = cache
+        .get_with_hint(key, 0, 256 << 10, CacheHint::HotMetadata)
+        .await
+        .unwrap();
+    assert_eq!(range.len(), 256 << 10);
+    assert!(range.iter().all(|&byte| byte == 1));
+    assert_eq!(inner.authorizations.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        cache
+            .get_with_hint(key, 0, 1, CacheHint::HotMetadata)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::AuthRequired
+    );
+    assert_eq!(inner.authorizations.load(Ordering::Relaxed), 2);
+    assert_eq!(inner.heads.load(Ordering::Relaxed), 2);
+
+    let anonymous = CachingObjectStore::lease_key(key, None);
+    let explicit = CachingObjectStore::lease_key(key, Some(""));
+    assert_ne!(anonymous.identity, explicit.identity);
+    cache.close_warm().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cache_unversioned_and_transport_head_reads_leave_tiers_unopened() {
+    for versioned in [true, false] {
+        let dir = std::env::temp_dir().join(crate::new_run_id());
+        let inner = Arc::new(ProbeStore::new(versioned));
+        inner.head_transport.store(versioned, Ordering::Relaxed);
+        let store = CachingObjectStore::open(&dir, &test_cache_settings(), inner.clone())
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                store.get_range("fixture", 0, 2).await.unwrap().as_ref(),
+                &[1, 1]
+            );
+        }
+        assert_eq!(inner.heads.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.gets.load(Ordering::Relaxed), 2);
+        let stats = store.stats().unwrap();
+        assert_eq!(stats.peak_disk_bytes, 0);
+        assert_eq!(stats.startup_mode, "Unopened");
+        store.close_warm().await.unwrap();
+        assert!(!dir.exists());
+    }
+}
+
+#[tokio::test]
+async fn opendal_mutations_invalidate_the_installed_cache_lease() {
+    let context = goose_ir::GlobalContext::isolated().build();
+    let _global = context.enter();
+    let dir = std::env::temp_dir().join(crate::new_run_id());
+    let cache_dir = dir.join("cache");
+    let target = dir.join("mutable-object");
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = target.to_str().unwrap();
+    let probe = Arc::new(ProbeStore::new(true));
+    let cache = Arc::new(
+        CachingObjectStore::open(&cache_dir, &test_cache_settings(), probe.clone())
+            .await
+            .unwrap(),
+    );
+    install_process_cache(cache.clone()).unwrap();
+    let writer = crate::OpenDalObjectStore::new();
+    cache.file_len(key).await.unwrap();
+    cache.file_len(key).await.unwrap();
+    assert_eq!(probe.heads.load(Ordering::Relaxed), 1);
+    writer
+        .write_all(key, Bytes::from_static(b"new"))
+        .await
+        .unwrap();
+    cache.file_len(key).await.unwrap();
+    assert_eq!(probe.heads.load(Ordering::Relaxed), 2);
+    writer.delete_object(key).await.unwrap();
+    cache.file_len(key).await.unwrap();
+    assert_eq!(probe.heads.load(Ordering::Relaxed), 3);
+    crate::caching::close_process_cache().await.unwrap();
+    assert!(!cache_dir.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn impossible_budgets() {
+    assert!(
+        CacheSettings {
+            cache_disk_bytes: 4096,
+            ..Default::default()
+        }
+        .configs()
+        .is_err()
+    );
+    assert!(
+        CacheSettings {
+            cache_memory_bytes: 4096,
+            ..Default::default()
+        }
+        .configs()
+        .is_err()
+    );
+}
+
+#[test]
+fn transient_cache_error_classification() {
+    assert!(is_transient_cache_error(CacheErrorKind::Overloaded));
+    assert!(is_transient_cache_error(CacheErrorKind::Busy));
+    assert!(is_transient_cache_error(CacheErrorKind::ResourceExhausted));
+    assert!(!is_transient_cache_error(CacheErrorKind::CorruptData));
+    assert!(!is_transient_cache_error(CacheErrorKind::Io));
+    assert!(!is_transient_cache_error(CacheErrorKind::InvalidInput));
+    assert!(!is_transient_cache_error(CacheErrorKind::Unavailable));
+}
+
+#[tokio::test]
+async fn local_file_store_records_io_wait_ns_for_range_and_pinned_reads() {
+    let dir = std::env::temp_dir().join(format!("goose_local_io_wait_{}", crate::new_run_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("data.bin");
+    std::fs::write(&file, vec![42u8; 64 * 1024]).unwrap();
+    let key = file.to_str().unwrap();
+    let store = LocalFileStore::default();
+    let metrics = store.metrics().unwrap();
+
+    let chunk = store.get_range(key, 0, 4096).await.unwrap();
+    assert_eq!(chunk.len(), 4096);
+    let snap = metrics.snapshot();
+    assert_eq!(snap.get_requests, 1);
+    assert_eq!(snap.bytes_transferred, 4096);
+    assert!(snap.io_wait_ns > 0, "get_range must record io_wait_ns");
+
+    metrics.reset();
+    let meta = store.file_metadata(key).await.unwrap();
+    let ranges = [ByteRange::new(0, 4096), ByteRange::new(16384, 4096)];
+    let chunks = store
+        .get_ranges_pinned_with_hint(
+            key,
+            &ranges,
+            CoalesceOptions::default(),
+            CacheHint::ScanColumn,
+            meta,
+        )
+        .await
+        .unwrap();
+    assert_eq!(chunks.len(), 2);
+    let snap = metrics.snapshot();
+    assert!(snap.get_requests >= 1);
+    assert!(snap.bytes_transferred >= 8192);
+    assert!(
+        snap.io_wait_ns > 0,
+        "get_ranges_pinned_with_hint must record io_wait_ns"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

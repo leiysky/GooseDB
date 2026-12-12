@@ -246,6 +246,7 @@ const HOST_BOUNDARIES: &[&str] = &[
 
 const NON_BLOCKING_SCAN_CURSORS: &[&str] = &[
     "crates/goose-io/src/goose_db/scan/cursor.rs",
+    "crates/goose-io/src/goose_db/scan/cursor/aggregate.rs",
     "crates/goose-io/src/parquet_reader/cursor.rs",
     "crates/goose-io/src/range_source.rs",
 ];
@@ -1126,7 +1127,7 @@ mod tests {
                 LIB,
                 "crates/goose-io/src/lib.rs",
                 "crates/goose-cli/src/main.rs",
-                "crates/goose-bench/src/bin/ssb.rs",
+                "crates/goose-bench/src/bin/ssb/main.rs",
             ] {
                 assert!(check_source(path, source).is_err(), "{path}: {source}");
             }
@@ -1215,7 +1216,7 @@ mod tests {
             for path in [
                 LIB,
                 "crates/goose-io/src/object_store.rs",
-                "crates/goose-control/src/http_jobs.rs",
+                "crates/goose-control/src/http_server/jobs.rs",
                 "crates/goose-cli/src/main.rs",
             ] {
                 assert!(check_source(path, source).is_err(), "{path}: {source}");
@@ -1231,7 +1232,7 @@ mod tests {
                 LIB,
                 "crates/goose-io/src/object_store.rs",
                 "crates/goose-dataframe/src/database.rs",
-                "crates/goose-control/src/http_jobs.rs",
+                "crates/goose-control/src/http_server/jobs.rs",
             ] {
                 assert!(check_source(path, source).is_err(), "{path}: {source}");
             }
@@ -1248,10 +1249,12 @@ mod tests {
             "fn f(t: &PrefetchMorselTicket) { let _ = t.try_get_chunks(); }",
             "fn f(t: &PrefetchMorselTicket) { let _ = t.get_chunks(); }",
         ] {
-            assert!(
-                check_source("crates/goose-io/src/parquet_reader/cursor.rs", source).is_err(),
-                "{source}"
-            );
+            for path in NON_BLOCKING_SCAN_CURSORS {
+                assert!(
+                    check_source(path, source).is_err(),
+                    "{path} accepts {source}"
+                );
+            }
         }
     }
 }

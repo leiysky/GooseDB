@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "../../../goose-io/tests/it/common/format_bcol.rs"]
+#[path = "../../../goose-io/tests/it/format_spi/bcol.rs"]
 mod bcol;
 
 use std::collections::BTreeMap;
