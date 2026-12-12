@@ -625,7 +625,18 @@ pub fn discover_hive_partitions(
         let root_opt = file.scan_root.as_deref().or(fallback_root.as_deref());
         let rel_dirs = extract_relative_dir_segments(&file.uri, root_opt);
         let mut map = HashMap::new();
+        let remote = is_remote_uri(&file.uri);
         for seg in rel_dirs {
+            // A listed object key already contains Hive escapes. Undo the URI
+            // encoding on each segment before interpreting the key and value.
+            // Keep the original file URI intact for reads and pruning.
+            let decoded;
+            let seg = if remote && seg.contains('%') {
+                decoded = crate::percent::decode_lossy(seg);
+                decoded.as_str()
+            } else {
+                seg
+            };
             let Some((raw_k, raw_v)) = seg.split_once('=') else {
                 continue;
             };
@@ -911,6 +922,41 @@ mod tests {
         assert_eq!(spec.fields[2].data_type, DataType::Int64);
         assert_eq!(spec.per_file_values[0][2], ScalarValue::Int64(1));
         assert_eq!(spec.per_file_values[1][2], ScalarValue::Int64(2));
+    }
+
+    #[test]
+    fn hive_components_decode_once_after_removing_remote_uri_escapes() {
+        for (part, expected) in [
+            ("a%2Fb%3Dc+", Some("a/b=c+")),
+            ("%2520", Some("%20")),
+            ("100%25", Some("100%")),
+            ("broken%2", Some("broken%2")),
+            ("%5F_HIVE_DEFAULT_PARTITION__", Some(HIVE_DEFAULT_PARTITION)),
+            (HIVE_DEFAULT_PARTITION, None),
+        ] {
+            let local = format!("city%20name={part}/part.parquet");
+            let files = [
+                ExpandedFile {
+                    uri: format!("root/{local}"),
+                    scan_root: Some("root".into()),
+                },
+                ExpandedFile {
+                    uri: crate::opendal_store::child_uri("s3://b/root", &local),
+                    scan_root: Some("s3://b/root".into()),
+                },
+            ];
+            let spec = discover_hive_partitions(&files, &Schema::new(vec![]));
+            assert_eq!(spec.fields.len(), 1);
+            assert_eq!(spec.fields[0].name, "city name");
+            let value = expected.map_or(ScalarValue::Null(DataType::Utf8), |s| {
+                ScalarValue::Utf8(s.into())
+            });
+            assert_eq!(
+                spec.per_file_values,
+                vec![vec![value.clone()], vec![value]],
+                "{part}"
+            );
+        }
     }
 
     #[test]

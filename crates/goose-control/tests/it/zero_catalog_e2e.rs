@@ -76,7 +76,6 @@ fn encode_events_parquet(ids: &[i64], amounts: &[i64]) -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "known bug: remote listing preserves Hive partition escapes"]
 async fn remote_hive_partition_value() {
     let objects = HashMap::from([(
         "cities/city=New%20York/part.parquet".into(),

@@ -20,6 +20,7 @@ mod format_spi;
 mod goose_format_edge_cases;
 mod iceberg_compaction;
 mod iceberg_interop;
+mod iceberg_rest;
 // This suite drives the simulated object store, which only `test-utils` builds export.
 #[cfg(feature = "test-utils")]
 mod object_store_io;
