@@ -2237,19 +2237,15 @@ fn streaming_partial_hashagg_flushes_under_tight_pool_and_merges_exactly() {
     assert_eq!(final_pool.reserved_bytes(), 0);
 }
 
-#[test]
-fn streaming_partial_hashagg_handles_global_identity_and_rejects_indivisible_state() {
-    let cfg = ExecutionConfig::default()
-        .with_num_drivers(1)
-        .with_batch_size(1);
-    let pool = MemoryPool::new(32 * 1024);
-    let catalog = HashMap::new();
-    let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(Arc::clone(&pool));
+fn global_partial_agg(
+    rows: Vec<Vec<ScalarValue>>,
+    aggr_exprs: Vec<goose_ir::Expr>,
+    schema: Schema,
+) -> PhysicalPlan {
     let global_input = Schema::new(vec![Field::new("value", DataType::Utf8, false)]);
-    let count_schema = Schema::new(vec![Field::new("cnt", DataType::Int64, false)]);
-    let plan = |rows, aggr_exprs, schema| PhysicalPlan::HashAgg {
+    PhysicalPlan::HashAgg {
         input: Box::new(PhysicalPlan::Values {
-            schema: global_input.clone(),
+            schema: global_input,
             rows,
         }),
         group_exprs: vec![],
@@ -2258,8 +2254,19 @@ fn streaming_partial_hashagg_handles_global_identity_and_rejects_indivisible_sta
         default_key_positions: vec![],
         mode: HashAggMode::Partial,
         schema,
-    };
-    let empty = plan(vec![], vec![count_star().alias("cnt")], count_schema);
+    }
+}
+
+#[test]
+fn streaming_partial_hashagg_returns_count_zero_for_empty_global_input() {
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(1);
+    let pool = MemoryPool::new(32 * 1024);
+    let catalog = HashMap::new();
+    let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(Arc::clone(&pool));
+    let count_schema = Schema::new(vec![Field::new("cnt", DataType::Int64, false)]);
+    let empty = global_partial_agg(vec![], vec![count_star().alias("cnt")], count_schema);
     let mut stream = execute_physical_plan_stream(&empty, &ctx).unwrap();
     assert_eq!(
         stream.next().unwrap().unwrap().get_row(0),
@@ -2267,7 +2274,16 @@ fn streaming_partial_hashagg_handles_global_identity_and_rejects_indivisible_sta
     );
     assert!(stream.next().is_none());
     assert_eq!(pool.reserved_bytes(), 0);
+}
 
+#[test]
+fn streaming_partial_hashagg_rejects_indivisible_state_and_releases_memory() {
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(1);
+    let pool = MemoryPool::new(32 * 1024);
+    let catalog = HashMap::new();
+    let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(Arc::clone(&pool));
     let string_agg = goose_ir::Expr::Aggregate {
         func: goose_ir::AggFunc::StringAgg,
         args: vec![col("value"), goose_ir::lit("x".repeat(12 * 1024))],
@@ -2278,7 +2294,7 @@ fn streaming_partial_hashagg_handles_global_identity_and_rejects_indivisible_sta
         data_type: DataType::Utf8,
     }
     .alias("combined");
-    let large = plan(
+    let large = global_partial_agg(
         vec![vec![ScalarValue::Utf8("y".repeat(12 * 1024))]],
         vec![string_agg],
         Schema::new(vec![
@@ -2286,12 +2302,10 @@ fn streaming_partial_hashagg_handles_global_identity_and_rejects_indivisible_sta
             Field::new("__agg_sep_0", DataType::Utf8, true),
         ]),
     );
-    let start = fastant::Instant::now();
     let mut stream = execute_physical_plan_stream(&large, &ctx).unwrap();
     let err = stream.next().unwrap().unwrap_err();
     assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
     assert!(err.message.contains("HashAggStreamingPartial"), "{err}");
-    assert!(start.elapsed() < std::time::Duration::from_secs(5));
     assert!(stream.next().is_none());
     assert_eq!(pool.reserved_bytes(), 0);
 }

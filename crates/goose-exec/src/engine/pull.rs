@@ -61,6 +61,8 @@ type ChargedBatch = (RowVector, MemoryReservation);
 type PullItem = exn::Result<ChargedBatch, ExecError>;
 
 struct PullSlotState {
+    #[cfg(test)]
+    before_wait: Option<mpsc::Sender<()>>,
     available: bool,
     closed: Option<ExecError>,
 }
@@ -74,6 +76,8 @@ impl PullSlot {
     fn new() -> Self {
         Self {
             state: Mutex::new(PullSlotState {
+                #[cfg(test)]
+                before_wait: None,
                 available: true,
                 closed: None,
             }),
@@ -335,6 +339,10 @@ impl PhysicalPullSink {
         while !state.available && state.closed.is_none() {
             let _wait =
                 goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Wait("downstream"));
+            #[cfg(test)]
+            if let Some(ready) = state.before_wait.take() {
+                ready.send(()).unwrap();
+            }
             self.slot.cvar.wait(&mut state);
         }
         if let Some(error) = &state.closed {
@@ -839,13 +847,20 @@ mod tests {
             slot: Arc::clone(&slot),
         };
         // The consumer has not taken the previous batch yet.
-        slot.state.lock().available = false;
+        let (ready, waiting) = mpsc::channel();
+        {
+            let mut state = slot.state.lock();
+            state.available = false;
+            state.before_wait = Some(ready);
+        }
         let (done_tx, done_rx) = mpsc::channel();
         let producer = std::thread::spawn(move || {
             let outcome = sink.acquire_slot().map(drop);
             done_tx.send(outcome.map_err(|e| e.code)).unwrap();
         });
-        assert!(done_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        // The producer signals under the slot lock. Cancellation acquires it after wait
+        // parks the producer, so this exercises the wakeup even on a busy runner.
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
         let handle = StreamCancelHandle {
             cancelled,
             slot: Some(slot),

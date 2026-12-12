@@ -1794,11 +1794,21 @@ mod tests {
                 tx.send(result.is_err()).unwrap();
             })
         };
-        // The caller must keep waiting while the claimed driver is still running.
-        while !task.completion.lock().abandoned {
+        // Observe the scope parked on its condition variable, with only our claim left.
+        let deadline = fastant::Instant::now() + Duration::from_secs(5);
+        while !task.done_cv.notify_one() {
+            assert!(
+                fastant::Instant::now() < deadline,
+                "scope never waited for its claim"
+            );
             std::thread::yield_now();
         }
-        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        {
+            let completion = task.completion.lock();
+            assert!(completion.abandoned);
+            assert_eq!((completion.remaining, completion.in_flight), (1, 1));
+        }
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert!(state.queue.lock().ready.is_empty());
         // The in-flight claim asks to continue, but an abandoned scope retires it.
         run_claim(&state, &task, 0, false);
