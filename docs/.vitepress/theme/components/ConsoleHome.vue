@@ -15,6 +15,22 @@ const props = withDefaults(
 
 const isZh = computed(() => props.lang === 'zh')
 
+const installModes = [
+  { id: 'pypi', label: 'PyPI', cmd: 'pip install pygoose' },
+  { id: 'cargo', label: 'Source', cmd: 'cargo build --locked --release -p goose-cli' },
+] as const
+const activeInstall = ref(0)
+const installStatus = ref('')
+async function copyInstall() {
+  const mode = activeInstall.value
+  try {
+    await navigator.clipboard.writeText(installModes[mode].cmd)
+    if (activeInstall.value === mode) installStatus.value = isZh.value ? '已复制' : 'Copied'
+  } catch {
+    if (activeInstall.value === mode) installStatus.value = isZh.value ? '请手动复制' : 'Copy manually'
+  }
+}
+
 const examples = computed(() => [
   {
     label: 'CLI',
@@ -55,6 +71,13 @@ goose app.goose "SELECT COUNT(*) FROM daily_events"`,
 use work
 mount work goose "./app.goose"
 mount raw  directory "./events" { read_only = true }`,
+  },
+  {
+    label: 'Cluster',
+    language: 'Shell',
+    code: `# From the repository root, start a local cluster
+# Open the Web Console at http://127.0.0.1:8080
+docker compose -f deploy/compose.yaml up --build`,
   },
 ])
 
@@ -225,76 +248,138 @@ async function copyRepro() {
 
 <template>
   <div class="console-home">
-    <!-- 1. Minimal positioning hero + compact runnable snippet -->
-    <div class="home-intro">
-      <section class="home-hero" aria-labelledby="home-heading">
-        <div class="home-badges">
-          <span class="pill accent">{{ isZh ? '开源分析型 SQL 引擎' : 'Open-source SQL engine' }}</span>
-          <span class="pill">Rust · Apache-2.0 · v0.1</span>
+    <!-- 1. Full-bleed engineering-grid hero + large GooseDB blueprint focal point -->
+    <section class="hero-stage" aria-labelledby="home-heading">
+      <div class="hero-grid-mask bg-engineering-grid" aria-hidden="true" />
+      <div class="hero-inner">
+        <div class="home-hero">
+          <div class="hero-kicker font-tech-label">
+            <span class="kicker-led" aria-hidden="true" />
+            <span>{{ isZh ? 'GEESELABS // 开源分析型 SQL 引擎' : 'GEESELABS // OPEN-SOURCE ANALYTICAL SQL' }}</span>
+          </div>
+          <h1 id="home-heading" class="hero-headline font-display">
+            Goose<span>DB</span>
+          </h1>
+          <p class="home-lead">
+            {{
+              isZh
+                ? '用 SQL 直接查询 Parquet、Iceberg、CSV、JSONL 和 .goose 文件。嵌入应用、运行命令或部署集群，都用同一个 Rust 引擎。'
+                : 'Query Parquet, Iceberg, CSV, JSONL, and .goose files in place. Run the same Rust SQL engine in your app, from the command line, or across a cluster.'
+            }}
+          </p>
+          <div class="home-actions">
+            <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')" class="btn-goosedb-primary">
+              {{ isZh ? '快速上手' : 'Get Started' }} <span aria-hidden="true">→</span>
+            </a>
+            <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')" class="btn hero-benchmark">
+              {{ isZh ? 'SF100 基准测试' : 'SF100 Benchmarks' }}
+            </a>
+            <a href="https://github.com/leiysky/GooseDB" class="btn" target="_blank" rel="noopener noreferrer">
+              GitHub <span aria-hidden="true">↗</span>
+            </a>
+          </div>
+
+          <div class="hero-cli-bar" role="region" :aria-label="isZh ? '安装命令' : 'Install command'">
+            <div class="cli-modes" role="group" :aria-label="isZh ? '安装方式' : 'Install method'">
+              <button
+                v-for="(m, idx) in installModes" :key="m.id" type="button"
+                class="cli-mode-btn" :class="{ active: activeInstall === idx }" :aria-pressed="activeInstall === idx"
+                @click="activeInstall = idx; installStatus = ''"
+              >{{ isZh && m.id === 'cargo' ? '源码' : m.label }}</button>
+            </div>
+            <div class="cli-cmd-wrap">
+              <span class="cli-prompt" aria-hidden="true">$</span>
+              <code class="cli-cmd">{{ installModes[activeInstall].cmd }}</code>
+              <button type="button" class="cli-copy-btn" aria-live="polite" @click="copyInstall">
+                {{ installStatus || (isZh ? '复制' : 'Copy') }}
+              </button>
+            </div>
+          </div>
         </div>
-        <h1 id="home-heading">GooseDB</h1>
-        <p class="home-lead">
+
+        <div class="hero-focal" aria-hidden="true">
+            <div class="blueprint-canvas">
+              <svg class="blueprint-svg" viewBox="0 0 520 340" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <circle cx="260" cy="164" r="126" class="bp-ring-outer" />
+                <circle cx="260" cy="164" r="94" class="bp-ring-inner" />
+                <line x1="260" y1="18" x2="260" y2="310" class="bp-axis" />
+                <line x1="24" y1="164" x2="496" y2="164" class="bp-axis" />
+                <path d="M18 26 V18 H26 M494 18 H502 V26 M18 302 V310 H26 M494 310 H502 V302" class="bp-reticle" />
+                <path d="M118 72 H158 L182 136 H196 M118 196 H164 L184 174 H196 M118 256 H158 L182 192 H196 M324 142 H346 L368 88 H398" class="bp-trace" />
+                <path d="M118 132 H164 L184 154 H196 M324 164 H398 M324 186 H346 L368 240 H398" class="bp-trace-active" />
+                <circle cx="118" cy="132" r="3" class="bp-dot-accent" />
+                <circle cx="196" cy="154" r="3" class="bp-dot-accent" />
+                <circle cx="324" cy="164" r="3" class="bp-dot-accent" />
+                <circle cx="398" cy="164" r="3.5" class="bp-dot-accent" />
+                <circle cx="398" cy="240" r="3.5" class="bp-dot-accent" />
+                <rect x="20" y="54" width="98" height="36" rx="5" class="bp-box" />
+                <text x="30" y="70" class="bp-tag">PARQUET</text><text x="30" y="83" class="bp-sub">Row-group prune</text>
+                <rect x="20" y="114" width="98" height="36" rx="5" class="bp-box bp-box-active" />
+                <text x="30" y="130" class="bp-tag bp-tag-accent">ICEBERG</text><text x="30" y="143" class="bp-sub">Snapshot scan</text>
+                <rect x="20" y="178" width="98" height="36" rx="5" class="bp-box" />
+                <text x="30" y="194" class="bp-tag">CSV/JSONL</text><text x="30" y="207" class="bp-sub">Streaming parse</text>
+                <rect x="20" y="238" width="98" height="36" rx="5" class="bp-box" />
+                <text x="30" y="254" class="bp-tag">.GOOSE</text><text x="30" y="267" class="bp-sub">File scan</text>
+                <rect x="196" y="100" width="128" height="128" rx="12" class="bp-core-chamber" />
+                <path d="M196 116 V100 H212 M308 100 H324 V116 M196 212 V228 H212 M308 228 H324 V212" class="bp-core-corners" />
+                <text x="260" y="216" text-anchor="middle" class="bp-core-caption">GooseDB</text>
+                <rect x="398" y="66" width="104" height="44" rx="5" class="bp-box" />
+                <text x="408" y="84" class="bp-tag">CLI</text><text x="408" y="99" class="bp-sub">goose sql</text>
+                <rect x="398" y="142" width="104" height="44" rx="5" class="bp-box bp-box-active" />
+                <text x="408" y="160" class="bp-tag bp-tag-accent">EMBEDDED</text><text x="408" y="175" class="bp-sub">pygoose</text>
+                <rect x="398" y="218" width="104" height="44" rx="5" class="bp-box bp-box-active" />
+                <text x="408" y="236" class="bp-tag bp-tag-accent">CLUSTER</text><text x="408" y="251" class="bp-sub">Workers</text>
+              </svg>
+              <div class="bp-core-mark">
+                <img :src="withBase('/goose-logo-dark.svg')" class="dark-only" width="74" height="74" alt="" />
+                <img :src="withBase('/goose-logo.svg')" class="light-only" width="74" height="74" alt="" />
+              </div>
+            </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Interactive Quickstart Workbench -->
+    <section class="home-section workbench-grid" aria-labelledby="examples-heading">
+      <div class="workbench-intro">
+        <span class="section-kicker font-tech-label">{{ isZh ? '// 快速上手' : '// QUICKSTART' }}</span>
+        <h2 id="examples-heading">{{ isZh ? '运行第一条查询' : 'Run your first query' }}</h2>
+        <p class="section-desc">
           {{
             isZh
-              ? '数据放在哪里，就在哪里查——Parquet、Iceberg、CSV 与 JSON 都行；可嵌进程序、命令行运行，也可以扩展成无状态集群。'
-              : 'Query Parquet, Iceberg, CSV, and JSON files where they live — embedded in your app, from the command line, or across a stateless cluster.'
+              ? '用命令行或 Python 查询内置示例数据，无需下载数据集或启动服务。'
+              : 'Use the built-in sample data to try SQL from the CLI or Python. You can run it locally without starting a server.'
           }}
         </p>
-        <div class="home-actions">
-          <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')" class="btn btn-run">
-            {{ isZh ? '快速上手' : 'Quickstart' }} <span aria-hidden="true">→</span>
-          </a>
-          <a :href="withBase(isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce')" class="btn btn-primary">
-            {{ isZh ? '复现跑分' : 'Reproduce benchmark' }}
-          </a>
-          <a href="https://github.com/leiysky/GooseDB" class="btn" target="_blank" rel="noopener noreferrer">
-            GitHub
-          </a>
-        </div>
-      </section>
+        <a class="inline-link" :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')">
+          {{ isZh ? '查看安装指南 →' : 'Installation guide →' }}
+        </a>
+      </div>
 
       <section class="card example-card" aria-labelledby="examples-heading">
         <header class="card-hd">
-          <h2 id="examples-heading" class="card-title">
-            {{ isZh ? '30 秒上手' : 'Try in 30 seconds' }}
-          </h2>
+          <div ref="tabs" class="tabs" role="tablist" aria-label="GooseDB quick examples">
+            <button
+              v-for="(example, index) in examples" :id="`docs-example-tab-${index}`" :key="example.label"
+              type="button" class="tab-btn" :class="{ active: active === index }" role="tab"
+              :aria-selected="active === index" :aria-controls="`docs-example-panel-${index}`"
+              :tabindex="active === index ? 0 : -1" @click="selectExample(index)" @keydown="moveTab($event, index)"
+            >{{ example.label }}</button>
+          </div>
           <button class="btn btn-sm" type="button" @click="copyExample">
             {{ copyStatus || (isZh ? '复制' : 'Copy') }}
           </button>
         </header>
-        <div ref="tabs" class="tabs" role="tablist" aria-label="GooseDB quick examples">
-          <button
-            v-for="(example, index) in examples"
-            :id="`docs-example-tab-${index}`"
-            :key="example.label"
-            type="button"
-            class="tab-btn"
-            :class="{ active: active === index }"
-            role="tab"
-            :aria-selected="active === index"
-            :aria-controls="`docs-example-panel-${index}`"
-            :tabindex="active === index ? 0 : -1"
-            @click="selectExample(index)"
-            @keydown="moveTab($event, index)"
-          >
-            {{ example.label }}
-          </button>
-        </div>
         <div
-          v-for="(example, index) in examples"
-          v-show="active === index"
-          :id="`docs-example-panel-${index}`"
-          :key="example.label"
-          class="example-panel"
-          role="tabpanel"
-          :aria-labelledby="`docs-example-tab-${index}`"
-          tabindex="0"
+          v-for="(example, index) in examples" v-show="active === index"
+          :id="`docs-example-panel-${index}`" :key="example.label" class="example-panel"
+          role="tabpanel" :aria-labelledby="`docs-example-tab-${index}`" tabindex="0"
         >
           <span class="example-language">{{ example.language }}</span>
           <pre><code>{{ example.code }}</code></pre>
         </div>
       </section>
-    </div>
+    </section>
 
     <!-- 2. Benchmark chart (121q SF100) -->
     <div class="home-section">
@@ -305,6 +390,7 @@ async function copyRepro() {
     <section id="reproduce" class="home-section" aria-labelledby="reproduce-heading">
       <div class="section-head">
         <div>
+          <span class="section-kicker font-tech-label">{{ isZh ? '// 基准测试' : '// BENCHMARKS' }}</span>
           <h2 id="reproduce-heading">{{ isZh ? '复现基准测试' : 'Reproduce' }}</h2>
           <p class="section-desc">
             {{
@@ -350,10 +436,11 @@ async function copyRepro() {
       </div>
     </section>
 
-    <!-- 4. Design Philosophy (stability as philosophy + honest trade-offs) -->
+    <!-- 4. Architecture Bento & Design Philosophy -->
     <section id="philosophy" class="home-section" aria-labelledby="philosophy-heading">
       <div class="section-head">
         <div>
+          <span class="section-kicker font-tech-label">{{ isZh ? '// 引擎架构与设计哲学' : '// ENGINE ARCHITECTURE' }}</span>
           <h2 id="philosophy-heading">{{ isZh ? '设计哲学' : 'Design philosophy' }}</h2>
           <p class="section-desc">
             {{
@@ -368,12 +455,49 @@ async function copyRepro() {
         </a>
       </div>
 
-      <div class="philosophy-grid">
-        <article v-for="item in philosophies" :key="item.index" class="card philosophy-card">
-          <span class="pillar-idx">{{ item.index }}</span>
-          <h3>{{ item.title }}</h3>
-          <p>{{ item.body }}</p>
-          <a :href="withBase(item.link)" class="inline-link">{{ item.linkText }}</a>
+      <div class="arch-bento">
+        <article
+          v-for="(item, idx) in philosophies"
+          :key="item.index"
+          class="card philosophy-card"
+          :class="{ 'bento-card-wide': idx === 2 }"
+        >
+          <div class="bento-copy">
+            <span class="pillar-idx font-tech-label">{{ item.index }} // {{ idx === 0 ? 'MEMORY & SPILL' : idx === 1 ? 'WORKERS' : 'OPEN FORMATS & ARROW' }}</span>
+            <h3>{{ item.title }}</h3>
+            <p>{{ item.body }}</p>
+            <a :href="withBase(item.link)" class="inline-link">{{ item.linkText }}</a>
+          </div>
+
+          <svg v-if="idx === 0" class="bento-diagram" viewBox="0 0 360 82" fill="none" aria-hidden="true">
+            <rect x="6" y="18" width="92" height="44" rx="5" class="bd-box" />
+            <text x="16" y="37" class="bd-title">GooseFrame</text><text x="16" y="51" class="bd-sub">Columns</text>
+            <path d="M98 40 H132 M234 30 H268" class="bd-line-accent" />
+            <path d="M234 52 H252 V64 H268" class="bd-line-dashed" />
+            <rect x="132" y="18" width="102" height="44" rx="5" class="bd-box bd-box-accent" />
+            <text x="142" y="37" class="bd-title bd-accent">MemoryPool</text><text x="142" y="51" class="bd-sub">Reservation</text>
+            <rect x="268" y="12" width="86" height="26" rx="4" class="bd-box" /><text x="278" y="29" class="bd-title">In-Memory</text>
+            <rect x="268" y="48" width="86" height="26" rx="4" class="bd-box" /><text x="278" y="65" class="bd-sub">Disk spill</text>
+          </svg>
+          <svg v-else-if="idx === 1" class="bento-diagram" viewBox="0 0 400 108" fill="none" aria-hidden="true">
+            <rect x="6" y="32" width="92" height="44" rx="5" class="bd-box" />
+            <text x="16" y="51" class="bd-title">SQL + Plan</text><text x="16" y="65" class="bd-sub">Operators</text>
+            <path d="M98 54 H134 M244 44 H274 L294 22 H308 M244 54 H308 M244 64 H274 L294 86 H308" class="bd-line-accent" />
+            <rect x="134" y="32" width="110" height="44" rx="5" class="bd-box bd-box-accent" />
+            <text x="144" y="51" class="bd-title bd-accent">Coordinator</text><text x="144" y="65" class="bd-sub">goose serve</text>
+            <rect x="308" y="8" width="86" height="26" rx="4" class="bd-box" /><text x="318" y="25" class="bd-sub">Worker 01</text>
+            <rect x="308" y="41" width="86" height="26" rx="4" class="bd-box bd-box-accent" /><text x="318" y="58" class="bd-title bd-accent">Worker 02</text>
+            <rect x="308" y="74" width="86" height="26" rx="4" class="bd-box" /><text x="318" y="91" class="bd-sub">Worker 03</text>
+          </svg>
+          <svg v-else class="bento-diagram" viewBox="0 0 360 82" fill="none" aria-hidden="true">
+            <rect x="6" y="12" width="96" height="26" rx="4" class="bd-box" /><text x="16" y="29" class="bd-sub">Parquet / CSV</text>
+            <rect x="6" y="44" width="96" height="26" rx="4" class="bd-box" /><text x="16" y="61" class="bd-sub">JSONL / .goose</text>
+            <path d="M102 25 H118 L132 40 M102 57 H118 L132 40 M234 40 H264" class="bd-line-accent" />
+            <rect x="132" y="18" width="102" height="44" rx="5" class="bd-box bd-box-accent" />
+            <text x="142" y="37" class="bd-title bd-accent">File scan</text><text x="142" y="51" class="bd-sub">Prune &amp; cache</text>
+            <rect x="264" y="18" width="90" height="44" rx="5" class="bd-box" />
+            <text x="274" y="37" class="bd-title">Arrow ABI</text><text x="274" y="51" class="bd-sub">RecordBatch</text>
+          </svg>
         </article>
       </div>
 
@@ -395,16 +519,43 @@ async function copyRepro() {
       </div>
     </section>
 
-    <!-- 5. Compact documentation jump strip -->
-    <nav class="home-footer-nav" :aria-label="isZh ? '文档入口' : 'Documentation links'">
-      <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')">{{ isZh ? '快速上手' : 'Quickstart' }}</a>
-      <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')">{{ isZh ? '基准测试' : 'Benchmarks' }}</a>
-      <a :href="withBase(isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce')">{{ isZh ? '复现指南' : 'Reproduce' }}</a>
-      <a :href="withBase(isZh ? '/zh/guide/' : '/guide/')">{{ isZh ? '文档总览' : 'Documentation' }}</a>
-      <a :href="withBase('/reference/')">{{ isZh ? '参考手册' : 'Reference' }}</a>
-      <a :href="withBase('/architecture/')">{{ isZh ? '架构' : 'Architecture' }}</a>
-      <a :href="withBase(isZh ? '/zh/blog/' : '/blog/')">{{ isZh ? '博客' : 'Blog' }}</a>
-      <a href="https://github.com/leiysky/GooseDB" target="_blank" rel="noopener noreferrer">GitHub</a>
-    </nav>
+    <!-- 5. GeeseLabs V-Formation Organization Attribution & Site Footer -->
+    <footer class="geeselabs-footer" :aria-label="isZh ? '站点页脚' : 'Site footer'">
+      <div class="geeselabs-org-panel">
+        <div class="geeselabs-lockups">
+          <img :src="withBase('/brand/goosedb-lockup-dark.svg')" class="footer-lockup dark-only" height="32" alt="GooseDB by GeeseLabs" />
+          <img :src="withBase('/lockup-horizontal.svg')" class="footer-lockup light-only" height="32" alt="GooseDB by GeeseLabs" />
+        </div>
+        <div class="geeselabs-formation">
+          <img :src="withBase('/brand/geeselabs-v-formation-dark.svg')" class="dark-only" width="60" height="42" alt="" />
+          <img :src="withBase('/brand/geeselabs-v-formation-light.svg')" class="light-only" width="60" height="42" alt="" />
+          <span class="font-tech-label">{{ isZh ? '由 GeeseLabs 构建' : 'Built by GeeseLabs' }} · Apache-2.0</span>
+        </div>
+      </div>
+
+      <nav class="footer-columns" :aria-label="isZh ? '文档入口' : 'Documentation links'">
+        <div class="footer-col">
+          <span class="font-tech-label">{{ isZh ? '开始使用' : 'GET STARTED' }}</span>
+          <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')">{{ isZh ? '快速上手' : 'Quickstart' }}</a>
+          <a :href="withBase(isZh ? '/zh/guide/' : '/guide/')">{{ isZh ? '文档总览' : 'Documentation' }}</a>
+          <a :href="withBase('/guide/embed/python')">Python (pygoose)</a>
+          <a :href="withBase('/guide/cluster/coordinator-and-workers')">{{ isZh ? '集群部署' : 'Cluster & Workers' }}</a>
+        </div>
+        <div class="footer-col">
+          <span class="font-tech-label">{{ isZh ? '引擎与基准' : 'ENGINE & SPECS' }}</span>
+          <a :href="withBase('/reference/')">{{ isZh ? '参考手册' : 'Reference' }}</a>
+          <a :href="withBase('/architecture/')">{{ isZh ? '架构' : 'Architecture' }}</a>
+          <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')">{{ isZh ? '基准测试' : 'Benchmarks' }}</a>
+          <a :href="withBase(isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce')">{{ isZh ? '复现指南' : 'Reproduce' }}</a>
+        </div>
+        <div class="footer-col">
+          <span class="font-tech-label">{{ isZh ? '实验室与社区' : 'PROJECT' }}</span>
+          <a :href="withBase(isZh ? '/zh/blog/' : '/blog/')">{{ isZh ? '博客' : 'Blog' }}</a>
+          <a :href="withBase('/contributing/')">{{ isZh ? '参与贡献' : 'Contributing' }}</a>
+          <a href="https://github.com/leiysky/GooseDB" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+          <a :href="withBase(isZh ? '/zh/feed.xml' : '/feed.xml')">RSS</a>
+        </div>
+      </nav>
+    </footer>
   </div>
 </template>

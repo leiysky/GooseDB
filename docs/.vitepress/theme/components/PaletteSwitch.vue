@@ -1,13 +1,11 @@
 <script setup lang="ts">
 import { useData } from 'vitepress'
-import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
+import { computed, onMounted, watch } from 'vue'
 import { defaultPalette, isPalette, paletteKey, palettes, type Palette } from '../palette'
 
 const palette = defineModel<Palette>({ required: true })
 const { isDark, lang } = useData()
 const isZh = computed(() => lang.value.toLowerCase().startsWith('zh'))
-
-let mediaQuery: MediaQueryList | null = null
 
 function apply(mode: Palette) {
   palette.value = mode
@@ -27,16 +25,6 @@ function select(mode: Palette) {
   }
 }
 
-function handleSystemChange(event: MediaQueryListEvent) {
-  try {
-    const saved = localStorage.getItem(paletteKey)
-    if (saved === 'light' || saved === 'dark') return
-  } catch {
-    // Fall through to OS preference.
-  }
-  apply(event.matches ? 'dark' : 'light')
-}
-
 watch(isDark, (dark) => {
   if (dark !== (palette.value === 'dark')) apply(palette.value)
 }, { flush: 'post' })
@@ -44,14 +32,6 @@ watch(isDark, (dark) => {
 onMounted(() => {
   const saved = document.documentElement.dataset.palette
   apply(isPalette(saved) ? saved : defaultPalette)
-  if (typeof window !== 'undefined' && window.matchMedia) {
-    mediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
-    mediaQuery.addEventListener?.('change', handleSystemChange)
-  }
-})
-
-onBeforeUnmount(() => {
-  mediaQuery?.removeEventListener?.('change', handleSystemChange)
 })
 </script>
 
