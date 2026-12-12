@@ -138,7 +138,6 @@ Adaptive execution changes the plan while it runs, using observed sizes. It work
 
 An opt-in rule (`aqe_swap_build_ratio`, or `GOOSE_AQE_SWAP_BUILD=1` for the default configuration) swaps the build and probe inputs of an inner, left or left semi hash join when both inputs are committed hash exchanges with the same bucket count and the observed build bytes are at least that multiple of the probe bytes (default 3, with a 1 MiB build minimum). It reads only completed exchange statistics, so it adds no stage boundary. `GOOSE_AQE_DISABLE=1` turns adaptive execution off for the default configuration. Each query's `ExecutionProfile::aqe` counts the promotions, declined promotions, skew splits, coalesced stages, single-fragment leaf stages and build swaps it applied.
 
-To compare adaptive execution off, on, and on with the swap over TPC-H and three synthetic joins on four local workers, run `cargo test --release -p goose-control --test it aqe_study -- --ignored --nocapture` (`GOOSE_AQE_STUDY_SF` and `GOOSE_AQE_STUDY_REPS` set the scale and repetitions).
 
 ## Root result streaming
 

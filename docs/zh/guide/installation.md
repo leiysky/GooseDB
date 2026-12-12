@@ -1,0 +1,81 @@
+---
+title: 安装与构建
+description: GooseDB 0.1 预览阶段的安装与源码构建指南，涵盖 pygoose Python 包、goose CLI、C11 动态/静态库、Docker Compose 集群与远程客户端。
+---
+
+# 安装与构建
+
+GooseDB 目前处于 `0.1` 正式版发布前的预览阶段，尚未在 GitHub Releases 发布带版本号的预编译二进制压缩包。下面汇总当前可直接使用的安装、源码构建与容器运行方式。
+
+| 目标组件 | 获取方式 | 环境要求 |
+| --- | --- | --- |
+| **Python（`pygoose`）** | `pip install pygoose`（PyPI 预编译 Wheel） | `Python 3.10+`，零第三方 Python 依赖 |
+| **`goose` CLI** | 从源码 `cargo build --locked --release -p goose-cli` | `Rust 1.98.0+` |
+| **C11 库与头文件（`goose.h`）** | 从源码 `cargo build --locked --release -p goose-dataframe` 或 Docker `cabi` 目标 | `Rust 1.98.0+` 或 Docker |
+| **本地无状态集群** | `docker compose -f deploy/compose.yaml up --build` | Docker 与 Docker Compose |
+| **TypeScript 与 Go 远程客户端** | 从源码仓库 `sdks/typescript` 与 `sdks/go` 引用 | `Node.js 24+` 或 `Go 1.22+` |
+
+## Python 包（`pygoose`）
+
+`pygoose` 已发布至 PyPI，要求 `Python 3.10+` 且无任何第三方运行时依赖（`dependencies = []`）。官方预编译 Wheel 已打包 `libgoose_dataframe` 原生引擎，覆盖以下平台：
+
+- **Linux `x86_64` 与 `aarch64`**：基于 `manylinux_2_28`，要求系统 `glibc >= 2.28`。
+- **macOS Apple Silicon（`arm64`）**：支持 macOS 14.0 及以上版本。
+
+使用 `pip` 或 `uv` 安装并验证内置引擎版本：
+
+```sh
+pip install pygoose
+python3 -c 'import pygoose; print(pygoose.version()); pygoose.sql("CALL tpch(6)").show()'
+```
+
+在尚无预编译 Wheel 的平台上，如果仅连接远程 HTTP Coordinator 集群，可以设置 `GOOSE_NO_BUNDLE_LIB=1` 安装纯标准库远程客户端；如需进程内嵌入，可先按下一节编译 `goose-dataframe` 再执行 `pip install -e ./python`。详见 [Python 嵌入（`pygoose`）](/zh/guide/embed/python)。
+
+## `goose` CLI 与 C11 库（源码编译）
+
+GooseDB 工作区要求 **`Rust 1.98.0+`**（Rust 2024 Edition）。编译生成的 `goose` 可执行文件没有外部运行时依赖。
+
+克隆官方仓库并构建 `goose` CLI：
+
+```sh
+git clone https://github.com/GeeseLabs/GooseDB.git
+cd GooseDB
+cargo build --locked --release -p goose-cli
+export PATH="$PWD/target/release:$PATH"
+goose --version
+```
+
+如需将 GooseDB 嵌入 C、C++、Zig 或通过 `cgo` 调用，可编译 `goose-dataframe` 以生成 C11 动态库、静态库并配合头文件 `crates/goose-dataframe/include/goose.h` 使用：
+
+```sh
+cargo build --locked --release -p goose-dataframe
+```
+
+如果宿主机未安装本地 Rust 工具链，也可以使用仓库根目录 `Dockerfile` 中的 `cabi` 构建阶段直接导出 Linux C11 库与头文件：
+
+```sh
+docker build --target cabi --output dist .
+```
+
+完整的 12 个导出符号与内存所有权约定请参阅 [C ABI 与 Rust 嵌入](/zh/guide/embed/c-abi-and-rust)。
+
+## 本地无状态集群（Docker Compose）
+
+仓库内置的 `deploy/compose.yaml` 会从本地源码构建单镜像并启动 1 个无状态 Coordinator 与 2 个直连 TCP Worker，同时自动挂载 `http://127.0.0.1:8080/` 上的离线 Web Console：
+
+```sh
+git clone https://github.com/GeeseLabs/GooseDB.git
+cd GooseDB
+docker compose -f deploy/compose.yaml up --build
+```
+
+默认客户端开发令牌为 `goose-dev-token`，集群内部 Worker 注册令牌为 `goose-dev-cluster-token`，均可在启动前通过环境变量 `GOOSE_CLIENT_TOKEN` 与 `GOOSE_CLUSTER_TOKEN` 覆盖。生产部署与多节点拓扑请参阅 [Coordinator 与 Worker 集群](/zh/guide/cluster/coordinator-and-workers)。
+
+## TypeScript 与 Go 远程客户端
+
+TypeScript 与 Go 远程 HTTP 客户端目前均作为零外部依赖的源码模块随仓库分发，尚未单独发布至 npm 或独立 Go 模块版本标签：
+
+- **TypeScript 客户端（`sdks/typescript`）**：要求 `Node.js 24+`（基于原生 `fetch` 与 `JSON.rawJSON`），直接从检出的仓库导入 `./sdks/typescript/goose.ts`。
+- **Go 客户端（`sdks/go`）**：要求 `Go 1.22+`（仅依赖 Go 标准库），在业务项目中通过 `go mod edit -replace` 指向本地克隆的 `sdks/go` 文件目录。
+
+具体接入步骤与 SQL 类型映射规则请参阅 [TypeScript 与 Go 客户端](/zh/guide/embed/sdks)。

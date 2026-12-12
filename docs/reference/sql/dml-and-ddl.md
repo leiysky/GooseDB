@@ -1,6 +1,6 @@
 # DDL, DML & Maintenance
 
-goose creates and drops tables, inserts or copies data, compacts storage with `OPTIMIZE`, and exposes `information_schema` across formats.
+GooseDB creates and drops tables, registers existing Iceberg tables, inserts or copies data, compacts storage with `OPTIMIZE`, and exposes `information_schema` across formats.
 
 ## Creating Tables & Session `TEMP`
 
@@ -17,9 +17,9 @@ CREATE [OR REPLACE] [TEMP|TEMPORARY] [ICEBERG] TABLE [IF NOT EXISTS] <name>
 [USING <format> | STORED AS <format>] [PARTITIONED BY (<cols>)] [LOCATION '<path_or_uri>'] [WITH (<options>)] AS <query>;
 ```
 
-- **Defaults**: Schema-only creation defaults to `goose` (for `.goose` targets/mounts) or `Iceberg` (default `format_version = 3`, also `2`), supporting `Iceberg`, `goose`, `TEMP` memory, and custom format plugins. CTAS defaults to `goose` or `Parquet`, and typed CTAS checks column counts, casts types, and enforces `NOT NULL`.
-- **Column modifiers**: `.goose`, Parquet, and Iceberg columns accept `ENCODING '<enc>'` and `COMPRESSION '<codec>'` (disallowed on `TEMP`, `CSV`, `JSONL`).
-- **Session `TEMP` tables**: In-memory (`memory://<name>`) bounded by `--memory-limit`; disallow `LOCATION`, `USING`, `WITH`, and `PARTITIONED BY`. `CREATE TEMP TABLE`, `DROP TEMP TABLE`, and `CALL dbgen`/`load_sample(..., temp = true)` fail on `goose serve` (use `WITH` CTEs or mounted durable tables).
+- **Defaults**: Schema-only creation defaults to `goose` (for `.goose` targets and mounts) or `Iceberg` (default `format_version = 3`, also `2`), supporting `Iceberg`, `goose`, `TEMP` memory, and custom format plugins. CTAS defaults to `goose` or `Parquet`, and typed CTAS checks column counts, casts types, and enforces `NOT NULL`.
+- **Column modifiers**: `.goose`, Parquet, and Iceberg columns accept `ENCODING '<enc>'` and `COMPRESSION '<codec>'` (disallowed on `TEMP`, `CSV`, and `JSONL`).
+- **Session `TEMP` tables**: Stored in memory (`memory://<name>`) under `--memory-limit`, disallowing `LOCATION`, `USING`, `WITH`, and `PARTITIONED BY`. `CREATE TEMP TABLE`, `DROP TEMP TABLE`, and `CALL dbgen` / `load_sample(..., temp = true)` are rejected on `goose serve` (use `WITH` CTEs or mounted durable tables).
 
 ## `INSERT`, `COPY TO` & `COPY FROM`
 
@@ -31,35 +31,56 @@ COPY orders TO 's3://bucket/exports/orders/' (FORMAT PARQUET, PARTITION_BY (orde
 COPY orders FROM './custom/batch.bcol' (FORMAT bcol);
 ```
 
-- `INSERT INTO` appends and `INSERT OVERWRITE` replaces; an optional column list must cover every target column and casts/reorders expressions to the target schema.
-- `COPY ... TO` defaults to `MODE OVERWRITE` and infers format from `.goose`, `.jsonl`/`.ndjson`, `.csv`, else `Parquet`; `COPY ... FROM` requires a registered custom format plugin (`INSERT INTO ... SELECT * FROM read_<fmt>(...)` for built-in formats).
-- `EXPLAIN [ANALYZE] [VERBOSE]` accepts `INSERT`, `COPY`, and `CREATE TABLE ... AS`. Submission rejects `EXPLAIN` for a column-only `CREATE TABLE` or a sample load. Executing a sink returns `(rows_written INT64, files_written INT64, bytes_written INT64, target UTF8)`.
+- `INSERT INTO` appends rows and `INSERT OVERWRITE` replaces the target data. An optional column list must cover every target column and casts or reorders expressions to match the target schema.
+- `COPY ... TO` defaults to `MODE OVERWRITE` and infers the output format from `.goose`, `.jsonl` / `.ndjson`, or `.csv`, falling back to `Parquet`. `COPY ... FROM` invokes a registered custom format plugin (use `INSERT INTO ... SELECT * FROM read_<fmt>(...)` for built-in formats).
+- `EXPLAIN [ANALYZE] [VERBOSE]` accepts `INSERT`, `COPY`, and `CREATE TABLE ... AS` (rejected for column-only `CREATE TABLE` or sample loads). Executing a data sink returns `(rows_written INT64, files_written INT64, bytes_written INT64, target UTF8)`.
 
 ## Storage & Sink Options
 
-A column declaration accepts one nullability constraint. Writing both `NULL` and `NOT NULL` reports an error at the second constraint. In a per-column option such as `encoding."EventID"`, double quotes select the exact output column name.
-
-Pass options via `WITH (...)`, `OPTIONS (...)`, `TBLPROPERTIES (...)`, or `COPY ... (...)`:
+A column declaration accepts at most one nullability constraint (`NULL` or `NOT NULL`). Pass table and sink options via `WITH (...)`, `OPTIONS (...)`, `TBLPROPERTIES (...)`, or `COPY ... (...)`:
 
 | Option | Aliases | Values / Scope |
 | --- | --- | --- |
 | `format` | — | `parquet`, `iceberg`, `jsonl` (`ndjson`, `json`), `csv`, `goose`, or custom format plugin |
-| `table` | — | `COPY ... TO` with `FORMAT GOOSE`: physical table name in container |
+| `table` | — | `COPY ... TO` with `FORMAT GOOSE`: physical table name inside the `.goose` container |
 | `profile` | `encoder_profile` | `fast_query` (`fast`), `balanced` (`default`), `compact_archive` (`compact`, `archive`) |
 | `mode` | `write_mode` | `overwrite` (`replace`), `append`, `error_if_exists` (`error`) |
 | `overwrite` | — | Bare flag or boolean |
 | `location` | `path` | Destination path or URI |
 | `partition_by` | `partition` | Column list (unsupported for `FORMAT GOOSE`) |
-| `target_row_group_bytes` | `target_stripe_bytes` | Target row-group / `.goose` stripe size (`> 0`) |
-| `target_column_chunk_bytes` | — | Target column chunk size (`> 0`) |
+| `target_row_group_bytes` | `target_stripe_bytes` | Target row-group or `.goose` stripe byte size (`> 0`) |
+| `target_column_chunk_bytes` | — | Target column chunk byte size (`> 0`) |
 | `max_file_bytes` | `max_file_size_bytes` | Maximum output file size (`> 0`) |
-| `row_group_rows` | `stripe_rows` | Row cap per row group / stripe (`.goose`: `1..=1_048_576`) |
-| `'encoding.<col>'` | `encoding.<col>` | Per-column encoding for `.goose`, Parquet, Iceberg (disallowed on `CSV`, `JSONL`, `TEMP`; bare `encoding` rejected; see [Native `.goose`](/reference/formats/goose-format) & [Open Formats](/reference/formats/open-formats)) |
-| `'compression.<col>'` | `compression.<col>` | Per-column compression override for `.goose`, Parquet, Iceberg |
+| `row_group_rows` | `stripe_rows` | Row cap per row group or stripe (`.goose`: `1..=1_048_576`) |
+| `'encoding.<col>'` | `encoding.<col>` | Per-column encoding for `.goose`, Parquet, and Iceberg (disallowed on `CSV`, `JSONL`, `TEMP`; bare `encoding` rejected; see [Native `.goose`](/reference/formats/goose-format) & [Open Formats](/reference/formats/open-formats)) |
+| `'compression.<col>'` | `compression.<col>` | Per-column compression override for `.goose`, Parquet, and Iceberg |
 | `compression` | — | Parquet/Iceberg: `auto`, `UNCOMPRESSED`/`NONE`, `SNAPPY`, `ZSTD[(1..=22)]`, `GZIP`, `LZ4`/`LZ4_RAW`; `.goose`: `auto`, `uncompressed`/`none`, `lz4`, `snappy`, `zstd[(1..=22)]` |
 | `format_version` | `iceberg_format_version`, `iceberg_version` | Iceberg version: `2` or `3` (default `3`) |
 
-Quote mixed-case columns as `'encoding."MixedCol"'`. Duplicate column + dotted overrides fail; per-column options persist in `.goose` metadata and Iceberg `goose.write.*` properties across `INSERT` and `OPTIMIZE`. Custom plugins accept up to 128 key-value options (`<= 1 KiB` key, `<= 64 KiB` value, `<= 1 MiB` total).
+Quote mixed-case columns as `'encoding."MixedCol"'`. Duplicate inline column and dotted overrides fail at bind time. Per-column options persist in `.goose` metadata and Iceberg `goose.write.*` properties across `INSERT` and `OPTIMIZE`. Custom plugins accept up to 128 key-value options (`<= 1 KiB` key, `<= 64 KiB` value, `<= 1 MiB` total).
+
+## `REGISTER TABLE` (Iceberg)
+
+`REGISTER TABLE` attaches an existing Apache Iceberg table inside a mounted directory Iceberg warehouse to the catalog without rewriting or copying its Parquet data files.
+
+```sql
+REGISTER TABLE <catalog>.<namespace>.<table> USING ICEBERG LOCATION '<uri_or_metadata_json>';
+```
+
+When the active [Workspace DSL](/reference/workspace-dsl) sets `use <catalog>.<namespace>`, `<table_name>` may omit the prefix:
+
+```sql
+REGISTER TABLE analytics.sales.events USING ICEBERG LOCATION 's3://warehouse/sales/events';
+REGISTER TABLE analytics.sales.events_v3 USING ICEBERG LOCATION 's3://warehouse/sales/events_v3/metadata/00003-8f12c9a4.metadata.json';
+```
+
+- **Catalog mount requirement**: The target identifier must resolve to a writable directory `iceberg` mount (`mount <alias> iceberg "<warehouse_uri>"`). Registration fails on `read_only` sessions or mounts, and is rejected on `iceberg_rest` or non-Iceberg mounts. Both the table root and metadata path must reside under the mounted warehouse root.
+- **Directory root vs. `*.metadata.json` pinning**:
+  - **Table directory URI** (for example `'s3://warehouse/sales/events'`): discovers the latest `*.metadata.json` revision under that directory and verifies that the metadata's recorded `location` matches the directory root.
+  - **Explicit metadata file URI** (ending in `.metadata.json`): pins the registered catalog pointer directly to that specific Iceberg snapshot metadata file.
+- **Returned summary columns**: Returns a single row with `(table_name UTF8, table_uuid UTF8)`.
+- **Idempotency & conflicts**: Re-running `REGISTER TABLE` with the same table identifier, root location, and Iceberg `table_uuid` succeeds idempotently and preserves the currently published catalog revision. Registering an already-bound table name, duplicate `table_uuid`, or overlapping table location fails with a `cas_conflict` error.
+- **Read/write lifecycle**: Registered tables appear in `SHOW TABLES`, `DESCRIBE`, and `information_schema`, and support SQL reads (`SELECT`, `VERSION AS OF <snapshot_id>`) as well as atomic CAS commits (`INSERT INTO`, `INSERT OVERWRITE`, `DROP TABLE`). Coordinate handover from any external writer before registering: subsequent commits made outside GooseDB do not advance the directory catalog's head pointer.
 
 ## `DROP TABLE` & `OPTIMIZE`
 
@@ -69,30 +90,30 @@ OPTIMIZE DATABASE [main] [(DRY_RUN)];
 OPTIMIZE TABLE './warehouse/events' (ALL, TARGET_FILE_SIZE_MB 128, SORT_BY (event_date, id), RETAIN_LAST 5);
 ```
 
-- `DROP TABLE` removes catalog metadata (`PURGE` or Workspace DSL `unmount` is required for directory-mounted tables; `PURGE` deletes owned files while refusing mount/warehouse roots, shared `.goose` files, and unowned locations).
+- `DROP TABLE` unlinks catalog metadata (`PURGE` or Workspace DSL `unmount` is required for raw directory-mounted files; `PURGE` deletes owned table files while refusing mount roots, warehouse roots, shared `.goose` files, and unowned locations).
 - `OPTIMIZE` runs locally or fans out Iceberg data compaction across workers on `goose serve`, returning `(target UTF8, kind UTF8, files_before INT64, files_after INT64, bytes_before INT64, bytes_after INT64, dry_run BOOLEAN)`:
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `data` | `true` (if no phase set) | Rewrite fragmented data files / `.goose` tables |
+| `data` | `true` (if no phase set) | Rewrite fragmented data files or `.goose` tables |
 | `manifests` / `expire_snapshots` / `remove_orphans` | `false` (`true` with `all`) | Rewrite Iceberg manifests, expire snapshots, or remove orphan files |
-| `all` | `false` | Enable all four Iceberg phases |
-| `dry_run` / `force` (`force_rewrite_all`) | `false` | Report impact only / rewrite all files |
-| `target_file_size_mb` / `min_file_size_mb` | — | Size thresholds (MiB) |
+| `all` | `false` | Enable all four Iceberg maintenance phases |
+| `dry_run` / `force` (`force_rewrite_all`) | `false` | Report impact without writing, or force-rewrite all data files |
+| `target_file_size_mb` / `min_file_size_mb` | — | Compaction target and minimum file size thresholds (MiB) |
 | `profile` | `balanced` | `fast_query`, `balanced`, or `compact_archive` |
-| `sort_by` | none | Sort columns (`(c1, c2)` or `'c1,c2'`) |
-| `retain_last` / `older_than_secs` | `5` / none | Snapshot and orphan retention. Remote orphan cleanup defaults to 24 hours and enforces a minimum of one hour. |
+| `sort_by` | none | Clustering sort columns (`(c1, c2)` or `'c1,c2'`) |
+| `retain_last` / `older_than_secs` | `5` / none | Snapshot and orphan retention. Remote orphan cleanup defaults to 24 hours and enforces a 1-hour minimum. |
 
-Named Iceberg directory and REST catalog tables require catalog-aware maintenance. GooseDB rejects `OPTIMIZE` on those names.
+Named Iceberg directory and REST catalog tables require catalog-aware maintenance; GooseDB rejects path-style `OPTIMIZE` on those catalog names.
 
 ## Catalog Introspection
 
 ```sql
-SHOW CATALOGS;           -- SHOW DATABASES
-SHOW SCHEMAS IN sample;  -- SHOW NAMESPACES FROM sample
+SHOW CATALOGS;           -- alias: SHOW DATABASES
+SHOW SCHEMAS IN sample;  -- alias: SHOW NAMESPACES FROM sample
 SHOW TABLES [FROM lake.analytics];
 DESCRIBE events;         -- or DESCRIBE 's3://bucket/events/*.parquet' / SHOW COLUMNS FROM events
 SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_catalog = 'sample';
 ```
 
-Read-only `information_schema.schemata`, `tables`, and `columns` cover all mounts (`default` schema on flat mounts; `memory.default` for `TEMP` tables; writes are rejected).
+Read-only `information_schema.schemata`, `tables`, and `columns` cover all mounted catalogs (`default` schema on flat mounts; `memory.default` for `TEMP` tables; writes are rejected).

@@ -1,95 +1,125 @@
-# Python Bindings
+---
+title: Python (pygoose)
+description: Embed GooseDB in Python 3.10+ with zero dependencies, exchange Apache Arrow streams zero-copy with pyarrow, Polars, and pandas, and run remote coordinator jobs.
+---
 
-Zero-dependency Python (`>= 3.10`, `dependencies = []`) client for embedded GooseDB databases and remote HTTP coordinators.
+# Python (`pygoose`)
+
+`pygoose` is a zero-dependency Python (`3.10+`) client that embeds GooseDB in-process over the Arrow C Stream ABI and connects to remote `goose serve` coordinators over Python's standard HTTP stack.
 
 ## Installation
 
-Platform wheels (`py3-none-manylinux_2_28_x86_64`, `py3-none-manylinux_2_28_aarch64`, `py3-none-macosx_14_0_arm64`) bundle `libgoose_dataframe`; for source builds compile `libgoose_dataframe` (or pass `GOOSE_NO_BUNDLE_LIB=1` for remote-only clients):
+Install the prebuilt wheel from PyPI (bundles `libgoose_dataframe` on Linux `x86_64`/`aarch64` with `glibc >= 2.28` and macOS `14+` Apple silicon):
 
 ```sh
-uv pip install pygoose          # from PyPI (equivalent: pip install pygoose)
-uv pip install ./pygoose-*.whl  # platform wheel
-cargo build --release --locked -p goose-dataframe && uv pip install -e ./python   # from source
+pip install pygoose
 ```
 
-Library search order: `GOOSE_LIB_PATH` → bundled `pygoose/_lib/libgoose_dataframe.{dylib,so,dll}` → `target/release/` → `target/debug/`.
+For source builds, custom `GOOSE_LIB_PATH` overrides, or remote-only environments (`GOOSE_NO_BUNDLE_LIB=1`), see [Installation & Platforms](/guide/installation).
 
-## Local Database, `Goosefile` & Sessions
+## In-Process Queries, `Goosefile` & Concurrent Sessions
+
+Open an in-memory engine (or pass a `Goosefile` mounting local and cloud Parquet/Iceberg catalogs), bind typed `$name` or `?` parameters, and spawn isolated Copy-on-Write sessions sharing the same object cache and fair scheduler:
 
 ```python
 import pygoose
-print(pygoose.version())
-q6 = pygoose.sql("CALL tpch(6)").to_pylist()
-with pygoose.connect("./analytics.goose", workspace="./Goosefile", memory_limit_bytes=256 * 1024 * 1024,
-                   num_threads=4, scratch_dir="/tmp/goose-cache", allow_local_paths=True,
-                   read_only=False, tenant_id="analytics", tenant_weight=200) as db:
+
+# One-shot in-memory SQL
+pygoose.sql("CALL tpch(6)").show()
+
+with pygoose.connect(
+    workspace="./Goosefile",
+    memory_limit_bytes=512 * 1024 * 1024,
+    num_threads=4,
+    scratch_dir="/var/tmp/goose-py",
+    tenant_id="analytics",
+    tenant_weight=200,
+) as db:
     db.apply_workspace('set timezone = "UTC"')
+
     res = db.sql(
-        "SELECT CAST($tag AS UINT8) AS tag, $payload AS payload, PARSE_JSON('{\"ok\":true}') AS meta",
-        params={"tag": 42, "payload": b"\xde\xad\xbe\xef"},
+        """
+        SELECT o_orderpriority, COUNT(*) AS orders, SUM(o_totalprice) AS revenue
+        FROM sample.tpch.orders
+        WHERE o_orderstatus = $status
+        GROUP BY 1
+        ORDER BY 1
+        """,
+        params={"status": "F"},
     )
-    print(res.schema, res.to_pylist(), db.progress())
-    with db.session(read_only=True, tenant_id="reader", tenant_weight=100) as reader:
-        trades = reader.sql("SELECT * FROM sample.market.trades LIMIT 5").to_pylist()
+    print(res.columns)
+    print(res.to_pylist())
+
+    # Spawn a read-only session sharing db's object cache and thread pool
+    with db.session(read_only=True, tenant_id="dashboard", tenant_weight=100) as reader:
+        trades = reader.sql("SELECT * FROM sample.market.trades LIMIT 5").fetchall()
 ```
 
-- Pass a mapping for named parameters or a sequence for positional `?` placeholders. Bindings support bytes, finite numbers, `Decimal`, dates, datetimes, UUIDs and lists. A SQL script returns the result of its last statement. Earlier statements execute in order.
-- A session can start a new query while its previous result is open. Fetch or export any remaining rows you need before submitting the next query.
-- `scratch_dir` isolates spill (`<scratch_dir>/spill`) and object cache (`<scratch_dir>/cache`) per `connect()` call; omitting it performs zero disk writes.
-- `read_only=True` blocks writes (`CREATE TABLE`, `INSERT`, `COPY`, `DROP`, `CALL dbgen`, `CALL load_sample`) and enforces remote workspace safety rules while allowing `import_arrow_stream` and `sample` reads.
-- `cancel()` and `progress()` are thread-safe; SQL and workspace `set` cannot alter read-only `.tenant_id` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`, default `"default"`) or `.tenant_weight` (`1..=10_000`, default `100`).
+- **Zero disk writes by default**: Omitting `scratch_dir` keeps all execution in memory. Setting `scratch_dir` isolates `<scratch_dir>/spill` and `<scratch_dir>/cache` for that `Database` handle.
+- **Parameter & cursor support**: Parameter mappings and positional sequences accept numbers, strings, `bytes`, `Decimal`, `date`, `datetime`, `UUID`, and lists. Call `db.cursor()` for DB-API 2.0 methods (`execute`, `executemany`, `fetchone`, `fetchall`).
+- **Thread-safe control**: Another thread can poll `db.progress()` or call `db.cancel()` while a query is running.
 
-## Results & Arrow / Polars Interop
+## Zero-Copy Arrow, Polars & pandas Interop
 
-`show()`, `format_table()` and notebook HTML previews retain the displayed batches. After previewing, call `fetchone()`, `fetchmany(n)` or `fetchall()` to consume rows, or export to Arrow, pandas or Polars with `to_arrow()`, `to_pandas()` or `to_polars()`. Use `db.cursor()` for DB-API operations such as `execute()`, `executemany()` and `pandas.read_sql()`.
+`QueryResult` implements `__arrow_c_stream__` and built-in `.to_arrow()`, `.to_polars()`, and `.to_pandas()` exporters. Conversely, `db.register(name, obj)` (alias `import_arrow_stream`) imports Arrow tables, RecordBatch readers, Polars DataFrames/LazyFrames, and pandas DataFrames without intermediate serialization:
 
 ```python
-import pyarrow as pa, polars as pl, pygoose
+import polars as pl
+import pyarrow as pa
+import pygoose
+
+events = pa.table({"id": [1, 2, 3], "amount": [12.5, 40.0, 7.25]})
+rates = pl.DataFrame({"id": [1, 2, 3], "multiplier": [2, 1, 4]})
 
 with pygoose.connect(read_only=True) as db:
-    db.import_arrow_stream("events", pa.table({"id": pa.array([1, 2, 3], type=pa.uint64()), "raw": [b"\x01\x02", b"\xff", None]}))
-    arrow_table = pa.table(db.sql("SELECT id, OCTET_LENGTH(raw) AS nbytes FROM events ORDER BY id"))
-    db.register("metrics", pl.DataFrame({"k": [1, 2], "v": [10, 20]}))
-    polars_df = pl.DataFrame(db.sql("SELECT k, v * 2 AS doubled FROM metrics ORDER BY k"))
+    # Explicit registration persists across queries in the session
+    db.register("events", events)
+
+    # Local queries also resolve in-scope Python DataFrames (like `rates`) by name
+    enriched = db.sql(
+        """
+        SELECT e.id, e.amount * r.multiplier AS total
+        FROM events AS e
+        JOIN rates AS r USING (id)
+        ORDER BY e.id
+        """
+    ).to_polars()
+    print(enriched)
 ```
 
-Use `register()` for a named input that stays available across queries. Local reads can also resolve a Python dataframe variable by name for one query. Registration accepts Arrow stream and array producers, pandas dataframe interchange objects and Polars lazy frames. Arrow dictionary columns retain their values. Nested lists, structs and maps become `Variant`, and timestamps are normalized to UTC microseconds.
+Preview methods (`show()`, `format_table()`, and Jupyter HTML previews) retain displayed batches so you can still call `fetchall()`, `to_arrow()`, or `to_polars()` afterward. Once a result stream is consumed, run a new query to produce a fresh stream.
 
-## Remote Coordinator & Async Jobs
+## Remote Coordinator, Execution Modes & `Job` Diagnostics
 
-Pass an HTTP(S) URL to `pygoose.connect(...)` to stream Arrow IPC via Python stdlib (no `libgoose_dataframe` needed):
+Pass an `http://` or `https://` URL to `pygoose.connect(...)` to execute the exact same SQL on a `goose serve` cluster and stream results back as Arrow IPC without requiring `libgoose_dataframe`:
 
 ```python
-import os, pygoose
+import os
+import pygoose
 
-with pygoose.connect("https://goose.example.com", token=os.environ["GOOSE_TOKEN"],
-                   workspace={"use": "sample.tpch"}, timeout=30) as db:
-    job = db.submit("SELECT r_name FROM region WHERE r_regionkey = $key", {"key": 1})
-    print(job.wait(timeout=10).progress(), job.result().fetchall())
+with pygoose.connect(
+    "https://goose.example.com",
+    token=os.environ["GOOSE_TOKEN"],
+    workspace={"use": "sample.tpch"},
+    timeout=30,
+) as cluster:
+    job = cluster.submit(
+        "SELECT o_orderstatus, COUNT(*) AS n FROM orders GROUP BY 1",
+        stage_execution_mode="interactive",
+    )
+    job.wait(timeout=15)
+    print(
+        f"state={job.state} mode={job.stage_execution_mode} "
+        f"queue_ms={job.queue_ms} wall_ms={job.wall_ms} "
+        f"elapsed_ms={job.elapsed_ms} bytes_scanned={job.bytes_scanned}"
+    )
+    job.result().show()
 ```
 
-Both local and remote sessions support `submit(...)` returning a `Job` (`job_id`, `state`, `progress()`, `wait(timeout=None)`, `result()`, `cancel()`). A `KeyboardInterrupt` during `wait()` requests remote cancellation; remote sessions accept `workspace` dicts/DSL/files, `tenant_id`, `timeout`, `tls_ca_file`, and `ssl_context`.
+- **Per-query execution mode**: Override the workspace default on `cluster.sql(...)` or `cluster.submit(...)` with `stage_execution_mode="auto"`, `"interactive"` (low-latency pipelined execution), or `"batch"` (materialized stage boundaries with stage-level fault replay).
+- **Remote `Job` telemetry & notebooks**: Displaying a remote `Job` in a Jupyter notebook renders an HTML summary table of its live state and timings. After `job.wait()`, inspect `job.elapsed_ms`, `job.queue_ms`, `job.wall_ms`, `job.bytes_scanned`, and `job.profile` (the JSON operator profile tree).
+- **Interrupt propagation**: Pressing `Ctrl-C` (`KeyboardInterrupt`) during `sql()` or `job.wait()` sends an asynchronous `DELETE /api/v1/jobs/{id}` cancellation to the coordinator.
 
-## API Reference
+## Complete API Reference
 
-`pygoose.__all__`: `GooseError`, `Database`, `Job`, `QueryResult`, `RemoteSession`, `SchemaField`, `Session`, `connect`, `sql`, `version`.
-
-| Symbol | Contract |
-| --- | --- |
-| `pygoose.version()` | Returns linked `libgoose_dataframe` version string (`"0.1.0"`) |
-| `pygoose.sql(sql, params=None)` | Runs SQL on `:memory:` and returns `QueryResult` |
-| `pygoose.connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None, token=None, timeout=30, tls_ca_file=None, ssl_context=None)` / `Database` | Opens embedded storage (`:memory:`, `.goose`, directory, `sample://`) or remote coordinator (`http(s)://` → `RemoteSession`) |
-| `db.session(*, memory_limit_bytes=None, num_threads=None, read_only=False, tenant_id=None, tenant_weight=None)` | Opens an isolated Copy-on-Write `Session` sharing `db` caches and scheduler |
-| `db.sql(sql, params=None)` / `db.execute(...)` / `db.submit(...)` | Sync (`QueryResult`) or async (`Job`) execution (also on `Session`/`RemoteSession`) |
-| `Job` (`.job_id`, `.state`, `.progress()`, `.wait(timeout=None)`, `.result()`, `.cancel()`) | Observes progress, waits/cancels local or remote jobs, and fetches `QueryResult` |
-| `apply_workspace(workspace)` / `cancel()` / `progress()` / `close()` | Apply [Workspace DSL](/reference/workspace-dsl), cancel lock-free, read progress (`phase`, `current_stage`, `total_stages`, `splits_done`, `splits_total`, `rows_scanned`, `bytes_scanned`, `spilled_bytes`), or close |
-| `import_arrow_stream(name, obj)` / `register(name, obj)` | Register Arrow stream producer on `Database` or `Session` |
-| `QueryResult` | `.schema` (`SchemaField(name, format, nullable, metadata)`), `.columns`, `.__arrow_c_stream__(requested_schema=None)`, `.format_table()`, `.show()`, `.fetchall()`, `.to_pylist()`, `.to_pydict()`, iteration (decodes `Null`, `Boolean`, `Int8..64`, `UInt8..64`, `Float32/64`, `Decimal`, `Utf8`, `Binary`, `Date32`, `TimestampMicros`, `goose.variant_json`) |
-| `GooseError` | `RuntimeError` subclass raised on engine, stream, closed-handle, or library errors |
-
-## Testing
-
-```sh
-python3 -m unittest discover -s python/tests
-uv run --with pyarrow --with polars python -m unittest discover -s python/tests
-```
+See [Python API (`pygoose`)](/reference/clients/python) for the complete specification of `connect`, `Database`, `Session`, `RemoteSession`, `Job`, `QueryResult`, `Cursor`, `SchemaField`, and `GooseError`.

@@ -1,6 +1,11 @@
+---
+title: Operations Runbook
+description: Day-2 operations for GooseDB clusters — Docker Compose, Kubernetes rollouts, zero-downtime upgrades, SIGHUP reloads, Prometheus/Grafana monitoring, JSON execution logs, and failure triage.
+---
+
 # Operations Runbook
 
-goose is engineered for minimal operational overhead: one stateless binary (`goose`), zero external coordinator metadata store, automatic cgroup CPU/memory sizing, `readOnlyRootFilesystem: true`, and an embedded air-gapped Web Console.
+GooseDB is engineered for minimal operational overhead: one stateless binary (`goose`), zero external coordinator metadata store, automatic cgroup CPU/memory sizing, `readOnlyRootFilesystem: true`, and an embedded air-gapped Web Console.
 
 ## 1. 60-Second Local Cluster (Docker Compose)
 
@@ -33,7 +38,7 @@ kubectl apply -f deploy/k8s/keda-scaledobject.yaml
 
 The included manifests enforce:
 - **Pod Security Standards (`restricted`)**: `runAsNonRoot: true`, UID/GID `10001`, `seccompProfile: RuntimeDefault`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `defaultMode: 0400` on auth secrets.
-- **Zero-downtime drains**: `RollingUpdate` (`maxUnavailable: 0`, `maxSurge: 1`), `preStop: sleep 5` before `SIGTERM`, and `terminationGracePeriodSeconds: 40` (matching goose's default `--drain-timeout-secs 25`).
+- **Zero-downtime drains**: `RollingUpdate` (`maxUnavailable: 0`, `maxSurge: 1`), `preStop: sleep 5` before `SIGTERM`, and `terminationGracePeriodSeconds: 40` (matching GooseDB's default `--drain-timeout-secs 25`).
 - **Automatic cgroup sizing**: Workers omit `--threads` so thread count, operator memory envelope (`50%` of container limit across 4 slots), and shuffle inbox cap (`15%` of container limit) adjust automatically when you resize pod requests/limits.
 - **Network isolation (`networkpolicy.yaml`)**: Worker RPC port `9001` accepts traffic exclusively from `app: goose-coordinator` and peer `app: goose-worker` pods, while coordinator port `8080` serves client API, Console, probes, and worker registration/heartbeats.
 
@@ -54,7 +59,7 @@ Update `ConfigMap/goose-workspace` (or `/etc/goose/Goosefile` on bare metal) and
 kill -HUP "$(pidof goose)"
 ```
 
-goose re-parses and validates the `Goosefile` atomically before swapping it into active sessions. In-flight queries finish against their original snapshot; invalid syntax or unreachable mounts leave the previous configuration intact and log an error.
+GooseDB re-parses and validates the `Goosefile` atomically before swapping it into active sessions. In-flight queries finish against their original snapshot; invalid syntax or unreachable mounts leave the previous configuration intact and log an error.
 
 ## 5. Graceful Worker Drain & Maintenance
 
@@ -76,10 +81,28 @@ Draining stops new split/stage assignments immediately, waits for active fragmen
 
 `goose serve` exposes Prometheus text metrics on `GET /metrics` (pre-annotated on `deploy/k8s/coordinator.yaml`).
 
-- **Alerting rules**: Apply [`deploy/observability/prometheus-alerts.yaml`](https://github.com/leiysky/GooseDB/blob/main/deploy/observability/prometheus-alerts.yaml) for coordinator liveness, stuck drains, provisioning stalls, queue backlogs, I/O contention, and L2 disk cache overloads.
-- **Grafana dashboard**: Import [`deploy/observability/grafana-dashboard.json`](https://github.com/leiysky/GooseDB/blob/main/deploy/observability/grafana-dashboard.json) to monitor worker elasticity, active/queued concurrency, L1/L2 object cache hit rates, query & disk spill rates, I/O queue pressure, and per-tenant WFQ utilization.
+- **Alerting rules**: Apply [`deploy/observability/prometheus-alerts.yaml`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/prometheus-alerts.yaml) for coordinator liveness, stuck drains, provisioning stalls, queue backlogs, I/O contention, and L2 disk cache overloads.
+- **Grafana dashboard**: Import [`deploy/observability/grafana-dashboard.json`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/grafana-dashboard.json) to monitor worker elasticity, active/queued concurrency, L1/L2 object cache hit rates, query & disk spill rates, I/O queue pressure, and per-tenant WFQ utilization.
 
-## 8. Common Failure Modes & Quick Triage
+## 8. Following a Distributed Job in JSON Execution Logs
+
+`goose serve` and `goose worker` write one JSON object per execution event to `stderr` through `logforth`. The startup banner also appears on `stderr`. To save only execution events from a captured log, run:
+
+```sh
+jq -Rc 'fromjson? | select(.event != null)' coordinator.stderr > coordinator.jsonl
+```
+
+At startup, check the service version, thread count, memory limit, file descriptor limits, and available bytes on the configured scratch filesystem. Worker startup includes the shared worker pool, shuffle pool, and default per-stage limit in bytes. A coordinator reports its requested remote stage limit. A `null` budget indicates an unbounded or inapplicable limit, and a job can request a smaller stage limit. For a job, follow these records in order:
+
+1. Find its `scheduling_decision` by `job_id`. The candidates list identifies the selected workers. Pool admission also records requested and granted widths, leased slots, and workers excluded from consideration.
+2. If a worker is missing, match its registration generation to `worker_offline` or `worker_probe_failed`. A missed heartbeat and a failed transport probe have distinct reasons. A worker reports unsuccessful heartbeats and whether it will re-register. Match a worker's `registration_failed` to the coordinator warning using the worker ID and HTTP status to find the probe error code and `errno`. Healthy heartbeats do not produce a record per interval.
+3. Follow `execution_started.execution_id` from the coordinator to the worker. Each `fragment_dispatch` identifies the stage, logical fragment, destination RPC address, and replay flag. The worker records the start and terminal outcome. Fields unavailable at an event are JSON `null`. Worker-local events use `execution_id` to join back to the coordinator's public `job_id`.
+4. On success, inspect rows out, operator output bytes, scanned bytes, elapsed microseconds, spilled bytes, and peak memory. On Linux the FD peak is a process-wide sample taken at fragment boundaries and approximately every `100 ms` during execution. Concurrent fragments share the process count and a shorter spike can fall between samples. When the Linux `procfs` directory size is zero, the sampler counts entries in `/proc/self/fd` and excludes the descriptor it opened for the count. Unsupported measurements are `null`.
+5. On failure, match the error code and available OS `errno` to a resource event. File categories distinguish retained exchange frames, receiver batches, operator spill, and data files. Transport probe errors identify sockets. Recovery records identify a fragment replay or a job retry.
+
+The default filter is `warn,goose_execution=info`. Set `RUST_LOG=warn,goose_execution=off` on the coordinator and every worker for a logging-disabled comparison. Execution events omit SQL, credentials, request bodies, and row data.
+
+## 9. Common Failure Modes & Quick Triage
 
 | Symptom | Likely Cause | Action |
 | --- | --- | --- |

@@ -114,7 +114,7 @@ The gate wasn't designed in a day. The first regression line was “10% and 0.1 
 
 Of course, 3% is still just a line, and something will always land near it. Once, a change measured 2.92% faster, where we'd agreed that 3% faster was worth a full 121-query run. That gap is invisible inside the noise of three pairs. All we could do was write the rule down first, run 3 more pairs so each order had 3, and decide on the median of all 6. It came out 2.53% faster, so no full run. Statistics doesn't give you certainty. It tells you how often you'll be wrong, and lets you choose in advance which way you'd rather be wrong. **Faster isn't a number. It's a distribution.** We're happy to argue about which of our rules are too loose and which are too strict.
 
-Next time we'll look at a different kind of line: a hard-coded 65% threshold in our aggregation. We swept it with synthetic data, and for narrow tables at 55–65% uniqueness the fixed threshold picked the wrong path, one 1.7–2.0× slower than the alternative. Why a fixed threshold builds a performance cliff is the subject of the next post.
+End-to-end wall time and peak RSS tell us whether a query got slower, not where it stalled while it was running. Next time, in [Giving a query a heart monitor](/blog/2026/query-heart-monitor), we'll sample cumulative operator-edge counters over time so we can watch bytes move through a live plan — and catch a three-second single-threaded flatline that `EXPLAIN ANALYZE` hid completely.
 
 ---
 

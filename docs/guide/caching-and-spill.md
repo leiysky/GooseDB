@@ -1,44 +1,88 @@
-# Caching, Memory Budgets & External Spill
+---
+title: Memory Budgets, Cache & Spill
+description: Configure per-query memory limits, two-tier object caching, and LZ4 disk spill across the goose CLI, pygoose, and stateless clusters.
+---
 
-GooseDB keeps local disk untouched by default unless you enable object caching (`--cache-dir`) or external spill (`--scratch-dir`).
+# Memory Budgets, Cache & Spill
 
-## Directory Layout (`--scratch-dir` & `--cache-dir`)
+GooseDB performs zero local disk writes by default unless you configure `--scratch-dir` or `--cache-dir`. Every query runs inside an explicit memory budget and either spills intermediate operator state to compressed scratch files or fails cleanly with `MemoryLimitExceeded` before exhausting host RAM.
 
-When `--scratch-dir <DIR>` (`GOOSE_SCRATCH_DIR`) is configured, GooseDB derives disposable subdirectories (the control plane writes no durable job files):
+## Quick Configuration Examples
 
-| Derived Path | Purpose | Override |
+### `goose` CLI
+
+```sh
+goose sql \
+  --memory-limit 2GiB \
+  --scratch-dir /var/tmp/goose \
+  --cache-disk 4GiB \
+  --cache-memory 512MiB \
+  "SELECT l_orderkey, SUM(l_extendedprice) FROM 's3://bucket/lineitem/*.parquet' GROUP BY 1"
+```
+
+### Python (`pygoose`)
+
+```python
+import pygoose
+
+with pygoose.connect(
+    workspace="./Goosefile",
+    memory_limit_bytes=2 * 1024 * 1024 * 1024,  # 2 GiB
+    num_threads=4,
+    scratch_dir="/var/tmp/goose-py",
+) as db:
+    db.sql("CALL tpch(9)").show()
+```
+
+### Coordinator & Stateless Workers
+
+```sh
+goose serve -w /etc/goose/Goosefile --http 0.0.0.0:8080 \
+  --cluster-token-file /etc/goose-auth/cluster-token \
+  --token-file /etc/goose-auth/client-token \
+  --memory-limit 1GiB --scratch-dir /scratch
+
+goose worker --join http://coordinator:8080 \
+  --cluster-token-file /etc/goose-auth/cluster-token \
+  --scratch-dir /scratch
+```
+
+## Scratch & Cache Directory Layout
+
+When `--scratch-dir <DIR>` (`GOOSE_SCRATCH_DIR`) or `scratch_dir="..."` is set, GooseDB derives disposable subdirectories and writes zero durable control-plane state:
+
+| Path | Role | Override |
 | --- | --- | --- |
-| `<DIR>/cache` | Two-tier sparse object block cache (skipped on Linux `tmpfs`/`ramfs` unless `--cache-dir` is explicit) | `--cache-dir` / `GOOSE_CACHE_DIR` |
-| `<DIR>/spill` | Per-query LZ4 operator spill files | `GOOSE_SCRATCH_DIR` |
-| `<DIR>/results` | Ephemeral oversized `SELECT` spills (`goose serve`; purged on startup) | — |
+| `<DIR>/spill` | Per-query LZ4-compressed operator spill runs, unlinked as readers finish | `GOOSE_SCRATCH_DIR` |
+| `<DIR>/cache` | Two-tier sparse object cache (skipped automatically on Linux `tmpfs`/`ramfs` unless `--cache-dir` is explicit) | `--cache-dir` / `GOOSE_CACHE_DIR` |
+| `<DIR>/results` | Ephemeral oversized result buffers on `goose serve` (purged on startup) | — |
 
-Omitting `--scratch-dir` and `--cache-dir` performs zero local disk writes (oversized coordinator results stay in `memory://job_<id>.parquet`).
+To prevent lock contention on shared hosts, CLI commands scope cache files under `<cache_dir>/<scope>/`:
+
+- `goose sql`: `<cache_dir>/sql/`
+- `goose serve`: `<cache_dir>/coordinator/`
+- `goose worker`: `<cache_dir>/workers/<blake3>/`
+- Embedded `pygoose` / `goose-dataframe`: `<scratch_dir>/cache/` per `Database` handle
 
 ## Two-Tier Object Cache
 
-Splits cached files under `<cache_dir>/<scope>/` (or `<scratch_dir>/cache/` per embedded database) so scans never evict hot metadata:
+GooseDB splits cached remote objects into two sparse files so large table scans never evict hot footers or Iceberg metadata:
 
-| Cache File | Contents | RAM Share | Disk Share | Block Size |
+| Tier File | Cached Data | RAM Share | Disk Share | Block Size |
 | --- | --- | --- | --- | --- |
-| `metadata.cache` | Parquet footers, PageIndex, Iceberg manifests, Puffin DVs | `cache_memory / 8` (default `32 MiB`) | `max(cache_disk / 8, 3 MiB)` | `128 KiB` |
-| `blocks.cache` | Columnar data blocks | `0 B` (disk-only) | `cache_disk - hot_disk` | `256 KiB` |
+| `metadata.cache` | Parquet footers, page indexes, Iceberg manifests, Puffin deletion vectors | `cache_memory / 8` (default `32 MiB`) | `max(cache_disk / 8, 3 MiB)` | `128 KiB` |
+| `blocks.cache` | Columnar data chunks | `0 B` (disk-only) | `cache_disk - hot_disk` | `256 KiB` |
 
-| Flag | Env Var | Default | Notes |
-| --- | --- | --- | --- |
-| `--cache-dir` | `GOOSE_CACHE_DIR` | `<scratch-dir>/cache` (skipped on Linux `tmpfs`/`ramfs`) or off | Created on first miss (`0700`), closed warm on exit; explicit path works on any mount |
-| `--cache-disk` | `GOOSE_CACHE_DISK` | `1GiB` (`min(1GiB, cgroup / 8)`) | Total disk capacity across both cache files |
-| `--cache-memory` | `GOOSE_CACHE_MEMORY` | `256MiB` (`min(256MiB, cgroup / 4)`) | Managed cache RAM (`L1 = cache_memory / 8`) |
+- **Defaults**: `--cache-disk` (`GOOSE_CACHE_DISK`) defaults to `1GiB` (`min(1GiB, cgroup / 8)` in a container) and `--cache-memory` (`GOOSE_CACHE_MEMORY`) defaults to `256MiB` (`min(256MiB, cgroup / 4)`).
+- **Consistency & singleflight**: Cache keys include the remote object version (`ETag` / generation), coalescing concurrent misses into one fetch and bypassing unversioned objects. Remote metadata leases cache up to `4,096` entries for `2 seconds` and invalidate immediately on writes.
+- **Pressure fallback**: Under heavy disk I/O contention, lookups that exceed bounded admission waits fall back directly to the object store (`goose_object_cache_*_read_admission_fallbacks` on `/metrics`).
 
-- **Versioned keys & singleflight**: Keys hash `(namespace, object_key, block_size, version)` (unversioned objects bypass cache); concurrent misses coalesce into one fetch and abort on mid-read mutation.
-- When disk read slots are busy, metadata reads wait up to 200 ms and scan reads up to 1 s. Each tier permits up to 1,024 waiting readers.
-- The `goose_object_cache_metadata_read_admission_fallbacks` and `goose_object_cache_scan_read_admission_fallbacks` counters count backing-store read batches started after at least one disk-cache lookup in the batch was rejected under pressure. Cold misses add zero. Multiple rejected blocks in one batch count once.
-- `goose_object_cache_inner_get_requests` counts successful backing-store reads. `goose_object_cache_inner_bytes_transferred` counts the bytes those reads returned. Both include Iceberg table metadata discovery. To measure HTTP traffic across all attempts, including retries and partial responses, use the object server’s request and response-body counters. The s1 benchmarks use the change in its GET and Range response-body byte totals over each run.
-- **Metadata leases & recovery**: Remote object stores memoize up to `4,096` object metadata leases for `2 seconds` (invalidated on writes/CAS conflicts); `.goose`, HTTP(S), and local paths always probe fresh. Corrupted cache files rebuild automatically (`<cache_dir>/workers/<blake3>` per worker).
+## Memory Budgets, Cgroups & External Spill
 
-## Memory Budgets & External Spill
+- **Per-query budgets (`--memory-limit` / `memory_limit_bytes`)**: On bare metal without an explicit flag, local memory is unbounded. Inside a Linux cgroup with limit `L`, `--memory-limit` defaults to `L / 2` for `goose sql` and `L / 8` per execution slot (`4` slots = `L / 2` total) for `goose serve` and `goose worker`.
+- **Disk vs. `tmpfs` scratch in containers**: Mount a disk-backed volume (such as Kubernetes `emptyDir: {}`, not `medium: Memory`) on `--scratch-dir`. When scratch or explicit cache directories sit on Linux `tmpfs`/`ramfs`, GooseDB charges those bytes against the `L / 2` container RAM envelope so queries raise a typed `MemoryLimitExceeded` error (HTTP `507`) instead of triggering a kernel OOM kill.
+- **LZ4 external spill & crash cleanup**: When a hash join, hash aggregation, sort, window, or `DISTINCT`/set operator reaches its memory reservation, GooseDB spills `4 MiB` LZ4-compressed, CRC32-verified chunks under `<scratch_dir>/spill/.goose-spill-<run-id>/`. Each active query holds a directory `flock` so the next startup automatically reclaims orphan files left by a `SIGKILL`.
+- **Distributed OOM retry**: On `goose serve`, a read-only distributed query that hits `MemoryLimitExceeded` automatically retries once with `2×` workers (up to `--max-workers`).
+- **Decompressed scan ceiling**: Set `--default-max-scan <SIZE>` on `goose serve` or `limits.max_scan_bytes` on `/api/v1/jobs` to cap total decompressed scan volume per query.
 
-- **Per-query memory budget**: `--memory-limit` (`GOOSE_MEMORY_LIMIT`) defaults to `L / 2` of Linux cgroup limit `L` for standalone `goose sql`, `L / 8` per slot (`L / 2` across `4` slots) for `goose serve` and `goose worker`, and unbounded on bare metal (explicit limits override automatic slot division up to the container envelope). Tracks shared buffer slices once and releases on completion, error, or cancellation; without `--scratch-dir`, local disk stays untouched and OOM raises `MemoryLimitExceeded` (HTTP `507`) with `--scratch-dir <DIR>` spill guidance (`goose serve` retries read-only queries with `2×` workers up to `--max-workers`).
-- **Shared container envelope (`tmpfs` vs disk)**: In a finite cgroup (`L`), active query reservations, opened object-cache tiers, prefetched column chunks (`<= L / 32`), spill writer buffers, and RAM-backed (`tmpfs`/`ramfs`) spill or explicit cache files share `L / 2` (raising typed `MemoryLimitExceeded` instead of kernel OOM when RAM-backed scratch fills), while disk-backed `--scratch-dir` spills outside that RAM budget. Idle scan buffers share a separate `L / 64` cap; cache misses bypass tiers that exceed remaining headroom, and tiny containers disable default object caching when minimum worker queues exceed budget.
-- **Local materialization admission**: In a finite cgroup, local coordinator queries with growing state (joins, sorts, windows, `DISTINCT`, set operations, grouped, ordered-set `MODE`/`PERCENTILE_DISC`, or holistic/collection aggregates) queue against estimated input and state capacity while pure streaming scans proceed immediately; waiting queries honor cancellation and deadlines.
-- **LZ4 disk spill & orphan recovery (`--scratch-dir`)**: Creates `<scratch_dir>/spill/.goose-spill-<run-id>/` lazily on first spill (`4 MiB` LZ4 chunks + CRC32), unlinks consumed run/partition files when their last reader drops, and holds a Unix directory `flock` per live query so startup reclaims `SIGKILL`-abandoned directories across hash aggregation (`4..=64` partitions, depth `6`), Grace hash join (`Inner`/`Left`/`Right`/`Full`/`LeftSemi`/`LeftAnti`, depth `6`), external sort (fan-in `32`), window (`8` partitions, depth `6`), and set/distinct (`limit / 4`) operators.
-- **Scan decompression limit**: `--default-max-scan` (`max_scan_bytes`) caps total logical bytes decompressed/generated across scans.
+See [Memory and Spilling Architecture](/architecture/memory) for reservation internals and [CLI Subcommands, Flags & TOML](/reference/cli) for all byte-size flags.

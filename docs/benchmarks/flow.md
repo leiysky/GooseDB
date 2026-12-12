@@ -11,7 +11,13 @@ import FlowReplay from '../.vitepress/theme/components/FlowReplay.vue'
 
 # Execution flow (preview)
 
-Interactive replay of real SF100 **TPC-H Q9** (20 ms per-thread traces before and after PR #251) and **TPC-H Q1** execution traces (`goose-flow-v0` JSONL). Drag or drop any local `.jsonl` trace onto the canvas to inspect your own runs.
+Interactive replay of real SF100 **TPC-H Q9** (20 ms per-thread traces before and after PR #251) and **TPC-H Q1** execution traces (`goose-flow-v0` JSONL). Record a local `.jsonl` trace with `GOOSE_FLOW_SAMPLE_MS` and `GOOSE_FLOW_SAMPLE_OUT` (see the [Profiling guide](/guide/profiling)), then drag or drop it onto the canvas to inspect your own runs:
+
+```sh
+GOOSE_FLOW_SAMPLE_MS=20 \
+  GOOSE_FLOW_SAMPLE_OUT=trace.jsonl \
+  goose sql "SELECT count(*) FROM sample.tpch.lineitem"
+```
 
 <FlowReplay />
 

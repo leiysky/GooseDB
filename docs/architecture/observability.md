@@ -1,6 +1,6 @@
 # Observability
 
-GooseDB explains what a query did in three ways. `EXPLAIN ANALYZE` shows the plan with measured costs. `goose profile` records CPU and waits for one local query. The `/metrics` endpoint exposes counters for running services. All three attribute cost to plan nodes or resources, so a slow query can be traced to the operator or device that caused it.
+GooseDB explains what a query did across four surfaces: `EXPLAIN ANALYZE` joins plan estimates to measured operator costs, `goose profile` captures timelines and CPU samples, `goose-flow-v0` traces sample live edge throughput over time, and `/metrics` exposes service counters. Each surface attributes work to plan nodes, threads, or devices so bottlenecks trace directly to the operator or resource responsible.
 
 ## Analyzed plans
 
@@ -68,17 +68,6 @@ the same coordinator binary started with `GOOSE_SHUFFLE_PROFILE=0` to measure
 collection overhead. A disabled or incomplete capture has no CPU percentage.
 A concurrent production workload needs independent query-level CPU attribution.
 
-## Metrics
-
-Coordinators and workers expose Prometheus metrics at `/metrics`. Tenant metrics use the `goose_tenant_*` prefix. I/O scheduler metrics are listed in [Storage and formats](storage.md#io-scheduling).
-
-## Code entry points
-
-- `crates/goose-ir/src/timeline.rs`: timeline observer.
-- `crates/goose-cli/src/profile/`: `goose profile`.
-- `crates/goose-exec/src/metrics.rs`, `metrics/`: operator metrics.
-- `crates/goose-control/src/metrics.rs`: Prometheus endpoint.
-
 ### Fragment long tails
 
 The offline report shows fragment dispatch attempts by stage. Start and end are offsets from one monotonic coordinator clock. Input rows sum the rows emitted by the fragment's leaf operators. A failed attempt with no reply has unknown input rows. A replay counts as another dispatch. A whole-query restart marks the surviving capture as incomplete.
@@ -129,3 +118,21 @@ The coordinator accumulates maxima over all attempts before trimming task detail
 This works with detailed sampling off. A missing worker, discarded attempt, fragment
 failure or replay, incomplete graph or inconsistent timing yields `unavailable`
 with a reason. Older captures without a graph retain their fragment statistics.
+
+## Execution flow sampling
+
+The `goose-flow-v0` trace sampler records periodic JSON Lines snapshots of live operator-edge throughput, memory reservations, and per-thread CPU activity for the [Execution flow replay](/benchmarks/flow) (see the [Profiling guide](/guide/profiling)). Sampling activates only when both `GOOSE_FLOW_SAMPLE_MS` (`> 0` interval in milliseconds) and `GOOSE_FLOW_SAMPLE_OUT` (output file path) are set in `GlobalContext`; when disabled, hot operator paths check one relaxed atomic counter (`ACTIVE_SAMPLERS`) without allocating or spawning a thread.
+
+At query start, the sampler writes a header line with the physical plan DAG and an FNV-1a `query_hash` (omitting raw SQL text). Each subsequent frame emits cumulative operator counters (`rows_in`, `rows_out`, `bytes_in`, `bytes_out`) plus worker resource rows (`mem_bytes` reserved in `MemoryPool`, live spill `disk_bytes`, `s3_bytes_read`, `prefetch_bytes`, and `cpu_busy`), augmented on 64-bit Linux and macOS local runs with a per-thread `threads` breakdown (`id`, `cpu_busy`, and active plan node `op`).
+
+## Metrics
+
+Coordinators and workers expose Prometheus metrics at `/metrics`. Tenant metrics use the `goose_tenant_*` prefix. I/O scheduler metrics are listed in [Storage and formats](storage.md#io-scheduling).
+
+## Code entry points
+
+- `crates/goose-ir/src/timeline.rs`: timeline observer.
+- `crates/goose-cli/src/profile/`: `goose profile`.
+- `crates/goose-exec/src/metrics.rs`, `metrics/`: operator metrics.
+- `crates/goose-exec/src/flow.rs`: `goose-flow-v0` execution flow sampler.
+- `crates/goose-control/src/metrics.rs`: Prometheus endpoint.

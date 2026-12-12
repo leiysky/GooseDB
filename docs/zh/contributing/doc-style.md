@@ -20,7 +20,7 @@ source: /contributing/doc-style
 ## 3. 术语与产品命名
 - 正文和标题统一使用产品名 **GooseDB**；`goose` 仅指命令行二进制程序，`pygoose` 指 Python 包。
 - 第一次出现的术语给一句话定义，用普通词解释，例如：「morsel：一次调度的工作单元，通常是一个行组的一部分。」
-- 术语表放在 `docs/reference/glossary.md`（[Glossary](/reference/glossary)），正文第一次出现时链接过去。
+- 术语表放在 `docs/reference/glossary.md`（[术语表 (EN)](/reference/glossary)），正文第一次出现时链接过去。
 - 同一个东西只用一个名字。代码里的类型名用反引号，正文里优先用普通名词（「内存池」，必要时附 `MemoryPool`）。
 
 ## 4. 数字和常量

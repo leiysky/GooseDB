@@ -1,6 +1,11 @@
+---
+title: Sample Datasets
+description: Built-in stateless tpch, telemetry, and market sample catalogs, 30 analytical queries, CALL dbgen materialization, and source-checkout Parquet generation.
+---
+
 # Built-in Sample Datasets
 
-goose includes three stateless O(1)-seek sample datasets (`tpch`, `telemetry`, `market`) and 30 built-in analytical queries.
+GooseDB includes three stateless O(1)-seek sample datasets (`tpch`, `telemetry`, `market`) and 30 built-in analytical queries.
 
 - **Defaults & bounds**: seed `0x5450_4348_3230_3236` (`6075429874681524790`), `sf = 0.01`, valid `0.0..=1_000.0` (`sf = 0` gives 0 rows).
 - **Execution**: identical results across single-thread, parallel, and worker scans, with projection pushdown, O(1) `COUNT(*)`, deadlines, and scan-byte budgets.
@@ -25,7 +30,7 @@ goose includes three stateless O(1)-seek sample datasets (`tpch`, `telemetry`, `
 
 ## Querying Sample Datasets
 
-Every session includes a read-only `sample` catalog (`sf = 0.01`; `mount sample ...` shadows it and `unmount sample` restores it), or mount custom `sf`/`seed` (always `read_only = true`; rejects `auth`, `endpoint`, `prefix`, `warehouse`):
+Every session includes a read-only `sample` catalog (`sf = 0.01`; `mount sample ...` shadows it and `unmount sample` restores it). You can also mount a custom `sf` or `seed` (always `read_only = true`; rejects `auth`, `endpoint`, `prefix`, and `warehouse`):
 
 ```sh
 goose "CALL tpch(6)"
@@ -54,10 +59,10 @@ SELECT symbol, venue FROM sample('market', 'instruments', sf => 0.01, seed => 42
 
 ```sql
 CALL dbgen(sf = 0.01);
-CALL dbgen(0.1, location = './demo.goose');
 CALL dbgen(0.01, tables = ('region', 'nation'), format = 'parquet', location = './out');
+CALL dbgen(0.1, location = './demo.goose');
 CALL load_sample('telemetry', sf = 0.05, temp = true);
-CALL load_sample('market', 0.01, location = './market.goose', overwrite = true);
+CALL load_sample('market', 0.01, format = 'parquet', location = './market_out', overwrite = true);
 ```
 
 Both `key = value` and `key => value` accept 12 canonical options (16 keys with aliases):
@@ -76,7 +81,7 @@ Both `key = value` and `key => value` accept 12 canonical options (16 keys with 
 | `catalog` | `database` | active database | Target mounted catalog alias |
 | `schema` | — | active namespace | Target schema |
 
-Validates permissions, paths, and conflicts before writing (`goose serve` rejects `temp = true` / `format = 'temp'` / `'memory'`), returning `(table_name UTF8, rows INT64, format UTF8, bytes INT64, status UTF8)`. See [Workspace DSL](/reference/workspace-dsl).
+GooseDB validates permissions, paths, and conflicts before writing (`goose serve` rejects `temp = true` and `format = 'temp'` / `'memory'`), returning `(table_name UTF8, rows INT64, format UTF8, bytes INT64, status UTF8)`. See [Workspace DSL](/reference/workspace-dsl).
 
 ## Built-In Queries
 
@@ -87,19 +92,22 @@ EXPLAIN ANALYZE VERBOSE CALL sample_query('market', 1);
 ```
 
 - `CALL tpch(1..=22)` runs TPC-H; `CALL sample_query('telemetry'|'market', 1..=4)` exercises `Variant`/`UNNEST`/`PIVOT` and `LEFT ASOF JOIN`/`QUALIFY`.
-- Unqualified names resolve in the active namespace first, then fall back to `sample.<dataset>.<table>` (allowed read-only; `CALL dbgen`/`load_sample` are blocked).
+- Unqualified names resolve in the active namespace first, then fall back to `sample.<dataset>.<table>` (allowed read-only; `CALL dbgen` and `CALL load_sample` are blocked under read-only mode).
 
-## Generate local TPC-H Parquet files
+## Generate Local TPC-H Parquet Files (Source Checkout Required)
 
-From the repository root, run the Rust generator with a fresh output directory.
+> [!NOTE]
+> `cargo x tpchgen` is an internal workspace `xtask` tool that requires a **GooseDB git repository source checkout** and **Rust 1.98.0+**. To materialize TPC-H Parquet files from `pygoose` or a standalone `goose` binary without a source checkout, run `CALL dbgen(sf = 1.0, format = 'parquet', location = './tpch-sf1')` above.
+
+From the repository root, run the Rust generator with a fresh output directory:
 
 ```sh
 cargo x tpchgen --sf 1 --out /tmp/tpch-sf1
 cargo x tpchgen --sf 1 --zipf 1.2 --seed 42 --correlate --out /tmp/tpch-skew
 ```
 
-Each directory contains the eight tables as Zstandard Parquet files and a JSON manifest with the settings and row counts. Mount it as a directory to run SQL. The default preserves the base generator's rows. A positive `--zipf s` draws the customer for each order from all customer keys with probability proportional to `rank^-s`. The seed permutes customer ranks across the key space and selects the order assignments. Adding `--correlate` assigns five equally sized customer rank bands (within one row) to market segments. The most popular fifth belongs to BUILDING, so a dimension filter can select a much larger share of orders.
+Each directory contains the eight tables as Zstandard Parquet files and a JSON manifest with the settings and row counts. Mount it as a directory to run SQL. The default preserves the base generator's rows. A positive `--zipf s` draws the customer for each order from all customer keys with probability proportional to `rank^-s`. The seed permutes customer ranks across the key space and selects the order assignments. Adding `--correlate` assigns five equally sized customer rank bands (within one row) to market segments. The most popular fifth belongs to `BUILDING`, so a dimension filter can select a much larger share of orders.
 
-The supported scale range is 0.001 through 1000. Some very small fractional scales produce duplicate part/supplier pairs in the base data and are rejected. SF0.01 is suitable for a small fixture.
+The supported scale range is `0.001` through `1000`. Some very small fractional scales produce duplicate part/supplier pairs in the base data and are rejected. `SF 0.01` is suitable for a small fixture.
 
-For parallel generation, run one process per shard with the same settings, a distinct output directory and `--part 1 --parts N` through `--part N --parts N`. Read each table across all shard directories. Shard 1 owns the nation and region rows. The combined rows match single-process generation with the same settings.
+For parallel generation, run one process per shard with the same settings, a distinct output directory, and `--part 1 --parts N` through `--part N --parts N`. Read each table across all shard directories. Shard 1 owns the `nation` and `region` rows. The combined rows match single-process generation with the same settings.

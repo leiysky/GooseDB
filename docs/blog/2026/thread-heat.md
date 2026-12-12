@@ -13,13 +13,16 @@ outline: [2, 3]
 aside: true
 sidebar: false
 prev:
-  text: "Giving a query a heart monitor"
-  link: /blog/2026/query-heart-monitor
+  text: "Cardinality estimation: the annoying part of join ordering"
+  link: /blog/2026/cardinality-estimation
+next:
+  text: "Single-node performance, part 1: 121 queries vs DuckDB at SF100"
+  link: /blog/2026/single-node-performance
 ---
 
-In the previous post, [Giving a query a heart monitor](/blog/2026/query-heart-monitor), the Q9 CPU curve had a flat stretch: CPU busy sat at about 6%, which is almost exactly 1/16. One core out of sixteen was working.
+In [Giving a query a heart monitor](/blog/2026/query-heart-monitor), the Q9 CPU curve had a flat stretch: CPU busy sat at about 6%, which is almost exactly 1/16. One core out of sixteen was working.
 
-An aggregate curve tells you how busy the machine is. It can't tell you who is busy, or on whose behalf. Last time we found the cause by reading code, guessing, and checking, and traced it to a single-threaded scan while an aggregation was being prepared. This time we wanted the chart to answer the question directly, so the flow replay gained a per-thread CPU heat map. Below, the same Q9 is drawn twice from two real traces, once before the fix and once after.
+An aggregate curve tells you how busy the machine is. It can't tell you who is busy, or on whose behalf. In that post we found the cause by reading code, guessing, and checking, and traced it to a single-threaded scan while an aggregation was being prepared. This time we wanted the chart to answer the question directly, so the flow replay gained a per-thread CPU heat map. Below, the same Q9 is drawn twice from two real traces, once before the fix and once after.
 
 ## One row per thread
 

@@ -1,0 +1,205 @@
+# Functions Reference
+
+GooseDB provides vectorized scalar, aggregate, window, and table functions across numeric, string, temporal, binary, and semi-structured `Variant` columns. See [SQL Type Rules](/reference/sql/type-rules) for overload resolution and implicit widening, and [Query Syntax](/reference/sql/queries) for clause grammar.
+
+## Numeric & Math
+
+Arithmetic functions check integer and decimal overflow (`SQLSTATE 22003`) and division by zero (`22012`). Mixed exact and floating-point operands widen to `Float64`.
+
+| Function / Signature | Return Type | Description |
+| --- | --- | --- |
+| `ABS(x)` | Same as `x` | Checked absolute value (overflows on minimum signed integers). |
+| `ROUND(x[, digits])` | Same numeric type | Rounds to `digits` fractional places (default `0`), breaking ties half-away-from-zero. |
+| `TRUNC(x)` | Same numeric type | Truncates fractional digits toward zero. |
+| `FLOOR(x)` | Same numeric type | Largest integer value less than or equal to `x`. |
+| `CEIL(x)` / `CEILING(x)` | Same numeric type | Smallest integer value greater than or equal to `x`. |
+| `SIGN(x)` | Same numeric or float type | Returns `-1`, `0`, or `1` according to the sign of `x` (preserves `NaN` on floats). |
+| `MOD(a, b)` / `a % b` | Common numeric type | Checked division remainder with the dividend's sign (`-7 % 2 = -1`). |
+| `a DIV b` | Common integer or `Decimal` | Exact integer quotient truncated toward zero (`Decimal(20, 0)` for signed + `UInt64`; `Decimal(38, 0)` when a `Decimal` operand is present). |
+| `POWER(x, y)` / `POW(x, y)` | `Float64` | Raises `x` to the power `y`. |
+| `SQRT(x)` | `Float64` | Square root of `x`. |
+| `EXP(x)` | `Float64` | Exponential `e^x`. |
+| `LN(x)` | `Float64` | Natural logarithm (base `e`). |
+| `LOG10(x)` | `Float64` | Base-10 logarithm. |
+| `LOG2(x)` | `Float64` | Base-2 logarithm. |
+
+## String, Binary & Regex
+
+Character positions in `SUBSTR`, `LEFT`, `RIGHT`, and `LENGTH` count Unicode scalar values rather than UTF-8 bytes. Regular expressions enforce a `2 MiB` compiled automaton limit.
+
+### String & Binary Functions
+
+| Function / Signature | Return Type | Description |
+| --- | --- | --- |
+| `UPPER(s)` | `Utf8` | Converts Unicode characters to uppercase. |
+| `LOWER(s)` | `Utf8` | Converts Unicode characters to lowercase. |
+| `LENGTH(x)` / `CHAR_LENGTH(s)` | `Int64` | Counts Unicode scalar values for text inputs, or byte length for `Binary`. |
+| `OCTET_LENGTH(x)` / `STRLEN(s)` | `Int64` | Counts raw UTF-8 or binary bytes. |
+| `LEFT(s, n)` | `Utf8` | First `n` characters (`0` returns `""`; negative `n` drops `\|n\|` trailing characters). |
+| `RIGHT(s, n)` | `Utf8` | Last `n` characters (`0` returns `""`; negative `n` drops `\|n\|` leading characters). |
+| `SUBSTR(s, pos[, len])` / `SUBSTRING(...)` | `Utf8` | Substring clipped to `s`. Position `1` is the first character, `0` is immediately before it, and `-1` is the last character. |
+| `TRIM(s)` / `LTRIM(s)` / `RTRIM(s)` | `Utf8` | Strips both, leading, or trailing whitespace (or specified trim characters in `TRIM`). |
+| `LPAD(s, len[, pad])` | `Utf8` | Left-pads or truncates `s` to `len` characters (default pad `' '`). |
+| `RPAD(s, len[, pad])` | `Utf8` | Right-pads or truncates `s` to `len` characters (default pad `' '`). |
+| `REVERSE(s)` | `Utf8` | Reverses Unicode scalar values in `s`. |
+| `REPEAT(s, n)` | `Utf8` | Repeats `s` `n` times. |
+| `CONCAT(a, ...)` | `Utf8` | Concatenates arguments, skipping `NULL` values. |
+| `a \|\| b` | `Utf8` | Strict `Utf8` concatenation that propagates `NULL`. |
+| `CONCAT_WS(sep, a, ...)` | `Utf8` | Joins non-`NULL` arguments with `sep` (`NULL` separator returns `NULL`). |
+| `REPLACE(s, from, to)` | `Utf8` | Replaces all non-overlapping occurrences of `from` with `to`. |
+| `SPLIT_PART(s, delim, index)` | `Utf8` | Returns the 1-based token from splitting `s` on `delim` (negative indices count from the end). |
+| `STRING_SPLIT(s, delim)` | `Variant` | Splits `s` on `delim` into a `Variant` array of strings (aliases: `STR_SPLIT`, `STRING_TO_ARRAY`). |
+| `STARTS_WITH(s, prefix)` | `Boolean` | Returns `TRUE` when `s` begins with `prefix`. |
+| `ENDS_WITH(s, suffix)` | `Boolean` | Returns `TRUE` when `s` ends with `suffix`. |
+| `CONTAINS(s, needle)` | `Boolean` | Returns `TRUE` when `needle` occurs anywhere in `s`. |
+| `STRPOS(s, sub)` / `INSTR(s, sub)` | `Int64` | 1-based character index of the first match, or `0` when absent (SQL `POSITION(sub IN s)` is also supported). |
+| `HEX(x)` | `Utf8` | Encodes `Binary`, `Utf8`, or integer input as hexadecimal text. |
+| `UNHEX(s)` | `Binary` | Decodes an even-length hexadecimal string into `Binary`. |
+
+### Pattern Matching & Regular Expressions
+
+Regex functions accept optional flag characters `'i'` (case-insensitive) and `'c'` (case-sensitive), plus `'g'` (global replacement) in `REGEXP_REPLACE`.
+
+| Function / Operator | Return Type | Description |
+| --- | --- | --- |
+| `s [NOT] LIKE pat [ESCAPE c]` | `Boolean` | Case-sensitive SQL wildcard match (`%` any sequence, `_` single character). |
+| `s [NOT] ILIKE pat [ESCAPE c]` | `Boolean` | Case-insensitive SQL wildcard match. |
+| `s ~ pat` / `s !~ pat` | `Boolean` | Case-sensitive regular expression match / negated match. |
+| `s ~* pat` / `s !~* pat` | `Boolean` | Case-insensitive regular expression match / negated match. |
+| `REGEXP_LIKE(s, pat[, flags])` | `Boolean` | Returns `TRUE` if `pat` matches `s` (alias: `REGEXP_MATCHES`). |
+| `REGEXP_EXTRACT(s, pat[, group[, flags]])` | `Utf8` | Extracts capture `group` (default `0` for the whole match), or `""` / `NULL` on no match. |
+| `REGEXP_REPLACE(s, pat, repl[, flags])` | `Utf8` | Replaces the first match (or every match when `flags` includes `'g'`) with `repl`. |
+
+## Date, Timestamp & Time-Series
+
+All temporal types and functions operate in UTC. Arithmetic accepts compound intervals such as `DATE '2024-01-31' + INTERVAL '1 month 2 days'`.
+
+| Function / Expression | Return Type | Description |
+| --- | --- | --- |
+| `NOW()` / `CURRENT_TIMESTAMP` | `TimestampMicros` | Statement-level UTC timestamp in microseconds. |
+| `CURRENT_DATE` | `Date32` | Statement-level UTC calendar date. |
+| `EXTRACT(field FROM x)` / `DATE_PART(unit, x)` | `Int64` / `Float64` | Extracts `YEAR`, `QUARTER`, `MONTH`, `WEEK` (`ISOWEEK`), `DAY`, `DOY` (`DAYOFYEAR`), `DOW` (`DAYOFWEEK`), `ISODOW`, `HOUR`, `MINUTE`, `SECOND`, `MILLISECOND`, `MICROSECOND`, or `EPOCH` (seconds as `Float64`). |
+| `DATE_TRUNC(unit, x)` | `Date32` / `TimestampMicros` | Truncates `x` to `unit` (`week` aligns to ISO Monday). |
+| `DATE_BIN(INTERVAL '...', ts[, origin])` | `TimestampMicros` | Bins `ts` into fixed interval strides aligned to `origin` (defaults to the Unix epoch `1970-01-01 00:00:00Z`). |
+| `TIME_BUCKET(INTERVAL '...', ts[, origin])` | `Date32` / `TimestampMicros` | Buckets `ts` by fixed or calendar-month intervals (defaults to Monday `2000-01-03` for fixed durations and `2000-01-01` for month widths). |
+| `DATEADD(unit, count, x)` / `DATE_ADD(...)` | `Date32` / `TimestampMicros` | Adds `count` units (identifier or string literal) to `x`. |
+| `DATEDIFF(unit, start, end)` / `DATE_DIFF(...)` | `Int64` | Signed boundary difference between `start` and `end` in `unit`. |
+| `x +/- INTERVAL '...'` | `Date32` / `TimestampMicros` | Adds or subtracts single or compound intervals. |
+| `date +/- n` / `date1 - date2` | `Date32` / `Int64` | Shifts a `DATE` by `n` integer days, or subtracts two dates to produce `Int64` days. |
+| `STRFTIME(x, fmt)` | `Utf8` | Formats a `Date32` or `TimestampMicros` value using `strftime` specifiers. |
+| `STRPTIME(text, fmt)` / `TRY_STRPTIME(text, fmt)` | `TimestampMicros` | Parses `text` with `fmt`; `TRY_STRPTIME` returns `NULL` on malformed input. |
+| `DATE_PARSE(text, fmt)` | `TimestampMicros` | Parses timestamps using format specifiers (`%Y`, `%c`, `%i`, `%s`, `%b`, `%M`, `%f` up to 9 fractional digits). |
+| `FROM_UNIXTIME(seconds)` | `TimestampMicros` | Converts Unix epoch seconds to a UTC `TimestampMicros`. |
+
+## Conditional, Null, Type & Encoding
+
+Conditional expressions unify branch types according to [SQL Type Rules](/reference/sql/type-rules). `TRY(expr)` catches per-row evaluation errors while preserving query cancellation and memory limits.
+
+| Function / Expression | Return Type | Description |
+| --- | --- | --- |
+| `CASE [x] WHEN ... THEN ... [ELSE ...] END` | Common branch type | Searched or simple conditional expression (`ELSE` defaults to `NULL`). |
+| `IF(cond, then_expr, else_expr)` | Common branch type | Three-argument shorthand for `CASE WHEN cond THEN then_expr ELSE else_expr END`. |
+| `COALESCE(a, b, ...)` | Common argument type | Returns the first non-`NULL` argument, evaluating left to right. |
+| `NULLIF(a, b)` | Type of `a` | Returns `NULL` when `a = b`, otherwise returns `a`. |
+| `GREATEST(a, b, ...)` | Common argument type | Largest value across arguments (`NULL` rules follow common-type comparisons). |
+| `LEAST(a, b, ...)` | Common argument type | Smallest value across arguments. |
+| `CAST(x AS T)` / `x::T` | `T` | Checked type conversion; raises an error on overflow or invalid text. |
+| `TRY_CAST(x AS T)` / `SAFE_CAST(x AS T)` | `T` | Lossy-safe conversion that returns `NULL` when `CAST` would fail. |
+| `TRY(expr)` | Type of `expr` | Converts per-row runtime errors (overflow, division by zero, bad casts) into `NULL`. |
+| `TYPEOF(expr)` | `Utf8` | Returns the bound GooseDB SQL type name of `expr`. |
+| `GROUPING(c1, ...)` | `Int64` | Bitmask (1–63 columns) indicating which grouping columns are aggregated in `ROLLUP`, `CUBE`, or `GROUPING SETS`. |
+
+## Array, Map & Variant
+
+GooseDB represents arrays, maps, and JSON values with the binary `Variant` type. SQL bracket subscripts (`v[1]`) are 1-based, whereas JSON arrow operators (`v -> 0`) and `$[0]` JSON paths are 0-based.
+
+| Function / Operator | Return Type | Description |
+| --- | --- | --- |
+| `[a, b, ...]` | `Variant` | Constructs a `Variant` array literal. |
+| `ARRAY_ELEMENT(arr, idx)` / `LIST_EXTRACT(arr, idx)` | `Variant` | 1-based array element lookup (same as `arr[idx]`; index `0` returns `NULL`, negative counts from the end). |
+| `ARRAY_SLICE(arr, start, end)` / `LIST_SLICE(...)` | `Variant` | 1-based inclusive slice (same as `arr[start:end]`). |
+| `ARRAY_LENGTH(v)` | `Int64` | Number of elements in a `Variant` array (`NULL` for non-arrays). |
+| `RANGE(start, stop[, step])` | `Variant` | Scalar generator building an integer `Variant` array over `[start, stop)`. |
+| `GENERATE_SERIES(start, stop[, step])` | `Variant` | Scalar generator building an integer `Variant` array over `[start, stop]` (inclusive). |
+| `MAP(keys, values)` | `Variant` | Builds a `Variant` object from equal-length key and value arrays (keys must be unique, non-null scalars). |
+| `PARSE_JSON(text)` / `TRY_PARSE_JSON(text)` | `Variant` | Parses JSON text into `Variant` (`TRY_PARSE_JSON` returns `NULL` on invalid JSON). |
+| `TO_JSON(v)` | `Utf8` | Serializes a `Variant` value to compact JSON text (JSON `null` becomes `'null'`). |
+| `v -> key_or_idx` | `Variant` | Extracts an object field by case-sensitive key or a 0-based array element (`-1` selects the last element). |
+| `v ->> key_or_idx` | `Utf8` | Extracts unquoted scalar text, compact JSON for containers, or SQL `NULL` for JSON `null`. |
+| `VARIANT_GET(v, path)` / `JSON_EXTRACT(v, path)` | `Variant` | Evaluates a JSONPath expression such as `'$.a.b[0]'` or `'$["a.b"][-1]'`. |
+| `VARIANT_GET_STR(v, path)` / `JSON_EXTRACT_STRING(...)` | `Utf8` | Evaluates a JSONPath expression and returns text (`NULL` for JSON `null`). |
+| `VARIANT_GET_FIELD(v, key)` | `Variant` | Direct literal key lookup without path parsing. |
+| `VARIANT_GET_FIELD_STR(v, key)` | `Utf8` | Direct literal key lookup returning text. |
+| `JSON_EXTRACT_SCALAR(v_or_str, path)` | `Utf8` | Returns unquoted text when `path` resolves to a JSON scalar, or `NULL` for arrays, objects, and JSON `null`. |
+| `VARIANT_TYPEOF(v)` | `Utf8` | Returns `"null"`, `"boolean"`, `"integer"`, `"float"`, `"decimal"`, `"date"`, `"timestamp"`, `"varchar"`, `"binary"`, `"array"`, or `"object"`. |
+| `OBJECT_KEYS(v)` | `Variant` | Sorted `Variant` array of keys for an object (`NULL` otherwise). |
+| `IS_NULL_VALUE(v)` | `Boolean` | Returns `TRUE` only when `v` holds an explicit JSON `null` (SQL `NULL` yields SQL `NULL`). |
+
+## Aggregate Functions
+
+Every aggregate function accepts a `FILTER (WHERE predicate)` suffix. Standard single-argument aggregates also accept `DISTINCT` (except `COUNT_IF` and ordered-set `WITHIN GROUP` aggregates).
+
+| Function / Signature | Return Type | Description |
+| --- | --- | --- |
+| `COUNT(*)` / `COUNT(x)` | `Int64` | Counts input rows (`*`) or non-`NULL` values (`x`). |
+| `COUNT_IF(cond)` | `Int64` | Counts rows where Boolean `cond` evaluates to `TRUE` (`DISTINCT` disallowed). |
+| `SUM(x)` | Widened numeric | Signed integers → `Int64`, unsigned → `UInt64`, `Decimal(_, s)` → `Decimal(38, s)`, floats → `Float64`. |
+| `AVG(x)` | `Float64` | Arithmetic mean of non-`NULL` values. |
+| `MIN(x)` / `MAX(x)` | Same as `x` | Minimum or maximum value under GooseDB total ordering. |
+| `ANY_VALUE(x)` | Same as `x` | Arbitrary non-`NULL` value from the group. |
+| `BOOL_AND(x)` / `EVERY(x)` | `Boolean` | Logical conjunction across non-`NULL` Boolean values. |
+| `BOOL_OR(x)` | `Boolean` | Logical disjunction across non-`NULL` Boolean values. |
+| `ARG_MAX(val, ord)` / `MAX_BY(val, ord)` | Type of `val` | Value of `val` at the row with the maximum non-`NULL` `ord`. |
+| `ARG_MIN(val, ord)` / `MIN_BY(val, ord)` | Type of `val` | Value of `val` at the row with the minimum non-`NULL` `ord`. |
+| `STRING_AGG(x[, sep])` / `LISTAGG(x[, sep])` | `Utf8` | Concatenates non-`NULL` strings (supports `ORDER BY` inside the call). |
+| `ARRAY_AGG(x)` / `LIST(x)` | `Variant` | Collects group values into a `Variant` array (supports `ORDER BY` inside the call). |
+| `APPROX_COUNT_DISTINCT(x[, rse])` | `Int64` | HyperLogLog cardinality estimate (alias: `APPROX_DISTINCT`; default `lg_k = 12`, or `rse` in `[0.0040625, 0.26]` selecting `lg_k` `4..=16`). |
+| `MEDIAN(x)` | `Float64` / temporal | 50th-percentile interpolated value. |
+| `QUANTILE_CONT(x, q)` | `Float64` | Continuous interpolated quantile for `q` in `[0.0, 1.0]`. |
+| `PERCENTILE_CONT(q) WITHIN GROUP (ORDER BY x [ASC\|DESC])` | `Float64` | Ordered-set continuous interpolated percentile. |
+| `PERCENTILE_DISC(q) WITHIN GROUP (ORDER BY x)` | Type of `x` | Ordered-set discrete percentile returning an existing input value. |
+| `MODE() WITHIN GROUP (ORDER BY x)` | Type of `x` | Most frequent non-`NULL` value in the group. |
+| `STDDEV_SAMP(x)` / `STDDEV(x)` | `Float64` | Sample standard deviation. |
+| `STDDEV_POP(x)` | `Float64` | Population standard deviation. |
+| `VAR_SAMP(x)` / `VARIANCE(x)` | `Float64` | Sample variance. |
+| `VAR_POP(x)` | `Float64` | Population variance. |
+| `CORR(y, x)` | `Float64` | Pearson correlation coefficient over rows where both `y` and `x` are non-`NULL`. |
+| `COVAR_POP(y, x)` / `COVAR_SAMP(y, x)` | `Float64` | Population or sample covariance over non-`NULL` pairs. |
+
+## Window Functions
+
+Window functions evaluate with `OVER ([window_name] [PARTITION BY ...] [ORDER BY ...] [frame])`. Windowed aggregates (`COUNT`, `COUNT_IF`, `SUM`, `AVG`, `MIN`, `MAX`) accept `FILTER (WHERE ...)`; `DISTINCT` and `GROUPS` frames are not supported inside `OVER`.
+
+| Function / Signature | Return Type | Description |
+| --- | --- | --- |
+| `ROW_NUMBER()` | `Int64` | Sequential 1-based row index within the partition. |
+| `RANK()` | `Int64` | 1-based rank with gaps on `ORDER BY` ties. |
+| `DENSE_RANK()` | `Int64` | 1-based rank without gaps on `ORDER BY` ties. |
+| `LAG(x[, offset[, default]])` | Type of `x` | Value of `x` `offset` rows earlier in the partition (default `offset = 1`, `default = NULL`). |
+| `LEAD(x[, offset[, default]])` | Type of `x` | Value of `x` `offset` rows later in the partition (default `offset = 1`, `default = NULL`). |
+| `FIRST_VALUE(x)` | Type of `x` | Value of `x` at the first row of the current window frame. |
+| `LAST_VALUE(x)` | Type of `x` | Value of `x` at the last row of the current window frame. |
+| `COUNT(*)` / `COUNT(x)` / `COUNT_IF(cond)` | `Int64` | Windowed row or value count over the active frame. |
+| `SUM(x)` / `AVG(x)` / `MIN(x)` / `MAX(x)` | Aggregate return type | Windowed aggregate over the active frame. |
+
+Supported frame clauses:
+- `ROWS BETWEEN <start> AND <end>` with `UNBOUNDED PRECEDING`, `<n> PRECEDING`, `CURRENT ROW`, `<n> FOLLOWING`, and `UNBOUNDED FOLLOWING`.
+- `RANGE BETWEEN <start> AND <end>` with `UNBOUNDED PRECEDING`, `CURRENT ROW`, and `UNBOUNDED FOLLOWING`.
+
+## Table Functions
+
+Table functions appear in `FROM` clauses and joins. File readers accept local paths, globs (`*`, `?`, `**`), `-` (`stdin` for CSV/TSV/JSONL), and remote object-store URIs; see [Open Table & File Formats](/reference/formats/open-formats) for CSV/JSON option details.
+
+| Table Function | Arguments & Options | Description |
+| --- | --- | --- |
+| `read_parquet(uri[, filename = bool])` | `uri` (`path` / `location`), `filename` | Scans Parquet files, globs, or Hive-partitioned directories with schema unioning and pruning. |
+| `read_iceberg(uri[, snapshot_id = id])` | `uri`, `snapshot_id` (`snapshot`, or 2nd positional arg) | Scans an Apache Iceberg v1–v3 table directory or pinned snapshot (alias: `iceberg_scan`). |
+| `read_goose(uri[, table = name])` | `uri`, `table` (or 2nd positional arg) | Scans a table inside a `.goose` columnar container file. |
+| `read_csv(uri, ...)` | `delim`/`sep`, `quote`, `escape`, `header`, `sample_size`, `all_varchar`, `null_padding`, `nullstr`/`null`, `ignore_errors`, `filename` | Scans plain, `.gz`, or `.zst` CSV files in parallel. |
+| `read_tsv(uri, ...)` | Same options as `read_csv` (default `delim = '\t'`) | Scans tab-separated text files. |
+| `read_json(uri, ...)` | `ignore_errors`, `filename` | Scans JSONL/NDJSON, multiline JSON objects, or JSON object arrays (aliases: `read_jsonl`, `read_ndjson`). |
+| `read_<driver>(uri, ...)` | Custom `key = 'value'` options | Invokes a registered custom format plugin. |
+| `range([start, ]stop[, step])` | `Int64`, or `DATE`/`TIMESTAMP` with `INTERVAL` `step` | Emits rows over the half-open interval `[start, stop)` (default `start = 0`, `step = 1`). |
+| `generate_series([start, ]stop[, step])` | `Int64`, or `DATE`/`TIMESTAMP` with `INTERVAL` `step` | Emits rows over the closed interval `[start, stop]` (inclusive of `stop`). |
+| `UNNEST(arr[, ...]) [WITH ORDINALITY]` | One or more `Variant` array expressions | Expands array elements into rows, optionally appending a 1-based `Int64` ordinality column. |
+| `tpch(query_id[, sf = f])` / `sample(dataset, query_id[, sf = f])` | Built-in `tpch`, `telemetry`, `market` workloads | Executes a built-in benchmark or sample query (`tpch_queries()`, `sample_datasets()`, and `sample_queries()` list catalog metadata). |

@@ -1,32 +1,41 @@
 ---
 title: What is GooseDB?
-description: Overview of GooseDB execution modes — local CLI and REPL, embedded Python/Rust/C ABI, and stateless coordinator/worker clusters.
+description: Open-source Rust analytical SQL engine querying Parquet and Apache Iceberg in-process from Python, Rust, C11, and CLI or across stateless coordinator and worker clusters.
 ---
 
 # What is GooseDB?
 
-GooseDB is an open-source analytical SQL engine written in Rust (Apache-2.0). It queries Parquet, Iceberg, CSV/TSV, JSON Lines, and `.goose` files directly where they live — on local disk or object storage (S3, GCS, Azure, HTTP) — without a mandatory ingest step or metadata daemon.
+GooseDB is an open-source analytical SQL engine written in Rust under the Apache-2.0 license. It queries Apache Parquet, Apache Iceberg (v1–v3), CSV/TSV, JSON Lines, and `.goose` files directly on local disk or cloud object storage without an ingestion daemon or external metadata store.
 
-The same SQL dialect, optimizer, and vectorized operators run in-process, from the command line, and across stateless cluster workers. Every query can enforce a memory limit, a scan-byte budget, and a deadline, spilling to disk when operators outgrow memory.
+One deterministic SQL front end, cost-based optimizer, and vectorized execution engine run across embedded libraries and distributed clusters. Every query enforces explicit memory budgets, scan-byte ceilings, and deadlines, spilling intermediate state to local scratch storage when operators outgrow RAM.
 
-## Execution Modes
+## One Engine from Laptop to Stateless Cluster
 
-| Mode | Entrypoint | Best For |
+| Mode | Entrypoint | Primary Use Cases |
 | --- | --- | --- |
-| **Local CLI & REPL** | `goose` / `goose sql` | Local file exploration, multi-source joins, `.goose` working sets, profiling, and `Goosefile` workflows |
-| **Embedded Python, Rust & C ABI** | `import pygoose` / `goose-dataframe` (`goose.h`) | In-process queries and concurrent sessions streaming Apache Arrow C Streams with zero Python dependencies |
-| **Stateless Cluster & Clients** | `goose serve` + `goose worker` / Python, TypeScript & Go clients | Shared HTTP `/api/v1/jobs` gateway, elastic worker scale-out (including scale-to-zero), and the embedded Web Console |
+| **Embedded Python, Rust & C11 ABI** | `import pygoose`, `goose-dataframe`, `goose.h` | In-process SQL over Parquet and Iceberg with zero-copy Apache Arrow C Stream interchange into `pyarrow`, Polars, and pandas |
+| **Local CLI & Interactive REPL** | `goose` / `goose sql` | Ad-hoc exploration over local files and object stores, `Goosefile` catalog mounts, and offline operator profiling |
+| **Stateless Cluster & Remote SDKs** | `goose serve` + `goose worker` | Shared HTTP `/api/v1/jobs` gateway, direct-TCP worker scale-out (including scale-to-zero), multi-tenant fair scheduling, and the embedded Web Console |
 
-## How the Docs Are Organized
+## Open Lakehouse Storage Without Ambient State
 
-- **[Guide](/guide/quickstart)** — Task-oriented walkthroughs for installation, CLI/REPL usage, memory and spill limits, embedding, and running a cluster.
-- **[Reference](/reference/)** — Exhaustive specifications for SQL data types, type rules, queries, DDL/DML, Workspace DSL (`Goosefile`), file formats, HTTP API, metrics, Web Console, and the glossary.
-- **[Architecture](/architecture/)** — Internals, crate boundaries, query execution pipeline, distributed runtime, storage, and security design.
-- **[Benchmarks](/benchmarks/)** — Single-machine SF100 TPC-H and TPC-DS comparison against DuckDB 2.0.1, methodology, and reproducible scripts.
-- **[Blog](/blog/)** — Release notes, engineering deep dives, and benchmark write-ups.
+GooseDB separates declarative SQL from environment wiring so the same query runs unchanged on a laptop and on a shared coordinator:
+
+- **Direct open-format analytics**: Scan and write Parquet and Iceberg v2/v3 tables with column projection, page-index and Bloom-filter pruning, runtime join filters, and Iceberg deletion vectors.
+- **Explicit credential boundaries**: Object-store credentials and catalog mounts live in a declarative [`Goosefile`](/reference/workspace-dsl) or session overlay. GooseDB never reads ambient host cloud variables or instance metadata unless explicitly configured.
+- **Stateless scale-out**: Coordinators hold no persistent catalog database, and workers hold no host secrets. Small queries execute locally with zero scheduling overhead while larger scans lease direct-TCP workers on demand.
+
+## Documentation Map
+
+- **[Guide](/guide/quickstart)** — Task-oriented walkthroughs for [installation](/guide/installation), [Parquet, Iceberg & cloud storage](/guide/data-sources), [CLI & REPL](/guide/cli-and-repl), [memory, cache & spill](/guide/caching-and-spill), [profiling](/guide/profiling), embedding, and cluster operations.
+- **[Reference](/reference/)** — Complete specifications for SQL syntax, data types, functions, `goose` CLI flags and TOML config, Workspace DSL (`Goosefile`), client APIs, HTTP endpoints, and file formats.
+- **[Architecture](/architecture/)** — Crate boundaries, query lifecycle, cost-based optimizer, morsel-driven execution, memory governance, distributed shuffle, and security internals.
+- **[Benchmarks](/benchmarks/)** — SF100 analytical benchmark results, live execution dataflow traces, and reproducible harness instructions.
+- **[Blog](/blog/)** — Engineering deep dives and release write-ups.
 
 ## Next Steps
 
-- [Quickstart](/guide/quickstart) · [CLI & REPL](/guide/cli-and-repl) · [Sample Datasets](/guide/sample-datasets) · [Caching, Memory & Spill](/guide/caching-and-spill)
-- [Python (`pygoose`)](/guide/embed/python) · [C ABI & Rust](/guide/embed/c-abi-and-rust) · [TypeScript & Go Clients](/guide/embed/sdks)
+- [Quickstart](/guide/quickstart) · [Installation & Platforms](/guide/installation) · [Parquet, Iceberg & Cloud Storage](/guide/data-sources)
+- [CLI & Interactive REPL](/guide/cli-and-repl) · [Memory Budgets, Cache & Spill](/guide/caching-and-spill) · [Profiling & Observability](/guide/profiling)
+- [Python (`pygoose`)](/guide/embed/python) · [Rust & C11 ABI](/guide/embed/c-abi-and-rust) · [TypeScript & Go Clients](/guide/embed/sdks)
 - [Coordinator & Workers](/guide/cluster/coordinator-and-workers) · [Security & Deployment](/guide/cluster/security-and-deployment) · [Operations Runbook](/guide/cluster/operations-runbook)

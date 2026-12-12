@@ -13,7 +13,7 @@ source: /benchmarks/reproduce
 运行要求：Linux x86-64/arm64（用于 `posix_fadvise` + `mincore` 冷缓存校验）、Rust 工具链（MSRV 1.98.0 或 stable）以及 Python 3.10+。
 
 ```sh
-git clone https://github.com/leiysky/GooseDB.git
+git clone https://github.com/GeeseLabs/GooseDB.git
 cd GooseDB
 # 2026-12-10 AWS i8g.4xlarge 基准图表对应的精确提交：
 git checkout 3ed2aecf29a2da4d90f41dfe898012e665b0ffa1

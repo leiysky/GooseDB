@@ -12,6 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-module github.com/leiysky/GooseDB/sdks/go
+module github.com/GeeseLabs/GooseDB/sdks/go
 
 go 1.22

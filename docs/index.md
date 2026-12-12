@@ -1,8 +1,8 @@
 ---
 layout: page
 sidebar: false
-title: GooseDB — Analytical SQL Engine by GeeseLabs
-description: Open-source analytical SQL engine in Rust — query Parquet, Iceberg, CSV, and JSON in-process, from the CLI, or across stateless workers.
+title: GooseDB — Natively Distributed SQL Engine from Laptop to Cloud Scale
+description: Open-source Rust analytical SQL engine for Parquet and Iceberg — start in-process on a laptop and scale the same engine out to stateless cloud clusters.
 ---
 
 <script setup>

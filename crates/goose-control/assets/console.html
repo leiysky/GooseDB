@@ -373,7 +373,7 @@ LIMIT 25;`)});return C},[t,s,u,d,a,r]),S=_.useMemo(()=>{const C=f.trim().toLower
 `)}function PM(i,e){const t=a=>a.replaceAll("	"," ").replaceAll("\r"," ").replaceAll(`
 `," "),s=i.map(a=>t(a.name)).join("	"),r=e.map(a=>i.map((u,d)=>t(tk(a[d]))).join("	"));return[s,...r].join(`
 `)}function Bp(i){const e=i.trim();if(!e)return null;const t=e.match(/^(\d+(?:\.\d+)?)\s*(b|kb|kib|mb|mib|gb|gib|tb|tib)?$/i);if(!t)return null;const s=Number(t[1]);if(!Number.isFinite(s)||s<0)return null;const r=(t[2]??"b").toLowerCase(),a={b:1,kb:1e3,kib:1024,mb:1e3**2,mib:1024**2,gb:1e3**3,gib:1024**3,tb:1e3**4,tib:1024**4};return Math.round(s*(a[r]??1))}const Mv="goose_console_quickstart_dismissed";function FM({cluster:i,cache:e,queries:t,healthz:s,readyz:r,adminForbidden:a,timeRange:u,onTimeRangeChange:d,refreshControl:f,onOpenSql:p,onInspectQueryId:b,onNavigateSql:x,onToast:y}){const[w,S]=_.useState("cli"),[k,C]=_.useState(!1),[j,E]=_.useState(()=>{try{return window.localStorage.getItem(Mv)==="1"}catch{return!1}}),R=UM(),I=!!i?.sandbox?.auth_required,O={cli:I?`goose sql --endpoint ${R} \\
-  --auth-token "$GOOSE_TOKEN" \\
+  --token "$GOOSE_TOKEN" \\
   -c "CALL tpch(6)"`:`goose sql --endpoint ${R} \\
   -c "CALL tpch(6)"`,python:I?`import goose, os
 

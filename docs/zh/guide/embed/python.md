@@ -1,0 +1,171 @@
+---
+title: Python 嵌入（pygoose）
+description: 使用零第三方依赖的 pygoose 在 Python 进程内嵌入 GooseDB、与 Arrow/Polars/pandas 零拷贝交换数据，或连接远程无状态集群。
+---
+
+# Python 嵌入（`pygoose`）
+
+`pygoose` 是 GooseDB 的零第三方运行时依赖 Python 客户端（要求 `Python >= 3.10`，`dependencies = []`）。它既可以通过内置的 `libgoose_dataframe` 在当前进程内运行完整的向量化 SQL 引擎，并以 Arrow C Stream 协议与 `pyarrow`、`polars`、`pandas` 零拷贝交换数据；也可以仅凭 Python 标准库通过 HTTP 与 Arrow IPC 连接远程无状态 Coordinator 集群。
+
+## 安装与原生库寻址
+
+从 PyPI 安装预编译平台 Wheel（覆盖 Linux `x86_64`/`aarch64` `glibc >= 2.28` 与 macOS 14+ Apple Silicon）：
+
+```sh
+pip install pygoose
+```
+
+本地嵌入模式按以下顺序查找原生动态库：环境变量 `GOOSE_LIB_PATH` → Wheel 内置的 `pygoose/_lib/libgoose_dataframe.{so,dylib,dll}` → 源码构建产物 `target/release/` → `target/debug/`。远程 `http(s)://` 连接完全走 Python 标准库，不加载原生动态库。更多源码构建选项请参阅 [安装与构建](/zh/guide/installation)。
+
+## 进程内查询与零拷贝 DataFrame 交换
+
+### 一次性查询、参数绑定与结果消费
+
+`pygoose.sql(...)` 直接在私有 `:memory:` 实例上执行查询并返回单遍流式 `QueryResult`。调用 `.show()`、`.format_table()` 或在 Jupyter Notebook 中直接渲染 HTML 表格时，已预览的批次会保留在流前缀中，不会消耗后续结果；之后仍可继续调用 `.fetchall()`、`.to_pylist()`、`.to_pydict()` 或零拷贝导出方法：
+
+```python
+from decimal import Decimal
+import pygoose
+
+# 快速在内存实例上运行查询并打印前 20 行预览
+res = pygoose.sql("CALL tpch(6)")
+res.show()
+print(res.to_pylist())
+
+# 命名参数（$name）与位置参数（?）均支持数值、Decimal、bytes、日期时间、UUID 与列表
+with pygoose.connect() as db:
+    out = db.sql(
+        """
+        SELECT o_orderpriority, COUNT(*) AS orders, SUM(o_totalprice) AS total
+        FROM sample.tpch.orders
+        WHERE o_orderstatus = $status AND o_totalprice >= $min_price
+        GROUP BY 1
+        ORDER BY 1
+        """,
+        params={"status": "F", "min_price": Decimal("100000.00")},
+    )
+    print(out.schema)
+    print(out.to_pydict())
+```
+
+如需兼容 Python DB-API 2.0（例如配合 `executemany()` 或传统数据库工具），可调用 `db.cursor()` 获取游标。
+
+### 与 Arrow、Polars 和 pandas 零拷贝互操作
+
+`QueryResult` 实现了标准 `__arrow_c_stream__` PyCapsule 协议，`.to_arrow()`、`.to_polars()` 与 `.to_pandas()` 直接在 C 内存指针层移交列式批次。反向输入时，既可以用 `db.register(name, obj)`（别名 `import_arrow_stream`）持久化注册表名，也可以直接在本地 SQL 的 `FROM` 子句中引用当前 Python 作用域内的 `polars.DataFrame`、`polars.LazyFrame`、`pyarrow.Table` 或 `pandas.DataFrame` 变量：
+
+```python
+import polars as pl
+import pyarrow as pa
+import pygoose
+
+events = pa.table({
+    "id": pa.array([1, 2, 3], type=pa.uint64()),
+    "raw": [b"\x01\x02", b"\xff", None],
+})
+metrics = pl.DataFrame({"id": [1, 2, 3], "latency_ms": [12, 45, 19]})
+
+with pygoose.connect(read_only=True) as db:
+    # 1. 显式注册 Arrow / DataFrame 流供多条查询复用
+    db.register("events", events)
+
+    # 2. 本地查询也可自动按变量名发现当前作用域中的 metrics DataFrame
+    joined = db.sql("""
+        SELECT e.id, OCTET_LENGTH(e.raw) AS payload_bytes, m.latency_ms
+        FROM events AS e
+        JOIN metrics AS m USING (id)
+        ORDER BY e.id
+    """)
+
+    df_polars = joined.to_polars()
+    tbl_arrow = db.sql("SELECT * FROM events").to_arrow()
+    df_pandas = db.sql("SELECT * FROM events").to_pandas()
+```
+
+导入时，Arrow 字典编码列保留原始语义，嵌套 `List`/`Struct`/`Map` 自动映射为 GooseDB `Variant`，时间戳统一归一化为 UTC 微秒。
+
+## 显式 `Database` / `Session` 限额与 `apply_workspace`
+
+在服务端或多线程宿主应用中，可通过 `Database`（或 `pygoose.connect(...)`）创建独立的嵌入式引擎实例，再通过 `db.session(...)` 派生多个写时复制（Copy-on-Write）并发会话。所有子会话共享底层对象缓存与加权公平队列（WFQ）调度器，但各自拥有独立的临时表、工作区覆盖层、租户权重与内存上限：
+
+```python
+import pygoose
+
+with pygoose.connect(
+    "./warehouse.goose",
+    workspace="./Goosefile",
+    memory_limit_bytes=1024 * 1024 * 1024,  # 实例默认单查询内存上限 1 GiB
+    num_threads=4,
+    scratch_dir="/var/tmp/goose-scratch",   # 不传则保持零本地磁盘写入
+    allow_local_paths=True,
+    read_only=False,
+    tenant_id="etl",
+    tenant_weight=300,
+) as db:
+    # 动态应用 Workspace DSL 字符串、Goosefile 路径或字典配置（如挂载、secret、set）
+    db.apply_workspace('set timezone = "Asia/Shanghai"')
+
+    # 派生受限只读子会话：禁止 DDL/DML 写入并强制启用远端非受信工作区安全策略
+    with db.session(
+        read_only=True,
+        memory_limit_bytes=256 * 1024 * 1024,
+        tenant_id="dashboard",
+        tenant_weight=100,
+    ) as reader:
+        rows = reader.sql("SELECT * FROM sample.market.trades LIMIT 5").fetchall()
+        print(reader.tenant_id, reader.progress())
+```
+
+- **线程安全控制**：`session.cancel()` 与 `session.progress()` 均为无锁线程安全调用，可从另一工作线程随时读取阶段进度（`phase`、`current_stage`、`splits_done`、`rows_scanned`、`bytes_scanned`、`spilled_bytes`）或取消慢查询。
+- **不可变租户边界**：`tenant_id`（`1..=128` 位 ASCII 字符，默认 `"default"`）与 `tenant_weight`（`1..=10000`，默认 `100`）只能在创建句柄时设定，SQL 与 `apply_workspace` 无法篡改。详见 [Workspace DSL（`Goosefile`）](/zh/reference/workspace-dsl) 与 [缓存、内存预算与外部落盘](/zh/guide/caching-and-spill)。
+
+## 连接远程无状态集群与 `Job` 剖析属性
+
+向 `pygoose.connect(...)` 传入 `http://` 或 `https://` 地址即可返回 `RemoteSession`（支持 `token`、`workspace`、`tenant_id`、`timeout`、`tls_ca_file` 与自定义 `ssl_context`）。同步调用 `db.sql(...)` 会直接流式拉取 Arrow IPC 结果；调用 `db.submit(...)` 则异步提交查询并返回 `Job` 句柄：
+
+```python
+import os
+import pygoose
+
+with pygoose.connect(
+    "http://127.0.0.1:8080",
+    token=os.environ.get("GOOSE_TOKEN", "goose-dev-token"),
+    workspace={"use": "sample.tpch"},
+    timeout=30,
+) as cluster:
+    # 可按次指定 stage_execution_mode: "auto" | "interactive" | "batch"
+    job = cluster.submit(
+        "SELECT l_returnflag, COUNT(*) AS n FROM lineitem WHERE l_shipdate <= $cutoff GROUP BY 1",
+        params={"cutoff": "1998-09-02"},
+        stage_execution_mode="interactive",
+    )
+
+    # 长轮询等待完成（在 wait 期间按下 Ctrl-C 会自动向 Coordinator 请求取消作业）
+    job.wait(timeout=15)
+
+    print(
+        f"state={job.state} elapsed={job.elapsed_ms}ms "
+        f"queue={job.queue_ms}ms wall={job.wall_ms}ms "
+        f"scanned={job.bytes_scanned}B"
+    )
+    if job.profile is not None:
+        print("operator profile keys:", list(job.profile.keys()))
+
+    job.result().show()
+```
+
+远程 `Job` 在轮询或 `job.wait()` 完成后提供以下计时、扫描量与剖析只读属性（在 Jupyter Notebook 中直接输出 `job` 对象也会以 HTML 表格渲染这些指标）：
+
+| `Job` 属性 / 方法 | 说明 |
+| --- | --- |
+| `job.job_id` / `job.state` | 作业 ID 与当前状态（`QUEUED`、`RUNNING`、`SUCCEEDED`、`FAILED`、`CANCELLED`） |
+| `job.stage_execution_mode` | 实际生效的分布式执行模式（`auto`、`interactive` 或 `batch`） |
+| `job.elapsed_ms` | 从作业提交时刻到结束（或当前时刻）的端到端总耗时（毫秒） |
+| `job.queue_ms` | 在 Coordinator 调度队列中等待资源准入的排队耗时（毫秒） |
+| `job.wall_ms` | 查询进入执行阶段后的引擎墙钟执行耗时（毫秒） |
+| `job.bytes_scanned` | 作业累计扫描字节数（综合进度快照与终态记录） |
+| `job.profile` | Coordinator 返回的算子级白盒执行剖析字典（未采集时为 `None`） |
+| `job.progress()` / `job.wait(timeout=None)` | 立即拉取最新进度字典，或通过受限长轮询等待进入终态 |
+| `job.result()` / `job.cancel()` | 拉取 Arrow IPC `QueryResult` 结果流，或向 Coordinator 发送取消请求 |
+
+本地 `Database` 与 `Session` 同样支持 `db.submit(...)` 在后台线程异步运行查询，保持统一的 `wait()`、`progress()`、`cancel()` 与 `result()` 调用方式。完整符号签名与异常说明请参阅 [Python API 参考 (EN)](/reference/clients/python)。

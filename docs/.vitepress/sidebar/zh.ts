@@ -18,23 +18,27 @@ export const navZh: DefaultTheme.NavItem[] = [
   { text: '指南', link: '/zh/guide/', activeMatch: '^/zh/guide/' },
   {
     text: '参考手册',
+    activeMatch: '^/zh/reference/',
     items: [
-      { text: '参考手册总览 (EN)', link: '/reference/' },
-      { text: 'SQL 数据类型与规则 (EN)', link: '/reference/sql/data-types' },
-      { text: 'Workspace DSL (EN)', link: '/reference/workspace-dsl' },
-      { text: '文件与表格式 (EN)', link: '/reference/formats/open-formats' },
+      { text: '参考手册总览', link: '/zh/reference/' },
+      { text: 'Workspace DSL (Goosefile)', link: '/zh/reference/workspace-dsl' },
+      { text: 'SQL 类型与语法 (EN)', link: '/reference/sql/data-types' },
+      { text: 'SQL 函数索引 (EN)', link: '/reference/sql/functions' },
+      { text: 'CLI 与配置参数 (EN)', link: '/reference/cli' },
+      { text: 'Python 与 C11 API (EN)', link: '/reference/clients/python' },
       { text: 'HTTP API 与控制台 (EN)', link: '/reference/api/protocols-and-console' },
+      { text: '开放格式与 .goose (EN)', link: '/reference/formats/open-formats' },
       { text: '术语表 (EN)', link: '/reference/glossary' },
     ],
   },
-  { text: '架构 (EN)', link: '/architecture/' },
+  { text: '架构', link: '/zh/architecture/', activeMatch: '^/zh/architecture/' },
   { text: '基准测试', link: '/zh/benchmarks/', activeMatch: '^/zh/benchmarks/' },
   { text: '博客', link: '/zh/blog/', activeMatch: '^/zh/blog/' },
   {
-    text: 'v0.1',
+    text: 'v0.1-dev',
     items: [
-      { text: '文档风格规范', link: '/zh/contributing/doc-style' },
-      { text: '参与贡献 (EN)', link: '/contributing/' },
+      { text: '安装与源码构建', link: '/zh/guide/installation' },
+      { text: '参与贡献', link: '/zh/contributing/' },
       { text: '变更日志 (GitHub)', link: 'https://github.com/GeeseLabs/GooseDB/blob/main/CHANGELOG.md' },
     ],
   },
@@ -47,41 +51,49 @@ export const sidebarZh: DefaultTheme.Sidebar = {
       items: [
         { text: '什么是 GooseDB', link: '/zh/guide/' },
         { text: '快速上手', link: '/zh/guide/quickstart' },
-        { text: '内置示例数据集 (EN)', link: '/guide/sample-datasets' },
+        { text: '安装与平台支持', link: '/zh/guide/installation' },
       ],
     },
     {
-      text: '运行查询',
+      text: '查询与存储',
       items: [
-        { text: 'CLI 与 REPL (EN)', link: '/guide/cli-and-repl' },
-        { text: '缓存、内存预算与落盘 (EN)', link: '/guide/caching-and-spill' },
+        { text: 'Parquet、Iceberg 与对象存储', link: '/zh/guide/data-sources' },
+        { text: 'CLI 与交互式 REPL', link: '/zh/guide/cli-and-repl' },
+        { text: '内存预算、缓存与落盘', link: '/zh/guide/caching-and-spill' },
+        { text: '性能剖析与可观测性', link: '/zh/guide/profiling' },
+        { text: '内置示例数据集', link: '/zh/guide/sample-datasets' },
       ],
     },
     {
       text: '嵌入与客户端',
       items: [
-        { text: 'Python (pygoose) (EN)', link: '/guide/embed/python' },
-        { text: 'C ABI 与 Rust (EN)', link: '/guide/embed/c-abi-and-rust' },
-        { text: 'TypeScript 与 Go 客户端 (EN)', link: '/guide/embed/sdks' },
+        { text: 'Python (pygoose)', link: '/zh/guide/embed/python' },
+        { text: 'Rust 与 C11 ABI', link: '/zh/guide/embed/c-abi-and-rust' },
+        { text: 'TypeScript 与 Go 客户端', link: '/zh/guide/embed/sdks' },
       ],
     },
     {
-      text: '集群与部署',
+      text: '无状态集群',
       items: [
-        { text: 'Coordinator 与 Worker (EN)', link: '/guide/cluster/coordinator-and-workers' },
-        { text: '安全与部署 (EN)', link: '/guide/cluster/security-and-deployment' },
-        { text: '运维手册 (EN)', link: '/guide/cluster/operations-runbook' },
+        { text: 'Coordinator 与无状态 Worker', link: '/zh/guide/cluster/coordinator-and-workers' },
+        { text: '安全与多租户部署', link: '/zh/guide/cluster/security-and-deployment' },
+        { text: '集群运维手册', link: '/zh/guide/cluster/operations-runbook' },
       ],
     },
+  ],
+  '/zh/reference/': [
     {
-      text: '参考与架构 (EN)',
-      collapsed: true,
+      text: '参考手册',
       items: [
-        { text: '参考手册 (EN)', link: '/reference/' },
-        { text: 'SQL 类型规则 (EN)', link: '/reference/sql/type-rules' },
-        { text: 'HTTP API 与控制台 (EN)', link: '/reference/api/protocols-and-console' },
-        { text: '系统架构 (EN)', link: '/architecture/' },
+        { text: '参考手册总览', link: '/zh/reference/' },
+        { text: 'Workspace DSL (Goosefile)', link: '/zh/reference/workspace-dsl' },
       ],
+    },
+  ],
+  '/zh/architecture/': [
+    {
+      text: '系统架构',
+      items: [{ text: '系统架构总览', link: '/zh/architecture/' }],
     },
   ],
   '/zh/benchmarks/': [
@@ -98,8 +110,8 @@ export const sidebarZh: DefaultTheme.Sidebar = {
     {
       text: '参与贡献',
       items: [
+        { text: '贡献指南', link: '/zh/contributing/' },
         { text: '文档风格规范', link: '/zh/contributing/doc-style' },
-        { text: '贡献指南 (EN)', link: '/contributing/' },
       ],
     },
   ],

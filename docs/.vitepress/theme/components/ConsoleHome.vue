@@ -32,54 +32,66 @@ async function copyInstall() {
 
 const examples = computed(() => [
   {
-    label: 'Python',
+    label: 'Laptop (Python)',
     language: 'Python',
     code: `# pip install pygoose  (Python 3.10+, zero Python dependencies)
 import pygoose
 
-# Built-in sample catalog — runs in-process, no local files or server needed
-pygoose.sql("CALL tpch(6)").show()
+# Query built-in sample data & write local Parquet — no server needed
 pygoose.sql(
-    "SELECT side, COUNT(*) AS trades "
-    "FROM sample.market.trades GROUP BY side"
-).show()
+    "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet'"
+)
+df = pygoose.sql(
+    "SELECT o_orderpriority, COUNT(*) AS orders "
+    "FROM './orders.parquet' GROUP BY 1 ORDER BY 1"
+).to_arrow()`,
+  },
+  {
+    label: 'Cloud Scale (Python)',
+    language: 'Python',
+    code: `import os, pygoose
 
-# With local Parquet files (create ./events/*.parquet first):
-# pygoose.sql("SELECT COUNT(*) FROM read_parquet('./events/*.parquet')").show()`,
+# Point the same Python API at a remote coordinator + stateless workers
+cluster = pygoose.connect(
+    "http://127.0.0.1:8080", token=os.environ["GOOSE_TOKEN"]
+)
+arrow_tbl = cluster.query(
+    "SELECT o_orderpriority, COUNT(*) AS orders "
+    "FROM lake.sales.orders GROUP BY 1 ORDER BY 1"
+).to_arrow()`,
   },
   {
     label: 'CLI',
     language: 'Shell',
-    code: `# Built-in sample catalog — no files needed (see Installation guide to build goose)
+    code: `# In-process on your laptop (built-in sample catalog or local Parquet/Iceberg)
 goose "CALL tpch(6)"
-goose "SELECT * FROM sample.market.trades LIMIT 5"
+goose "COPY (SELECT * FROM sample.market.trades) TO './trades.parquet'"
+goose "SELECT side, COUNT(*) FROM './trades.parquet' GROUP BY 1"
 
-# With local Parquet and JSONL files:
-goose "SELECT COUNT(*) FROM read_parquet('./events/*.parquet')"
-goose "SELECT payload ->> 'service' AS svc, COUNT(*)
-       FROM read_json('./logs/*.jsonl') GROUP BY 1"`,
-  },
-  {
-    label: '.goose',
-    language: 'Shell',
-    code: `# Persist a local working set in one append-only container
-goose app.goose -c "CREATE TABLE daily_events AS
-  SELECT id, NOW() AS ts FROM range(1000) AS t(id)"
-goose app.goose "SELECT COUNT(*) FROM daily_events"`,
+# Same SQL against a remote stateless cluster
+goose --remote http://127.0.0.1:8080 --token "$GOOSE_TOKEN" "CALL tpch(6)"`,
   },
   {
     label: 'Goosefile',
     language: 'Goosefile',
-    code: `# Relative paths resolve against this Goosefile's directory
-use work
-mount work goose "./app.goose"
-mount raw  directory "./events" { read_only = true }`,
+    code: `# Explicit scoped credentials & Iceberg mount (host AWS_* env vars are never read implicitly)
+secret warehouse_s3 s3 {
+  region            = "us-east-1"
+  access_key_id     = env("LAKE_AWS_KEY_ID")
+  secret_access_key = env("LAKE_AWS_SECRET")
+}
+
+use lake
+mount lake iceberg "s3://company-warehouse/sales" {
+  secret    = warehouse_s3
+  read_only = true
+}`,
   },
   {
     label: 'Cluster',
     language: 'Shell',
-    code: `# Starts a coordinator + stateless workers service (requires Docker & repo checkout)
-# Open the Web Console at http://127.0.0.1:8080
+    code: `# Launch a coordinator + elastic stateless workers locally via Docker Compose
+# Web Console & Stage DAG inspector: http://127.0.0.1:8080
 docker compose -f deploy/compose.yaml up --build`,
   },
 ])
@@ -91,11 +103,7 @@ pip install duckdb==2.0.1 && cargo x tpchgen --sf 100 --out ./data/tpch-sf100
 python3 scripts/bench/paired_cold.py \\
   --parquet-dir ./data/tpch-sf100 --queries ./queries.json \\
   --threads 16 --memory-gib 96 --pairs 3 --duckdb-version 2.0.1 \\
-  --out ./sf100-paired.json
-
-# 3. Add the run to the site history (chart above shows the latest)
-python3 scripts/bench/export_site_json.py \\
-  --input ./sf100-paired.json --date ${dataset.date}`
+  --out ./sf100-paired.json`
 
 const philosophies = computed(() =>
   isZh.value
@@ -104,22 +112,22 @@ const philosophies = computed(() =>
           index: '01',
           title: '有预算，才可预期',
           body: '稳定性首先是一种架构约束：每条查询都可以设定内存上限、扫描字节预算和截止时间。连接、排序和聚合超出内存上限时优先落盘继续执行，或返回明确的结构化错误，而不是把宿主机拖垮或挤占相邻租户。',
-          link: '/guide/caching-and-spill',
-          linkText: '缓存、落盘与查询限额 (EN) →',
+          link: '/zh/guide/caching-and-spill',
+          linkText: '内存预算、缓存与落盘 →',
         },
         {
           index: '02',
           title: '从笔记本到集群，是同一个引擎',
           body: '命令行 goose、Python pygoose，以及 goose serve 加无状态 goose worker 共用同一套算子与 SQL 语义；测试集同时覆盖进程内执行和跨 TCP 分布式执行。Worker 在查询之间不保留状态，集群可按负载扩容或缩到零。',
-          link: '/guide/cluster/coordinator-and-workers',
-          linkText: 'Coordinator 与无状态 Worker (EN) →',
+          link: '/zh/guide/cluster/coordinator-and-workers',
+          linkText: 'Coordinator 与无状态 Worker →',
         },
         {
           index: '03',
           title: '数据在哪，就在哪算',
-          body: '直接读写 Parquet、Iceberg、CSV/TSV、JSON Lines 与 .goose 工作集，不强迫先导入也不要求常驻元数据守护进程。结果按 Apache Arrow 流式输出，PyArrow、Polars 与 pandas 可零拷贝衔接。',
-          link: '/reference/formats/open-formats',
-          linkText: '开放格式与表函数 (EN) →',
+          body: '直接在本地磁盘或云对象存储上读写 Parquet、Iceberg、CSV/TSV、JSON Lines 与 .goose 工作集，不强迫先导入也不要求常驻元数据守护进程。结果按 Apache Arrow 流式输出，PyArrow、Polars 与 pandas 可零拷贝衔接。',
+          link: '/zh/guide/data-sources',
+          linkText: 'Parquet、Iceberg 与对象存储 →',
         },
       ]
     : [
@@ -140,9 +148,9 @@ const philosophies = computed(() =>
         {
           index: '03',
           title: 'Direct on open formats',
-          body: 'Read and write Parquet, Iceberg, CSV/TSV, JSON Lines, and .goose working sets in place without a mandatory ingest pipeline or catalog daemon. Results stream out as Apache Arrow for pyarrow, Polars, and pandas.',
-          link: '/reference/formats/open-formats',
-          linkText: 'Open formats & storage →',
+          body: 'Read and write Parquet, Iceberg, CSV/TSV, JSON Lines, and .goose working sets directly on local disk or cloud object storage without a mandatory ingest pipeline or catalog daemon. Results stream out as Apache Arrow for pyarrow, Polars, and pandas.',
+          link: '/guide/data-sources',
+          linkText: 'Parquet, Iceberg & cloud storage →',
         },
       ],
 )
@@ -172,7 +180,7 @@ const tradeoffs = computed(() =>
         },
         {
           term: '平台与集群状态',
-          detail: '预编译包覆盖 Linux x86-64/arm64（glibc ≥ 2.28）与 Apple Silicon macOS 14+；Coordinator 作业历史常驻内存，当前公开基准仅覆盖单机。',
+          detail: 'CI 覆盖 Linux x86-64/arm64（glibc ≥ 2.28）与 Apple Silicon macOS 14+（通过 pygoose、源码编译或 Docker 部署）；Coordinator 作业历史常驻内存，当前公开基准仅覆盖单机。',
         },
       ]
     : [
@@ -198,7 +206,7 @@ const tradeoffs = computed(() =>
         },
         {
           term: 'Platforms & cluster scope',
-          detail: 'Prebuilt releases target Linux x86-64/arm64 (glibc 2.28+) and macOS 14+ Apple silicon. Coordinator job history is in-memory; published benchmarks are single-machine only.',
+          detail: 'Tested on Linux x86-64/arm64 (glibc 2.28+) and macOS 14+ Apple silicon via pygoose, source builds, and Docker. Coordinator job history is in-memory; published benchmarks are single-machine only.',
         },
       ],
 )
@@ -271,22 +279,22 @@ async function copyRepro() {
 
 <template>
   <div class="console-home">
-    <!-- 1. Full-bleed engineering-grid hero + BrandDrawing focal silhouette -->
+    <!-- 1. Full-bleed engineering-grid hero + BrandDrawing distributed blueprint -->
     <section class="hero-stage" aria-labelledby="home-heading">
       <div class="hero-grid-mask bg-engineering-grid" aria-hidden="true" />
       <div class="hero-inner">
         <div class="home-hero">
           <div class="hero-kicker font-tech-label">
             <span class="kicker-led" aria-hidden="true" />
-            <span>{{ isZh ? 'GEESELABS / 开源 SQL 引擎' : 'GEESELABS / OPEN-SOURCE SQL ENGINE' }}</span>
+            <span>{{ isZh ? 'GEESELABS / 原生分布式开源 SQL 引擎' : 'GEESELABS / NATIVELY DISTRIBUTED SQL ENGINE' }}</span>
           </div>
           <h1 id="home-heading" class="hero-headline font-display">
             Goose<span>DB</span>
           </h1>
           <p class="home-lead">{{
             isZh
-              ? '直接用 SQL 查询 Parquet 和 Iceberg。\n从本地文件到分布式集群，都用同一个引擎。'
-              : 'Run SQL directly on Parquet and Iceberg.\nUse one engine from your laptop to a cluster.'
+              ? '直接用 SQL 查询 Parquet 与 Iceberg。\n一只鹅在笔记本起飞，一群鹅在云端列阵。'
+              : 'Run SQL directly on Parquet and Iceberg.\nOne goose on your laptop. A flock at cloud scale.'
           }}</p>
           <div class="home-actions">
             <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')" class="btn-goosedb-primary">
@@ -341,12 +349,12 @@ async function copyRepro() {
         <p class="section-desc">
           {{
             isZh
-              ? 'Python 与 CLI 示例在进程内直接查询内置 sample 数据集，无需下载文件或启动服务；Cluster 示例使用 Docker Compose 启动本地协调与计算服务。'
-              : 'Embedded Python and CLI examples query the built-in sample catalog in-process without files or a server; the Cluster tab launches a local coordinator and worker service.'
+              ? '使用内置 sample 数据集与本地 Parquet 在笔记本进程内直接起步，无需启动服务；随后将同一套 Python API 或 CLI 指向远程 Coordinator 与无状态 Worker 集群。'
+              : 'Start in-process on built-in sample data and local Parquet with zero server setup, then point the exact same Python API or CLI at a remote coordinator and stateless worker fleet.'
           }}
         </p>
-        <a class="inline-link" :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')">
-          {{ isZh ? '安装与源码构建指南 →' : 'Installation & source build guide →' }}
+        <a class="inline-link" :href="withBase(isZh ? '/zh/guide/installation' : '/guide/installation')">
+          {{ isZh ? '安装与平台支持指南 →' : 'Installation & platform guide →' }}
         </a>
       </div>
 
@@ -388,12 +396,87 @@ async function copyRepro() {
       </div>
     </section>
 
-    <!-- 2. Benchmark chart (121q SF100) -->
-    <div class="home-section">
-      <BenchmarkChart :lang="lang" :show-table-link="true" />
-    </div>
+    <!-- 3. Natively Distributed Architecture Continuum (One Goose -> Coordinator -> A Flock of Geese) -->
+    <section id="continuum" class="home-section" aria-labelledby="continuum-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="continuum-heading">
+            {{ isZh ? '从笔记本到云端集群' : 'From Laptop to Cloud Scale' }}
+          </h2>
+        </div>
+        <a
+          :href="withBase(isZh ? '/zh/guide/cluster/coordinator-and-workers' : '/guide/cluster/coordinator-and-workers')"
+          class="inline-link"
+        >
+          {{ isZh ? '协调节点与工作节点 →' : 'Coordinator and workers →' }}
+        </a>
+      </div>
 
-    <!-- 3. Reproduce -->
+      <div class="card continuum-card">
+        <div class="scale-diagram">
+          <svg viewBox="0 0 900 174" fill="none" aria-hidden="true">
+            <g stroke="var(--accent)" stroke-width="2">
+              <path d="M237 87H424 M476 87H654 M550 87l47-54h57 M550 87l47 54h57" />
+              <circle cx="550" cy="87" r="4" fill="var(--accent)" />
+              <path d="M340 81l7 6-7 6 M640 81l7 6-7 6" />
+            </g>
+            <g stroke="var(--ink)" stroke-width="2.5" stroke-linejoin="round">
+              <rect x="72" y="39" width="156" height="96" rx="8" />
+              <path d="M72 135l-16 11h188l-16-11" />
+              <rect x="424" y="61" width="52" height="52" rx="8" />
+              <rect x="411" y="48" width="78" height="78" rx="14" stroke="var(--accent)" stroke-dasharray="5 5" />
+              <g v-for="y in [33,87,141]" :key="y" :transform="'translate(654 ' + y + ')'">
+                <rect y="-21" width="192" height="42" rx="6" fill="var(--surface)" />
+                <use href="#bd-goose-solid" x="12" y="-16" width="32" height="32" stroke="none" />
+                <path d="M70 0h70" stroke="var(--border-strong)" />
+                <circle cx="169" r="4" stroke="none" fill="var(--accent)" />
+              </g>
+            </g>
+            <use href="#bd-goose-solid" x="116" y="53" width="68" height="68" />
+            <use href="#bd-goose-solid" x="432" y="69" width="36" height="36" />
+          </svg>
+          <div class="scale-labels">
+            <span>{{ isZh ? '进程内' : 'In-process' }}</span>
+            <span>{{ isZh ? '协调节点' : 'Coordinator' }}</span>
+            <span>{{ isZh ? '无状态节点' : 'Workers' }}</span>
+          </div>
+        </div>
+        <nav class="arch-shortcuts" :aria-label="isZh ? '架构章节快捷入口' : 'Architecture topic shortcuts'">
+          <span class="font-tech-label">{{ isZh ? '架构深潜：' : 'DEEP DIVES:' }}</span>
+          <a v-for="s in archShortcuts" :key="s.href" :href="withBase(s.href)" class="arch-shortcut-link">
+            {{ s.label }}
+          </a>
+        </nav>
+      </div>
+    </section>
+
+    <!-- 4. Single-Node Engine Baseline (121q SF100) -->
+    <section id="benchmarks" class="home-section" aria-labelledby="benchmark-heading">
+      <div class="section-head">
+        <div>
+          <span class="section-kicker font-tech-label">
+            {{ isZh ? '// 单机内核性能基线' : '// SINGLE-NODE ENGINE BASELINE' }}
+          </span>
+          <h2 id="benchmark-heading">
+            {{ isZh ? '在横向扩展之前，先把单机单核跑满' : 'Fast per core before you even scale out' }}
+          </h2>
+          <p class="section-desc">
+            {{
+              isZh
+                ? '原生分布式不意味着牺牲单机效率。在单台 16 核 AWS Graviton4 机器上，GooseDB 冷启动跑完 121 条 SF100 Parquet 查询总耗时 93.8 秒，几何平均提速 1.37×，峰值内存约为基线的一半。'
+                : 'Distributed scale should not excuse slow per-node execution. On a single 16-core AWS Graviton4 node, GooseDB runs 121 cold SF100 Parquet queries in 93.8 s total wall time — 1.37× geomean speedup at roughly half the peak RSS.'
+            }}
+          </p>
+        </div>
+        <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')" class="inline-link">
+          {{ isZh ? '完整基准与历史记录 →' : 'Full benchmark report →' }}
+        </a>
+      </div>
+
+      <BenchmarkChart :lang="lang" :show-table-link="true" />
+    </section>
+
+    <!-- 5. Reproduce -->
     <section id="reproduce" class="home-section" aria-labelledby="reproduce-heading">
       <div class="section-head">
         <div>
@@ -414,7 +497,7 @@ async function copyRepro() {
 
       <div class="card repro-card">
         <header class="card-hd">
-          <span class="card-title">scripts/bench/paired_cold.py &amp;&amp; export_site_json.py</span>
+          <span class="card-title">scripts/bench/paired_cold.py</span>
           <button
             class="btn btn-sm"
             type="button"
@@ -448,7 +531,7 @@ async function copyRepro() {
       </div>
     </section>
 
-    <!-- 4. Architecture Bento & Design Philosophy -->
+    <!-- 6. Architecture Bento & Design Philosophy -->
     <section id="philosophy" class="home-section" aria-labelledby="philosophy-heading">
       <div class="section-head">
         <div>
@@ -462,68 +545,9 @@ async function copyRepro() {
             }}
           </p>
         </div>
-        <a :href="withBase('/architecture/')" class="inline-link">
-          {{ isZh ? '阅读架构文档 (EN) →' : 'Read architecture →' }}
+        <a :href="withBase(isZh ? '/zh/architecture/' : '/architecture/')" class="inline-link">
+          {{ isZh ? '阅读架构总览 →' : 'Read architecture →' }}
         </a>
-      </div>
-
-      <!-- Moved execution path overview diagram + architecture deep-dive shortcuts -->
-      <div class="card exec-overview-card">
-        <header class="card-hd">
-          <span class="card-title">
-            {{ isZh ? '执行路径总览：开放格式输入 → 同一套 Rust SQL 引擎 → 三种运行形态' : 'Execution path overview: open formats through one Rust SQL engine to three runtimes' }}
-          </span>
-          <span class="font-tech-label">{{ isZh ? '零核心层 I/O' : 'ZERO CORE I/O' }}</span>
-        </header>
-        <div class="exec-overview-body">
-          <svg
-            class="blueprint-svg exec-overview-svg"
-            viewBox="0 0 720 228"
-            role="img"
-            :aria-label="
-              isZh
-                ? 'GooseDB 执行路径：Parquet、Iceberg、CSV/JSONL 与 .goose 经同一套 Rust SQL 引擎输出至嵌入式 pygoose、CLI 与无状态 Worker 集群'
-                : 'GooseDB execution path from Parquet, Iceberg, CSV/JSONL, and .goose through one Rust SQL engine to embedded pygoose, CLI, and stateless cluster workers'
-            "
-          >
-            <path d="M168 38 H216 L246 98 H266 M168 142 H222 L248 122 H266 M168 194 H216 L246 134 H266 M454 96 H488 L518 46 H548" class="bp-trace" />
-            <path d="M168 90 H222 L248 110 H266 M454 114 H548 M454 132 H488 L518 182 H548" class="bp-trace-active" />
-            <circle cx="168" cy="90" r="3" class="bp-dot-accent" />
-            <circle cx="266" cy="110" r="3" class="bp-dot-accent" />
-            <circle cx="454" cy="114" r="3" class="bp-dot-accent" />
-            <circle cx="548" cy="114" r="3.5" class="bp-dot-accent" />
-            <circle cx="548" cy="182" r="3.5" class="bp-dot-accent" />
-
-            <rect x="18" y="20" width="150" height="36" rx="5" class="bp-box" />
-            <text x="30" y="36" class="bp-tag">PARQUET</text><text x="30" y="49" class="bp-sub">Row-group prune</text>
-            <rect x="18" y="72" width="150" height="36" rx="5" class="bp-box bp-box-active" />
-            <text x="30" y="88" class="bp-tag bp-tag-accent">ICEBERG</text><text x="30" y="101" class="bp-sub">Snapshot scan</text>
-            <rect x="18" y="124" width="150" height="36" rx="5" class="bp-box" />
-            <text x="30" y="140" class="bp-tag">CSV / JSONL</text><text x="30" y="153" class="bp-sub">Streaming parse</text>
-            <rect x="18" y="176" width="150" height="36" rx="5" class="bp-box" />
-            <text x="30" y="192" class="bp-tag">.GOOSE</text><text x="30" y="205" class="bp-sub">Working-set scan</text>
-
-            <rect x="266" y="54" width="188" height="120" rx="10" class="bp-core-chamber" />
-            <path d="M266 68 V54 H280 M440 54 H454 V68 M266 160 V174 H280 M440 174 H454 V160" class="bp-core-corners" />
-            <text x="360" y="92" text-anchor="middle" class="bp-core-title">GooseDB Core</text>
-            <text x="360" y="114" text-anchor="middle" class="bp-sub">SQL · Optimizer · Morsels</text>
-            <text x="360" y="134" text-anchor="middle" class="bp-sub">MemoryPool · Arrow ABI</text>
-            <text x="360" y="156" text-anchor="middle" class="bp-core-caption">RUST · DETERMINISTIC CORE</text>
-
-            <rect x="548" y="24" width="154" height="44" rx="5" class="bp-box" />
-            <text x="560" y="42" class="bp-tag">CLI</text><text x="560" y="57" class="bp-sub">goose sql · REPL</text>
-            <rect x="548" y="92" width="154" height="44" rx="5" class="bp-box bp-box-active" />
-            <text x="560" y="110" class="bp-tag bp-tag-accent">EMBEDDED</text><text x="560" y="125" class="bp-sub">pygoose · Rust · C11</text>
-            <rect x="548" y="160" width="154" height="44" rx="5" class="bp-box bp-box-active" />
-            <text x="560" y="178" class="bp-tag bp-tag-accent">CLUSTER</text><text x="560" y="193" class="bp-sub">Stateless workers</text>
-          </svg>
-        </div>
-        <nav class="arch-shortcuts" :aria-label="isZh ? '架构章节快捷入口' : 'Architecture topic shortcuts'">
-          <span class="font-tech-label">{{ isZh ? '章节直达：' : 'TOPICS:' }}</span>
-          <a v-for="s in archShortcuts" :key="s.href" :href="withBase(s.href)" class="arch-shortcut-link">
-            {{ s.label }}
-          </a>
-        </nav>
       </div>
 
       <div class="arch-bento">
@@ -560,14 +584,16 @@ async function copyRepro() {
             <rect x="308" y="41" width="86" height="26" rx="4" class="bd-box bd-box-accent" /><text x="318" y="58" class="bd-title bd-accent">Worker 02</text>
             <rect x="308" y="74" width="86" height="26" rx="4" class="bd-box" /><text x="318" y="91" class="bd-sub">Worker 03</text>
           </svg>
-          <svg v-else class="bento-diagram" viewBox="0 0 360 82" fill="none" aria-hidden="true">
-            <rect x="6" y="12" width="96" height="26" rx="4" class="bd-box" /><text x="16" y="29" class="bd-sub">Parquet / CSV</text>
-            <rect x="6" y="44" width="96" height="26" rx="4" class="bd-box" /><text x="16" y="61" class="bd-sub">JSONL / .goose</text>
-            <path d="M102 25 H118 L132 40 M102 57 H118 L132 40 M234 40 H264" class="bd-line-accent" />
-            <rect x="132" y="18" width="102" height="44" rx="5" class="bd-box bd-box-accent" />
-            <text x="142" y="37" class="bd-title bd-accent">File scan</text><text x="142" y="51" class="bd-sub">Prune &amp; cache</text>
-            <rect x="264" y="18" width="90" height="44" rx="5" class="bd-box" />
-            <text x="274" y="37" class="bd-title">Arrow ABI</text><text x="274" y="51" class="bd-sub">RecordBatch</text>
+          <svg v-else class="bento-diagram" viewBox="0 0 398 82" fill="none" aria-hidden="true">
+            <rect x="6" y="12" width="138" height="26" rx="4" class="bd-box bd-box-accent" />
+            <text x="14" y="29" class="bd-title bd-accent">Iceberg / Parquet</text>
+            <rect x="6" y="44" width="138" height="26" rx="4" class="bd-box" />
+            <text x="14" y="61" class="bd-sub">CSV / JSONL / .goose</text>
+            <path d="M144 25 H158 L170 40 M144 57 H158 L170 40 M272 40 H300" class="bd-line-accent" />
+            <rect x="170" y="18" width="102" height="44" rx="5" class="bd-box bd-box-accent" />
+            <text x="180" y="37" class="bd-title bd-accent">Table scan</text><text x="180" y="51" class="bd-sub">Prune &amp; cache</text>
+            <rect x="300" y="18" width="92" height="44" rx="5" class="bd-box" />
+            <text x="310" y="37" class="bd-title">Arrow ABI</text><text x="310" y="51" class="bd-sub">RecordBatch</text>
           </svg>
         </article>
       </div>
@@ -590,7 +616,7 @@ async function copyRepro() {
       </div>
     </section>
 
-    <!-- 5. GeeseLabs V-Formation Organization Attribution & Site Footer -->
+    <!-- 7. GeeseLabs V-Formation Organization Attribution & Site Footer -->
     <footer class="geeselabs-footer" :aria-label="isZh ? '站点页脚' : 'Site footer'">
       <div class="geeselabs-org-panel">
         <div class="geeselabs-lockups">
@@ -609,20 +635,20 @@ async function copyRepro() {
           <span class="font-tech-label">{{ isZh ? '开始使用' : 'GET STARTED' }}</span>
           <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')">{{ isZh ? '快速上手' : 'Quickstart' }}</a>
           <a :href="withBase(isZh ? '/zh/guide/' : '/guide/')">{{ isZh ? '文档总览' : 'Documentation' }}</a>
-          <a :href="withBase('/guide/embed/python')">{{ isZh ? 'Python (pygoose) (EN)' : 'Python (pygoose)' }}</a>
-          <a :href="withBase('/guide/cluster/coordinator-and-workers')">{{ isZh ? '集群部署 (EN)' : 'Cluster & Workers' }}</a>
+          <a :href="withBase(isZh ? '/zh/guide/embed/python' : '/guide/embed/python')">Python (pygoose)</a>
+          <a :href="withBase(isZh ? '/zh/guide/cluster/coordinator-and-workers' : '/guide/cluster/coordinator-and-workers')">{{ isZh ? '集群与无状态 Worker' : 'Cluster & Workers' }}</a>
         </div>
         <div class="footer-col">
           <span class="font-tech-label">{{ isZh ? '引擎与基准' : 'ENGINE & SPECS' }}</span>
-          <a :href="withBase('/reference/')">{{ isZh ? '参考手册 (EN)' : 'Reference' }}</a>
-          <a :href="withBase('/architecture/')">{{ isZh ? '架构 (EN)' : 'Architecture' }}</a>
+          <a :href="withBase(isZh ? '/zh/reference/' : '/reference/')">{{ isZh ? '参考手册' : 'Reference' }}</a>
+          <a :href="withBase(isZh ? '/zh/architecture/' : '/architecture/')">{{ isZh ? '系统架构' : 'Architecture' }}</a>
           <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')">{{ isZh ? '基准测试' : 'Benchmarks' }}</a>
           <a :href="withBase(isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce')">{{ isZh ? '复现指南' : 'Reproduce' }}</a>
         </div>
         <div class="footer-col">
           <span class="font-tech-label">{{ isZh ? '实验室与社区' : 'PROJECT' }}</span>
           <a :href="withBase(isZh ? '/zh/blog/' : '/blog/')">{{ isZh ? '博客' : 'Blog' }}</a>
-          <a :href="withBase('/contributing/')">{{ isZh ? '参与贡献 (EN)' : 'Contributing' }}</a>
+          <a :href="withBase(isZh ? '/zh/contributing/' : '/contributing/')">{{ isZh ? '参与贡献' : 'Contributing' }}</a>
           <a href="https://github.com/GeeseLabs/GooseDB" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
           <a :href="withBase(isZh ? '/zh/feed.xml' : '/feed.xml')">RSS</a>
         </div>
