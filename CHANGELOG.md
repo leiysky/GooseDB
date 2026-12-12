@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- `LIKE` and `REGEXP_MATCHES` use less CPU on repeated patterns. In the [single-thread benchmark](crates/goose-function/examples/patterns.rs) with 4,096 rows per batch, median CPU time fell from 315 to 5.2 ns per row for `LIKE 'event_____ tenant=%'` and from 8,957 to 37 ns per row for a column cycling through four regex patterns. Measurements cover five paired runs on macOS arm64 against `66252d1f`.
+
 - `USING`, `NATURAL JOIN`, `BETWEEN` and `NULLIF` distinguish 64-bit integers that round to the same floating-point value. `NULLIF` also compares integers against high-scale decimals without overflowing. Grouped queries preserve the scale of decimal literals cast to text.
 
 - Distributed profiles show the critical path from first dispatch to last reply and estimate how much time a faster stage, balanced fragments or shorter waits could save. The offline HTML report and `profile.json` include the same results.

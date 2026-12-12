@@ -1092,3 +1092,52 @@ WITH t(x) AS (VALUES (CAST(0.00000000000000000001 AS DECIMAL(38,38))))
 SELECT TYPEOF(x*x),x*x FROM t
 ----
 Decimal(38,38) 0.00000000000000000000000000000000000000
+
+# SQL wildcards stay literal in regular expressions. LIKE treats a quoted
+# underscore as text and an unquoted underscore as one character.
+query ITTTT nosort
+SELECT id, s LIKE 'aλ__%' ESCAPE 'λ', s LIKE '%aa_b%', s ~ '^a_%$', s !~ '_%$'
+FROM (VALUES (1,'a_%'), (2,'a_雪'), (3,'aaaab'), (4,'a%'), (5,NULL)) t(id,s)
+ORDER BY id
+----
+1 true false true false
+2 true false false true
+3 false true false true
+4 false false false true
+5 NULL NULL NULL NULL
+
+# Keep flags, group numbers and replacement values specific to each row.
+query ITTT nosort
+SELECT id, REGEXP_MATCHES(s,p,f), REGEXP_EXTRACT(s,p,n,f) = wanted,
+       REGEXP_REPLACE(s,p,r,rf)
+FROM (VALUES
+    (1,'AbAb','(a)(b)','i',2,'b','$2','ig'),
+    (2,'AbAb','(a)(b)','c',1,'','x','c'),
+    (3,'AbAb','(a)(b)','i',0,'Ab','!','i'),
+    (4,'AbAb','(A)(b)','c',1,'A','?','g'),
+    (5,'AbAb','(a)(b)','i',1,'A','Z','gi'),
+    (6,NULL,'[','z',1,'','x','z'),
+    (7,'x','[',NULL,1,'','x',NULL),
+    (8,'x','x','c',NULL,'',NULL,'g')
+) t(id,s,p,f,n,wanted,r,rf) ORDER BY id
+----
+1 true true bb
+2 false true AbAb
+3 true true !Ab
+4 true true ??
+5 true true ZZ
+6 NULL NULL NULL
+7 NULL NULL NULL
+8 true NULL NULL
+
+# A NULL group or replacement suppresses an invalid pattern on that row.
+query ITT nosort
+SELECT id, REGEXP_EXTRACT(s,p,n), REGEXP_REPLACE(s,p,r,'g')
+FROM (VALUES (1,'雪12','([0-9]+)',1,'#'),
+             (2,'abc','[',NULL,NULL),
+             (3,'a3b4','([0-9]+)',0,'<$1>')) t(id,s,p,n,r)
+ORDER BY id
+----
+1 12 雪#
+2 NULL NULL
+3 3 a<3>b<4>

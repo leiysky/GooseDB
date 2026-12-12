@@ -25,6 +25,9 @@ use goose_vector::NullRange;
 use goose_vector::OrderedF32;
 use goose_vector::OrderedF64;
 
+use crate::regex::literal_regex;
+use crate::string::LiteralPattern;
+
 fn bool_range(can_be_false: bool, can_be_true: bool, contains_null: bool) -> DataRange {
     match (can_be_false, can_be_true) {
         (false, false) => DataRange::Boolean(NullRange::AllNull),
@@ -439,7 +442,7 @@ pub(crate) fn eval_range_scalar_builtin(
 ) -> Option<DataRange> {
     match (func, args) {
         (
-            ScalarFunc::Like | ScalarFunc::StartsWith,
+            ScalarFunc::Like | ScalarFunc::StartsWith | ScalarFunc::RegexpMatches,
             [DataRange::Utf8(values), DataRange::Utf8(pattern)],
         ) => {
             let (Some((lo, hi)), Some((p, q))) = (values.range(), pattern.range()) else {
@@ -448,24 +451,34 @@ pub(crate) fn eval_range_scalar_builtin(
             if p != q {
                 return None;
             }
-            let prefix = if func == ScalarFunc::Like {
-                let literal = p.strip_suffix('%')?;
-                if literal.contains(['%', '_']) {
-                    return None;
+            let nullable = values.contains_null() || pattern.contains_null();
+            let (prefix, sufficient) = match func {
+                ScalarFunc::StartsWith => (p.as_str(), true),
+                ScalarFunc::Like => {
+                    let Some(first) = p.find(['%', '_']) else {
+                        return eval_range_cmp(BinaryOp::Eq, args[0], args[1]);
+                    };
+                    (&p[..first], p[first..].bytes().all(|c| c == b'%'))
                 }
-                literal
-            } else {
-                p.as_str()
+                ScalarFunc::RegexpMatches => match literal_regex(p, "")? {
+                    LiteralPattern::Prefix(s) => (s, true),
+                    LiteralPattern::Exact(s) => {
+                        return Some(bool_range(
+                            lo != s || hi != s,
+                            lo.as_str() <= s && hi.as_str() >= s,
+                            nullable,
+                        ));
+                    }
+                    _ => return None,
+                },
+                _ => unreachable!(),
             };
-            // All strings with this prefix form one contiguous lexical interval.
-            let inside = lo.starts_with(prefix) && hi.starts_with(prefix);
+            // A required prefix excludes disjoint intervals. Further wildcards
+            // can still reject values inside the prefix interval.
+            let inside = sufficient && lo.starts_with(prefix) && hi.starts_with(prefix);
             let intersects =
                 hi.as_str() >= prefix && (lo.as_str() <= prefix || lo.starts_with(prefix));
-            Some(bool_range(
-                !inside,
-                intersects,
-                values.contains_null() || pattern.contains_null(),
-            ))
+            Some(bool_range(!inside, intersects, nullable))
         }
         (ScalarFunc::Abs, [a]) => eval_range_abs(a),
         (ScalarFunc::ExtractYear, [DataRange::Date32(nr)]) => Some(DataRange::Int32(match nr {

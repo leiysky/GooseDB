@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::FuncRegistry;
 
 #[test]
 fn prefix_ranges_preserve_overlaps_and_nulls() {
@@ -24,9 +25,94 @@ fn prefix_ranges_preserve_overlaps_and_nulls() {
         ("ê", "水", true, false),
     ] {
         let input = DataRange::Utf8(NullRange::new((lo.into(), hi.into()), true));
-        let result =
-            eval_range_scalar_builtin(ScalarFunc::Like, &[&input, &pattern], &DataType::Boolean);
+        let result = FuncRegistry::get().eval_range_scalar(
+            ScalarFunc::Like,
+            &[&input, &pattern],
+            &DataType::Boolean,
+        );
         assert_eq!(result, Some(bool_range(can_false, can_true, true)));
+    }
+}
+
+#[test]
+fn pattern_ranges_distinguish_required_and_sufficient_prefixes() {
+    let input = DataRange::Utf8(NullRange::new(("abc".into(), "abz".into()), true));
+    let range = |func, p: &str| {
+        let pattern = DataRange::from_scalar(&ScalarValue::Utf8(p.into()));
+        FuncRegistry::get().eval_range_scalar(func, &[&input, &pattern], &DataType::Boolean)
+    };
+    let all = Some(bool_range(false, true, true));
+    let none = Some(bool_range(true, false, true));
+    let either = Some(bool_range(true, true, true));
+    assert_eq!(range(ScalarFunc::Like, "ab%%"), all);
+    assert_eq!(range(ScalarFunc::Like, "ab%z"), either);
+    assert_eq!(range(ScalarFunc::Like, "ac_"), none);
+    assert_eq!(range(ScalarFunc::Like, "ab"), none);
+    assert_eq!(range(ScalarFunc::StartsWith, "ab"), all);
+    assert_eq!(range(ScalarFunc::RegexpMatches, "^ab"), all);
+    assert_eq!(range(ScalarFunc::RegexpMatches, "^ab$"), none);
+    assert_eq!(range(ScalarFunc::RegexpMatches, "^abc$"), either);
+    assert_eq!(range(ScalarFunc::RegexpMatches, "^ab|z"), None);
+    assert_eq!(range(ScalarFunc::RegexpMatches, "^ab["), None);
+}
+
+#[test]
+fn pattern_ranges_cover_matches_and_misses_inside_each_interval() {
+    let values = [
+        "", "\0", "%", "_", "a", "a\0", "a%", "ab", "ab雪", "b", "雪", "雪🦀",
+    ];
+    let registry = FuncRegistry::get();
+    for (func, patterns) in [
+        (
+            ScalarFunc::Like,
+            ["", "%", "a_", "a%b", "ab%%", "雪_", "雪"],
+        ),
+        (
+            ScalarFunc::RegexpMatches,
+            ["^", "^$", "^a", "^a%$", "^ab$", "^雪", "^雪🦀$"],
+        ),
+        (
+            ScalarFunc::StartsWith,
+            ["", "\0", "%", "_", "a", "ab", "雪"],
+        ),
+    ] {
+        for pattern in patterns {
+            let p = ScalarValue::Utf8(pattern.into());
+            let pattern_range = DataRange::from_scalar(&p);
+            let results = values.map(|s| {
+                registry
+                    .eval_scalar_func(
+                        func,
+                        &[ScalarValue::Utf8(s.into()), p.clone()],
+                        &DataType::Boolean,
+                    )
+                    .unwrap()
+            });
+            for (i, &lo) in values.iter().enumerate() {
+                for (j, &hi) in values.iter().enumerate().skip(i) {
+                    let input = DataRange::Utf8(NullRange::new((lo.into(), hi.into()), false));
+                    let Some(DataRange::Boolean(bounds)) = registry.eval_range_scalar(
+                        func,
+                        &[&input, &pattern_range],
+                        &DataType::Boolean,
+                    ) else {
+                        panic!("missing range for {func:?} {pattern:?}");
+                    };
+                    let (can_false, can_true) = bool_bounds(&bounds);
+                    for result in &results[i..=j] {
+                        let possible = match result {
+                            ScalarValue::Boolean(true) => can_true,
+                            ScalarValue::Boolean(false) => can_false,
+                            _ => false,
+                        };
+                        assert!(
+                            possible,
+                            "{func:?} {pattern:?} on {lo:?}..={hi:?} lost {result:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
