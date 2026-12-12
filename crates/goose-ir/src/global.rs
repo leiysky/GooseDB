@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// The build scripts also load global.rs by path, which changes the child module directory.
 #[path = "global/cpu_clock.rs"]
 mod cpu_clock;
 use std::any::Any;

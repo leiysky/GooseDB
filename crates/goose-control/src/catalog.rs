@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod maintenance;
+mod registration;
+
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
@@ -41,10 +44,6 @@ use serde::Serialize;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::catalog_refresh::FileStamp;
-#[path = "maintenance.rs"]
-mod maintenance;
-#[path = "catalog_registration.rs"]
-mod registration;
 
 pub const SMALL_FILE_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 

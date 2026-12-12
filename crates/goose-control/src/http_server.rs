@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod jobs;
+
 #[cfg(test)]
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -279,9 +281,6 @@ struct HeartbeatRequest {
     #[serde(default)]
     cpu_cores: Option<usize>,
 }
-
-#[path = "http_jobs.rs"]
-mod jobs;
 
 pub(crate) async fn route_request(
     req: ParsedHttpRequest,

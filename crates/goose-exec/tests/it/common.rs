@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "../../../../goose-test-utils/src/test_dir.rs"]
+#[path = "../../../goose-test-utils/src/test_dir.rs"]
 mod test_dir;
 
 use std::collections::HashMap;

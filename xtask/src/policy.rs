@@ -1215,7 +1215,7 @@ mod tests {
             for path in [
                 LIB,
                 "crates/goose-io/src/object_store.rs",
-                "crates/goose-control/src/http_jobs.rs",
+                "crates/goose-control/src/http_server/jobs.rs",
                 "crates/goose-cli/src/main.rs",
             ] {
                 assert!(check_source(path, source).is_err(), "{path}: {source}");
@@ -1231,7 +1231,7 @@ mod tests {
                 LIB,
                 "crates/goose-io/src/object_store.rs",
                 "crates/goose-dataframe/src/database.rs",
-                "crates/goose-control/src/http_jobs.rs",
+                "crates/goose-control/src/http_server/jobs.rs",
             ] {
                 assert!(check_source(path, source).is_err(), "{path}: {source}");
             }

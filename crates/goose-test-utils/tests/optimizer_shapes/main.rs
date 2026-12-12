@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "optimizer_shapes/corpus.rs"]
 mod corpus;
-#[path = "optimizer_shapes/generator.rs"]
 mod generator;
 
 use std::collections::BTreeMap;

@@ -235,5 +235,4 @@ fn seeded_joins_feed_filters_and_multi_row_groups() {
     run_seeds(setting("GOOSE_SQL_TEST_SEED", 0), count);
 }
 
-#[path = "seeded_sql/correlated.rs"]
 mod correlated;
