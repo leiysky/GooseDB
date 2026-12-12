@@ -2283,6 +2283,7 @@ impl HashAggExec {
                                 &self.agg_specs,
                                 batch,
                                 self.prepared_args.as_ref(),
+                                true,
                             )?;
                             *rows_seen += active_n;
                             filtered::update(
@@ -2301,6 +2302,7 @@ impl HashAggExec {
         }
 
         let num_keys = key_vecs.len();
+        let raw_radix = matches!(state, DriverAggState::Radix(stage) if stage.pre_agg.is_none());
         let values_in = if final_stage {
             IngestValues::Final(
                 batch.columns[num_keys..]
@@ -2319,8 +2321,10 @@ impl HashAggExec {
                     DriverAggState::Global { accs, .. } => {
                         super::shifted_sum::has_headroom(accs, active_n)
                     }
+                    DriverAggState::Radix(stage) if stage.pre_agg.is_none() => false,
                     _ => true,
                 }),
+                !raw_radix,
             )?)
         };
         let mut active_n = active_n;

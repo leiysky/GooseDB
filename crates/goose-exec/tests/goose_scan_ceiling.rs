@@ -782,3 +782,115 @@ fn goose_always_true_zero_io_pushed_agg_narrow_decimal_and_local_uring_parity() 
         src_partial.scan_metrics().bytes_read
     );
 }
+
+#[test]
+fn goose_high_cardinality_q20_narrow_decimal_radix_staging_parity() {
+    let tmp = tempfile::Builder::new()
+        .prefix("goose-q20-narrow-radix-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let goose_path = tmp.path().join("lineitem_q20.goose");
+
+    let schema = Schema::new(vec![
+        Field::new("l_partkey", DataType::Int64, false),
+        Field::new("l_suppkey", DataType::Int64, false),
+        Field::new("l_quantity", DataType::Decimal(15, 2), true),
+    ]);
+
+    // 4 stripes * 8,192 = 32,768 rows with 24,000 distinct (l_partkey, l_suppkey) groups so
+    // multi-driver execution promotes into bare `DriverAggState::Radix` (`pre_agg = None`) while
+    // overlapping groups merge across bitpacked, dictionary, constant (1.50), and NULL stripes:
+    for s in 0..4_usize {
+        let n = 8_192usize;
+        let pk: Vec<i64> = (0..n).map(|i| ((s * n + i) % 24_000) as i64).collect();
+        let sk: Vec<i64> = (0..n)
+            .map(|i| ((((s * n + i) % 24_000) * 11) % 9_973) as i64)
+            .collect();
+        let qty_vec: Arc<Vector> = match s {
+            0 => {
+                let vals: Vec<i128> = (0..n).map(|i| ((i % 50) as i128 + 1) * 100 + 25).collect();
+                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: AlignedBuffer::from_slice(&vals),
+                    precision: 15,
+                    scale: 2,
+                    nulls: None,
+                }))
+            }
+            1 => {
+                let dict = [100_i128, 250, 500, 1_775];
+                let vals: Vec<i128> = (0..n).map(|i| dict[i % dict.len()]).collect();
+                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: AlignedBuffer::from_slice(&vals),
+                    precision: 15,
+                    scale: 2,
+                    nulls: None,
+                }))
+            }
+            2 => {
+                let vals = vec![150_i128; n];
+                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: AlignedBuffer::from_slice(&vals),
+                    precision: 15,
+                    scale: 2,
+                    nulls: None,
+                }))
+            }
+            _ => Arc::new(Vector::new_null(DataType::Decimal(15, 2), n)),
+        };
+
+        let batch = RowVector::new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(Vector::Flat(FlatVector::Int64 {
+                    values: AlignedBuffer::from_slice(&pk),
+                    nulls: None,
+                })),
+                Arc::new(Vector::Flat(FlatVector::Int64 {
+                    values: AlignedBuffer::from_slice(&sk),
+                    nulls: None,
+                })),
+                qty_vec,
+            ],
+        )
+        .unwrap();
+        GooseDb::append_batches(
+            &goose_path,
+            "lineitem",
+            &schema,
+            std::slice::from_ref(&batch),
+        )
+        .unwrap();
+    }
+
+    let sql = "SELECT l_partkey, l_suppkey, \
+               SUM(l_quantity), AVG(l_quantity), MIN(l_quantity), MAX(l_quantity), COUNT(l_quantity) \
+               FROM lineitem \
+               GROUP BY l_partkey, l_suppkey \
+               ORDER BY l_partkey, l_suppkey";
+
+    let db1 = GooseDb::open_or_create_local(&goose_path).unwrap();
+    let mut ctx1 = SessionContext::with_config(ExecutionConfig {
+        num_drivers: 1,
+        batch_size: 1024,
+        ..ExecutionConfig::default()
+    });
+    ctx1.register_table(
+        "lineitem",
+        Arc::new(db1.open_table("lineitem", None).unwrap()),
+    );
+    let expected = collect_rows(&ctx1, sql);
+    assert_eq!(expected.len(), 24_000);
+
+    let db4 = GooseDb::open_or_create_local(&goose_path).unwrap();
+    let mut ctx4 = SessionContext::with_config(ExecutionConfig {
+        num_drivers: 4,
+        batch_size: 1024,
+        ..ExecutionConfig::default()
+    });
+    ctx4.register_table(
+        "lineitem",
+        Arc::new(db4.open_table("lineitem", None).unwrap()),
+    );
+    let got = collect_rows(&ctx4, sql);
+    assert_eq!(got, expected);
+}

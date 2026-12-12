@@ -345,26 +345,28 @@ pub(super) fn arguments_for_execution(
     specs: &Arc<Vec<AggSpec>>,
     batch: &RowVector,
     prepared: Option<&PreparedArguments>,
+    allow_narrow_decimal: bool,
 ) -> exn::Result<Vec<Argument>, ExecError> {
     // Rebinding for external aggregation replaces the argument list. Arc::make_mut
     // dissociates this weak reference even when there is only one strong owner.
     let programs = prepared
         .filter(|p| p.source.as_ptr() == Arc::as_ptr(specs))
         .map_or(&[][..], |p| p.programs.as_slice());
-    arguments_with_programs(specs, batch, programs)
+    arguments_with_programs(specs, batch, programs, allow_narrow_decimal)
 }
 
 pub(super) fn arguments(
     specs: &[AggSpec],
     batch: &RowVector,
 ) -> exn::Result<Vec<Argument>, ExecError> {
-    arguments_with_programs(specs, batch, &[])
+    arguments_with_programs(specs, batch, &[], true)
 }
 
 fn arguments_with_programs<'a>(
     specs: &'a [AggSpec],
     batch: &RowVector,
     programs: &[Option<Program>],
+    allow_narrow_decimal: bool,
 ) -> exn::Result<Vec<Argument>, ExecError> {
     let mut subtotals = TableMap::default();
     let mut masks = Vec::new();
@@ -539,9 +541,10 @@ fn arguments_with_programs<'a>(
                         let is_narrow_dec = matches!(schema_dt, DataType::Decimal(1..=18, _))
                             && col_vec.data_type() == DataType::Int64;
                         let passthrough_ok = !is_narrow_dec
-                            || spec.func == AggFunc::Count
-                            || (super::numeric::NumericAcc::new(spec).is_some()
-                                && spec.input_type == *schema_dt);
+                            || (allow_narrow_decimal
+                                && (spec.func == AggFunc::Count
+                                    || (super::numeric::NumericAcc::new(spec).is_some()
+                                        && spec.input_type == *schema_dt)));
                         if passthrough_ok {
                             return Ok(Argument::Ordinary(Some(Arc::clone(col_vec))));
                         }
@@ -995,7 +998,7 @@ mod tests {
         ];
         let column = Arc::new(Vector::from_scalars(&dt, &values).unwrap());
         let batch = RowVector::new(schema, vec![column]).unwrap();
-        let actual = arguments_for_execution(&specs, &batch, Some(&prepared)).unwrap();
+        let actual = arguments_for_execution(&specs, &batch, Some(&prepared), true).unwrap();
         let reference = arguments(&specs, &batch).unwrap();
         for (a, b) in actual.iter().zip(&reference) {
             let (Argument::Ordinary(Some(a)), Argument::Ordinary(Some(b))) = (a, b) else {

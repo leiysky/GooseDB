@@ -4674,3 +4674,207 @@ fn default_groups_ignore_rows_outside_the_selection() {
         ]
     );
 }
+
+#[test]
+fn raw_radix_narrow_decimal_flat_dict_constant_and_prepared_args_parity() {
+    use goose_vector::AlignedBuffer;
+    use goose_vector::DictionaryVector;
+
+    // Schema matches `.goose` NarrowDecimal scan: `qty` is logically `Decimal(15, 2)` while
+    // physical input vectors carry unscaled `Int64` mantissas across Flat, Dictionary, Constant,
+    // and Constant-Null batches; `v` exercises `PreparedArguments` (`Program::Integer`).
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("pk", DataType::Int64, false),
+        Field::new("sk", DataType::Int64, false),
+        Field::new("qty", DataType::Decimal(15, 2), true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let x = goose_ir::binary(
+        goose_ir::col_typed(None, "v", DataType::Int64),
+        goose_ir::BinaryOp::Mul,
+        goose_ir::lit(3_i64),
+    );
+    let y = goose_ir::binary(
+        goose_ir::col_typed(None, "v", DataType::Int64),
+        goose_ir::BinaryOp::Mul,
+        goose_ir::lit(7_i64),
+    );
+    let shared_int_expr = x.clone().add(y).sub(x).add(goose_ir::lit(1_i64));
+    let aggr_exprs = [
+        goose_ir::sum(col("qty")),
+        goose_ir::avg(col("qty")),
+        goose_ir::min(col("qty")),
+        goose_ir::max(col("qty")),
+        goose_ir::count(col("qty")),
+        goose_ir::sum(shared_int_expr),
+    ];
+    let output = Arc::new(Schema::new(vec![
+        Field::new("pk", DataType::Int64, false),
+        Field::new("sk", DataType::Int64, false),
+        Field::new("s_qty", DataType::Decimal(38, 2), true),
+        Field::new("a_qty", DataType::Decimal(38, 6), true),
+        Field::new("min_qty", DataType::Decimal(15, 2), true),
+        Field::new("max_qty", DataType::Decimal(15, 2), true),
+        Field::new("c_qty", DataType::Int64, false),
+        Field::new("s_int", DataType::Decimal(38, 0), true),
+    ]));
+
+    let mut narrow_batches = Vec::new();
+    let mut wide_batches = Vec::new();
+    let batch_rows = 2_048usize;
+    // 16 batches * 2,048 = 32,768 nearly-unique (pk, sk) groups so the driver deterministically
+    // transitions from `Local` into bare `DriverAggState::Radix` (`stage.pre_agg.is_none()`).
+    for b in 0..16usize {
+        let pk: Vec<i64> = (0..batch_rows)
+            .map(|i| ((b * batch_rows + i) % 28_000) as i64)
+            .collect();
+        let sk: Vec<i64> = (0..batch_rows)
+            .map(|i| (((b * batch_rows + i) * 7) % 9_973) as i64)
+            .collect();
+        let v_col: Vec<i64> = (0..batch_rows).map(|i| ((i + b) % 19) as i64 - 5).collect();
+
+        let pk_vec = Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&pk),
+            nulls: None,
+        }));
+        let sk_vec = Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&sk),
+            nulls: None,
+        }));
+        let v_vec = Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&v_col),
+            nulls: None,
+        }));
+
+        let (narrow_qty, wide_qty): (Arc<Vector>, Arc<Vector>) = match b % 4 {
+            // 0: Flat Int64 with nulls and negative unscaled mantissas
+            0 => {
+                let vals: Vec<i64> = (0..batch_rows)
+                    .map(|i| ((i as i64 % 41) - 10) * 25)
+                    .collect();
+                let valid =
+                    Bitmap::from_bools(&(0..batch_rows).map(|i| i % 11 != 0).collect::<Vec<_>>());
+                let narrow = Arc::new(Vector::Flat(FlatVector::Int64 {
+                    values: AlignedBuffer::from_slice(&vals),
+                    nulls: Some(valid.clone()),
+                }));
+                let wide = Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: AlignedBuffer::from_fn(batch_rows, |i| i128::from(vals[i])),
+                    precision: 15,
+                    scale: 2,
+                    nulls: Some(valid),
+                }));
+                (narrow, wide)
+            }
+            // 1: Dictionary over Flat Int64
+            1 => {
+                let dict_vals = [-350_i64, 0, 125, 4_200, 99_999];
+                let indices: Vec<u32> = (0..batch_rows)
+                    .map(|i| ((i + b) % dict_vals.len()) as u32)
+                    .collect();
+                let valid =
+                    Bitmap::from_bools(&(0..batch_rows).map(|i| i % 13 != 0).collect::<Vec<_>>());
+                let narrow = Arc::new(Vector::Dictionary(DictionaryVector {
+                    indices: AlignedBuffer::from_slice(&indices),
+                    values: Arc::new(Vector::Flat(FlatVector::Int64 {
+                        values: AlignedBuffer::from_slice(&dict_vals),
+                        nulls: None,
+                    })),
+                    nulls: Some(valid.clone()),
+                }));
+                let wide = Arc::new(Vector::Dictionary(DictionaryVector {
+                    indices: AlignedBuffer::from_slice(&indices),
+                    values: Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                        values: AlignedBuffer::from_fn(dict_vals.len(), |i| {
+                            i128::from(dict_vals[i])
+                        }),
+                        precision: 15,
+                        scale: 2,
+                        nulls: None,
+                    })),
+                    nulls: Some(valid),
+                }));
+                (narrow, wide)
+            }
+            // 2: Constant non-null Int64 mantissa (150 == 1.50; catches silent 10^2 cast scaling!)
+            2 => (
+                Arc::new(Vector::new_constant(ScalarValue::Int64(150), batch_rows)),
+                Arc::new(Vector::new_constant(
+                    ScalarValue::Decimal128(150, 15, 2),
+                    batch_rows,
+                )),
+            ),
+            // 3: Constant Null(Int64)
+            _ => (
+                Arc::new(Vector::new_constant(
+                    ScalarValue::Null(DataType::Int64),
+                    batch_rows,
+                )),
+                Arc::new(Vector::new_constant(
+                    ScalarValue::Null(DataType::Decimal(15, 2)),
+                    batch_rows,
+                )),
+            ),
+        };
+
+        narrow_batches.push(
+            RowVector::new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::clone(&pk_vec),
+                    Arc::clone(&sk_vec),
+                    narrow_qty,
+                    Arc::clone(&v_vec),
+                ],
+            )
+            .unwrap(),
+        );
+        wide_batches.push(
+            RowVector::new(Arc::clone(&schema), vec![pk_vec, sk_vec, wide_qty, v_vec]).unwrap(),
+        );
+    }
+
+    let run = |batches: &[RowVector], expect_raw_radix: bool| {
+        let mut agg = HashAggExec::new(
+            vec![col("pk"), col("sk")],
+            &aggr_exprs,
+            &schema,
+            HashAggMode::Single,
+            Arc::clone(&output),
+            16,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        if expect_raw_radix {
+            agg.enable_shared_partitions(&schema, 2, None, false);
+        }
+        let mut state = agg.new_driver_state();
+        let mut saw_raw_radix = false;
+        for batch in batches {
+            agg.ingest_batch(&mut state, batch).unwrap();
+            if matches!(state, DriverAggState::Radix(ref s) if s.pre_agg.is_none()) {
+                saw_raw_radix = true;
+            }
+        }
+        if expect_raw_radix {
+            assert!(
+                saw_raw_radix,
+                "high-cardinality composite key must promote into bare DriverAggState::Radix"
+            );
+        }
+        let out = agg.finalize_parallel(vec![state], 2, 1024).unwrap();
+        let mut map = std::collections::BTreeMap::new();
+        for batch in out {
+            for r in 0..batch.num_rows {
+                let row = batch.get_row(r);
+                let key = (row[0].clone(), row[1].clone());
+                assert!(map.insert(key, row).is_none());
+            }
+        }
+        map
+    };
+
+    let got_narrow_radix = run(&narrow_batches, true);
+    let expected_wide = run(&wide_batches, false);
+    assert_eq!(got_narrow_radix, expected_wide);
+}
