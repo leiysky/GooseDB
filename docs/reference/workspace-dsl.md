@@ -2,6 +2,8 @@
 
 Declare catalog mounts, scoped credentials, default namespaces, and session settings outside SQL in a `Goosefile`, REPL commands, or job JSON.
 
+> **Tip:** Looking for copy-paste cloud storage and catalog recipes? See [Data Sources & Catalogs](/guide/data-sources) for S3, GCS, Cloudflare R2, Alibaba Cloud OSS, and Apache Iceberg configurations.
+
 ## Inspect and format a Goosefile
 
 Run these commands next to the Goosefile or give a file path after the subcommand.
@@ -99,7 +101,7 @@ secret warehouse s3 {
 }
 ```
 
-With an explicit `sources` list, Goose tries `env`, `profile`, `web_identity`, `container` and `imds` in the order you specify. Goose advances when a provider reports that it has no credentials. A provider error stops the chain. For example, with `["imds", "env"]`, disabling IMDS skips it, while failure to obtain an IMDSv2 session token stops resolution before the environment provider runs. For an OIDC workload, set `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` on the host and select `["web_identity"]`. For EKS Pod Identity or ECS task roles, select `["container"]`. For cross-account access, add `role_arn` and optionally `external_id`, `role_session_name`, or `duration = "1h"`. STS uses the regional HTTPS endpoint by default. Set `sts_endpoint` to the regional or global AWS STS URL for this partition to select it explicitly. A named profile can also specify `source_profile` and a role ARN.
+With an explicit `sources` list, GooseDB tries `env`, `profile`, `web_identity`, `container` and `imds` in the order you specify. GooseDB advances when a provider reports that it has no credentials. A provider error stops the chain. For example, with `["imds", "env"]`, disabling IMDS skips it, while failure to obtain an IMDSv2 session token stops resolution before the environment provider runs. For an OIDC workload, set `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` on the host and select `["web_identity"]`. For EKS Pod Identity or ECS task roles, select `["container"]`. For cross-account access, add `role_arn` and optionally `external_id`, `role_session_name`, or `duration = "1h"`. STS uses the regional HTTPS endpoint by default. Set `sts_endpoint` to the regional or global AWS STS URL for this partition to select it explicitly. A named profile can also specify `source_profile` and a role ARN.
 
 On Alibaba Cloud ECS, configure the instance RAM role as the source in a trusted Goosefile. The client obtains an IMDSv2 token and refreshes the role credentials before expiration. Public and internal S3-compatible OSS endpoints (`s3.oss-<region>.aliyuncs.com` and `s3.oss-<region>-internal.aliyuncs.com`) use virtual-hosted addressing by default.
 

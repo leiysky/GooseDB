@@ -15,7 +15,9 @@ sidebar: false
 prev:
   text: "给查询装上心电图"
   link: /zh/blog/2026/query-heart-monitor
-next: false
+next:
+  text: "1/16 个核，是谁在跑"
+  link: /zh/blog/2026/thread-heat
 ---
 
 同一批 TPC-H SF10 的 Parquet 文件，我们从三个入口跑 Q05：目录挂载、直接读 Parquet、外面再套一层 Iceberg。前两个入口先连 orders，规规矩矩出了结果；Iceberg 入口先把 customer 和 supplier 按国家连在一起，一直跑到磁盘保护线都没交出一行。单独复测时，取消前 8 个 Grace 分区已经写了 6.4 GB。

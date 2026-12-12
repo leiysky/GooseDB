@@ -1,6 +1,6 @@
 # goose Go SDK
 
-Zero-dependency Go client (`github.com/leiysky/GooseDB/sdks/go`, Go `1.22+`) for remote goose HTTP coordinators using only the standard library.
+Zero-dependency Go client (`github.com/GeeseLabs/GooseDB/sdks/go`, Go `1.22+`) for remote goose HTTP coordinators using only the standard library.
 
 Set `GOOSE_ENDPOINT` and optional `GOOSE_TOKEN`; see [local module setup](../../docs/embed/sdks.md):
 
@@ -13,7 +13,7 @@ import (
     "log"
     "os"
 
-    "github.com/leiysky/GooseDB/sdks/go"
+    "github.com/GeeseLabs/GooseDB/sdks/go"
 )
 func main() {
     db, err := goose.Connect(os.Getenv("GOOSE_ENDPOINT"), goose.WithToken(os.Getenv("GOOSE_TOKEN")))

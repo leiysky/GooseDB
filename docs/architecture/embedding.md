@@ -20,7 +20,7 @@ A `QueryStream` passes deadlines and cancellation down to the query. For a distr
 
 ## C ABI
 
-The C library exports 11 `extern "C"` functions, declared in `goose.h`. The header targets C11.
+The C library exports 12 `extern "C"` functions, declared in `goose.h` for C11 callers. Alongside plain-text error messages, `goose_session_last_error_json` returns structured JSON diagnostics for the last session error.
 
 Results and inputs use the Arrow C Stream interface. Parameters are passed as an Arrow struct (format string `"+s"`).
 

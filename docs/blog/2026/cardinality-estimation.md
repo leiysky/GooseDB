@@ -15,7 +15,9 @@ sidebar: false
 prev:
   text: "Giving a query a heart monitor"
   link: /blog/2026/query-heart-monitor
-next: false
+next:
+  text: "One core out of sixteen: who is running?"
+  link: /blog/2026/thread-heat
 ---
 
 We ran TPC-H Q05 over the same SF10 Parquet files through three entry points: a mounted catalog, a direct Parquet read, and Iceberg on top. The first two joined orders first and returned the answer like nothing happened. The Iceberg path joined customer to supplier by nation first and ran into the disk guard without producing a single row. In a separate rerun, its 8 Grace partitions had written 6.4 GB by the time we cancelled it.

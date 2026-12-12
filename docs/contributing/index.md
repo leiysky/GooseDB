@@ -5,7 +5,7 @@ description: How to build, test, lint, and write documentation for GooseDB.
 
 # Contributing to GooseDB
 
-GooseDB targets **Rust 1.98.0 (MSRV)** on edition `2024` with strict crate dependency boundaries, typed errors, and multi-mode differential SQL verification. For the complete engineering charter, seeded SQL test replay, and release publishing checklist, see [CONTRIBUTING.md](https://github.com/leiysky/GooseDB/blob/main/CONTRIBUTING.md) in the repository root.
+GooseDB targets **Rust 1.98.0 (MSRV)** on edition `2024` with strict crate dependency boundaries, typed errors, and multi-mode differential SQL verification. For the complete engineering charter, seeded SQL test replay, and release publishing checklist, see [CONTRIBUTING.md](https://github.com/GeeseLabs/GooseDB/blob/main/CONTRIBUTING.md) in the repository root.
 
 ## Tooling Setup
 
@@ -34,7 +34,7 @@ Use `cargo x lint --fix` to apply safe Clippy fixes, format Rust and TOML, and u
 
 ## Documentation & Release Notes
 
-- Follow the [Documentation Style Guide](/contributing/doc-style) when editing guides, reference pages, architecture docs, or [CHANGELOG.md](https://github.com/leiysky/GooseDB/blob/main/CHANGELOG.md).
+- Follow the [Documentation Style Guide](/contributing/doc-style) when editing guides, reference pages, architecture docs, or [CHANGELOG.md](https://github.com/GeeseLabs/GooseDB/blob/main/CHANGELOG.md).
 - To preview or build the documentation site locally:
 
 ```sh

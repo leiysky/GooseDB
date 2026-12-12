@@ -21,10 +21,13 @@ export const navEn: DefaultTheme.NavItem[] = [
     activeMatch: '^/reference/',
     items: [
       { text: 'Overview', link: '/reference/' },
-      { text: 'SQL', link: '/reference/sql/data-types' },
-      { text: 'Workspace DSL', link: '/reference/workspace-dsl' },
-      { text: 'File formats', link: '/reference/formats/open-formats' },
+      { text: 'SQL & Types', link: '/reference/sql/data-types' },
+      { text: 'Functions Index', link: '/reference/sql/functions' },
+      { text: 'CLI & Config', link: '/reference/cli' },
+      { text: 'Workspace DSL (Goosefile)', link: '/reference/workspace-dsl' },
+      { text: 'Python & C11 APIs', link: '/reference/clients/python' },
       { text: 'HTTP API & Console', link: '/reference/api/protocols-and-console' },
+      { text: 'File Formats', link: '/reference/formats/open-formats' },
       { text: 'Glossary', link: '/reference/glossary' },
     ],
   },
@@ -32,10 +35,10 @@ export const navEn: DefaultTheme.NavItem[] = [
   { text: 'Benchmarks', link: '/benchmarks/', activeMatch: '^/benchmarks/' },
   { text: 'Blog', link: '/blog/', activeMatch: '^/blog/' },
   {
-    text: 'v0.1',
+    text: 'v0.1-dev',
     items: [
+      { text: 'Installation & Source Build', link: '/guide/installation' },
       { text: 'Contributing', link: '/contributing/' },
-      { text: 'Doc style guide', link: '/contributing/doc-style' },
       { text: 'Changelog (GitHub)', link: 'https://github.com/GeeseLabs/GooseDB/blob/main/CHANGELOG.md' },
     ],
   },
@@ -48,29 +51,32 @@ export const sidebarEn: DefaultTheme.Sidebar = {
       items: [
         { text: 'What is GooseDB?', link: '/guide/' },
         { text: 'Quickstart', link: '/guide/quickstart' },
+        { text: 'Installation & platforms', link: '/guide/installation' },
+      ],
+    },
+    {
+      text: 'Query & storage',
+      items: [
+        { text: 'Parquet, Iceberg & cloud storage', link: '/guide/data-sources' },
+        { text: 'CLI & interactive REPL', link: '/guide/cli-and-repl' },
+        { text: 'Memory budgets, cache & spill', link: '/guide/caching-and-spill' },
+        { text: 'Profiling & observability', link: '/guide/profiling' },
         { text: 'Sample datasets', link: '/guide/sample-datasets' },
       ],
     },
     {
-      text: 'Run queries',
-      items: [
-        { text: 'CLI and REPL', link: '/guide/cli-and-repl' },
-        { text: 'Caching, memory and spill', link: '/guide/caching-and-spill' },
-      ],
-    },
-    {
-      text: 'Embed',
+      text: 'Embed & clients',
       items: [
         { text: 'Python (pygoose)', link: '/guide/embed/python' },
-        { text: 'C ABI and Rust', link: '/guide/embed/c-abi-and-rust' },
-        { text: 'TypeScript and Go clients', link: '/guide/embed/sdks' },
+        { text: 'Rust & C11 ABI', link: '/guide/embed/c-abi-and-rust' },
+        { text: 'TypeScript & Go clients', link: '/guide/embed/sdks' },
       ],
     },
     {
-      text: 'Cluster',
+      text: 'Stateless cluster',
       items: [
-        { text: 'Coordinator and workers', link: '/guide/cluster/coordinator-and-workers' },
-        { text: 'Security and deployment', link: '/guide/cluster/security-and-deployment' },
+        { text: 'Coordinator & workers', link: '/guide/cluster/coordinator-and-workers' },
+        { text: 'Security & deployment', link: '/guide/cluster/security-and-deployment' },
         { text: 'Operations runbook', link: '/guide/cluster/operations-runbook' },
       ],
     },
@@ -85,25 +91,31 @@ export const sidebarEn: DefaultTheme.Sidebar = {
       items: [
         { text: 'Data types & expressions', link: '/reference/sql/data-types' },
         { text: 'SQL type rules', link: '/reference/sql/type-rules' },
-        { text: 'Queries & functions', link: '/reference/sql/queries' },
+        { text: 'Query syntax', link: '/reference/sql/queries' },
+        { text: 'Functions reference', link: '/reference/sql/functions' },
         { text: 'DML, DDL & maintenance', link: '/reference/sql/dml-and-ddl' },
       ],
     },
     {
-      text: 'Configuration',
-      items: [{ text: 'Workspace DSL (Goosefile)', link: '/reference/workspace-dsl' }],
-    },
-    {
-      text: 'Storage & formats',
+      text: 'CLI & configuration',
       items: [
-        { text: 'Open formats (Parquet, Iceberg, CSV, JSON)', link: '/reference/formats/open-formats' },
-        { text: 'Native .goose format', link: '/reference/formats/goose-format' },
+        { text: 'CLI subcommands, flags & TOML', link: '/reference/cli' },
+        { text: 'Workspace DSL (Goosefile)', link: '/reference/workspace-dsl' },
       ],
     },
     {
-      text: 'APIs & tools',
+      text: 'Client & service APIs',
       items: [
-        { text: 'Protocols, metrics & Web Console', link: '/reference/api/protocols-and-console' },
+        { text: 'Python API (pygoose)', link: '/reference/clients/python' },
+        { text: 'C11 ABI (goose.h)', link: '/reference/clients/c-abi' },
+        { text: 'HTTP Jobs API, metrics & Console', link: '/reference/api/protocols-and-console' },
+      ],
+    },
+    {
+      text: 'Storage & terminology',
+      items: [
+        { text: 'Open formats (Parquet, Iceberg, CSV, JSON)', link: '/reference/formats/open-formats' },
+        { text: 'Native .goose format', link: '/reference/formats/goose-format' },
         { text: 'Glossary', link: '/reference/glossary' },
       ],
     },
@@ -138,6 +150,7 @@ export const sidebarEn: DefaultTheme.Sidebar = {
       text: 'Storage & cross-cutting',
       items: [
         { text: 'Storage and formats', link: '/architecture/storage' },
+        { text: '.goose v1 wire specification', link: '/architecture/goose-format-spec' },
         { text: 'Embedding API', link: '/architecture/embedding' },
         { text: 'Security', link: '/architecture/security' },
         { text: 'Observability', link: '/architecture/observability' },

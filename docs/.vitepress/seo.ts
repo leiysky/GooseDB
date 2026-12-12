@@ -303,7 +303,7 @@ export function writeLlmsTxt(siteConfig: SiteConfig, description: string): void 
     '',
     'GooseDB runs the same engine in-process (Rust, C ABI, Python), as a CLI, or as a coordinator with stateless workers.',
     'Benchmarks on this site are TPC-H and TPC-DS at SF100 against DuckDB, with the methodology and raw results linked from each page.',
-    `Chinese versions of most pages live under ${SITE}/zh/.`,
+    `Chinese versions of all user guides, benchmarks, architecture/reference overviews, and engineering blog posts live under ${SITE}/zh/.`,
     '',
   ]
   for (const section of SECTIONS) {

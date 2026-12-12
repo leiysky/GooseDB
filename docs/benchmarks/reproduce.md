@@ -12,7 +12,7 @@ Everything needed to reproduce the [SF100 comparison chart](/benchmarks/) betwee
 Requirements: Linux x86-64/arm64 (for `posix_fadvise` + `mincore` cold-cache verification), Rust toolchain (MSRV 1.98.0 or stable), and Python 3.10+.
 
 ```sh
-git clone https://github.com/leiysky/GooseDB.git
+git clone https://github.com/GeeseLabs/GooseDB.git
 cd GooseDB
 # Exact commit measured in the 2026-12-10 AWS i8g.4xlarge chart:
 git checkout 3ed2aecf29a2da4d90f41dfe898012e665b0ffa1

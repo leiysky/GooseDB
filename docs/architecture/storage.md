@@ -48,15 +48,16 @@ On a local disk the writer locks the catalog file, checks its previous contents 
 
 ## The native `.goose` format
 
-`.goose` is GooseDB's own table format; its files start with the magic `GOOSEDB1`. The user guide is [Native `.goose` Format](/reference/formats/goose-format).
+`.goose` is GooseDB's single-file, multi-table columnar format; its files start with the magic `GOOSEDB1`. For SQL options and compaction usage, see [Native `.goose` Format](/reference/formats/goose-format); for the binary wire layout, see [`.goose` v1 Wire Specification](/architecture/goose-format-spec).
 
-- The file has two 64-byte root slots, A and B, written alternately, so a crash during a write leaves the other one valid. A footer follows the data.
-- On object storage, the table catalog sits at the end of the file and is read with one 64 KiB range request from the tail, when it fits.
-- Column encodings:
-  - `ForBitPack` and `DeltaBitPack`;
-  - `Rle` and `ByteStreamSplit`;
-  - `Frame`.
-- Data is stored in stripes of about 32 MiB, each with a zone map. A *zone map* stores the minimum and maximum of each column, so a scan can skip stripes that cannot match.
+- The file has two 80-byte root slots (plus an 80-byte tail footer), written alternately so a crash during a write leaves the other slot valid.
+- On object storage, the table catalog sits near the end of the file and is read with one 512 KiB range request from the tail (catalogs under 64 KiB stay uncompressed), when it fits.
+- Column page encodings:
+  - `Constant`, `Plain`, `ForBitPack`, and `PforFastLanes1024`;
+  - `DeltaBitPack`, `Rle`, and `DictBitPack`;
+  - `AlpFloat`, `ByteStreamSplit`, and `Fsst`;
+  - `SubBlocks` and `Frame`.
+- Data is stored in stripes targeting 64 MiB, each with column zone maps, optional XXH3-64 Bloom filters, and `PGI1` page indexes. A *zone map* stores the minimum and maximum of each column, so a scan can skip stripes that cannot match.
 - A scan byte budget (`ScanByteBudget`) limits how much a statement reads. On retry, the statement restores its position from a scan checkpoint.
 - A sink lock (`SinkTargetLock`) stops two writers from writing the same target.
 - `.goose` tables support `OPTIMIZE`.
@@ -78,7 +79,7 @@ Nested Parquet and Iceberg columns are materialized late: only after a filter ha
 
 ## Iceberg
 
-Iceberg tables of format versions 2 and 3 are read and written. Supported features:
+GooseDB reads Iceberg format versions 1, 2, and 3, and writes versions 2 and 3 (default v3). Supported features:
 
 - nested field projection by logical field, before physical leaf columns are resolved;
 - deletion vectors;
@@ -108,6 +109,14 @@ The parser writes primitive, binary and `Variant` values directly into columns. 
 - `goose_io::arrow_ipc` streams Arrow IPC without loss of types.
 - `range()` and `COPY` are implemented here.
 - Spill files are written here too; see [Memory and spilling](memory.md#spilling).
+
+## Custom format drivers
+
+Embedders can extend GooseDB with custom Rust table and file formats by implementing `FormatDriver` and registering it on `FormatRegistry`. A driver name (`[a-z0-9_-]`, 1–64 characters, distinct from built-in formats) works across `read_<driver>(...)`, `CREATE TABLE ... USING <driver>`, and `COPY` in both local and distributed execution.
+
+A driver declares its name, file extensions, and `open_table`, plus optional `magic_probe_len` (up to 64 bytes) and `matches_location` hooks when extensions are ambiguous. Using the validated paths, credentials, and options in `FormatOpenContext`, `open_table` returns a `TableSource` that owns the schema, resolves projections and pushed predicates, and plans scan splits on the coordinator. Distributed scans serialize split descriptors and reconstruct worker readers through `decode_stage_source`, while streaming sources honor the scan window budget and consumer stop signals.
+
+For writes, `create_sink_writer` returns a `FormatSinkWriter` for each part; `write_batch` consumes batches and `finish` reports row counts, byte counts, and part metadata. Local parts write to a staging path, remote parts return encoded bytes for managed upload and rollback tracking, and `commit_sink` publishes the validated parts under the format's conflict rules.
 
 ## Cache
 
@@ -168,5 +177,6 @@ Each of these has its own capacity:
 - `crates/goose-io/src/iceberg/`: Iceberg; `reader/statistics.rs` for planning statistics.
 - `crates/goose-io/src/iceberg/directory_catalog.rs` and `directory_catalog/storage.rs` implement named revisions and conditional publication.
 - `crates/goose-io/src/text_source.rs`, `text_stream.rs`: text formats.
+- `crates/goose-io/src/format_spi.rs`: `FormatDriver`, `FormatSinkWriter`, and `FormatRegistry`.
 - `crates/goose-io/src/opendal_store.rs`, `caching.rs`, `cached_reader.rs`: object store and cache.
 - `crates/goose-vector/src/io_scheduler.rs`, `crates/goose-io/src/io_scheduler.rs`: I/O scheduling.

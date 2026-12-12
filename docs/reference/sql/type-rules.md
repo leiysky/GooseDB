@@ -1,4 +1,6 @@
-# SQL common types
+# SQL Type Rules
+
+GooseDB resolves common types, division operators, function overloads, and three-valued subquery predicates deterministically at bind time. These rules guarantee identical output schemas and overflow checks regardless of input argument order or execution topology.
 
 ## Implicit widening and variadic common types
 

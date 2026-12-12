@@ -13,11 +13,14 @@ outline: [2, 3]
 aside: true
 sidebar: false
 prev:
-  text: "给查询装上心电图"
-  link: /zh/blog/2026/query-heart-monitor
+  text: "join order 里烦人的基数估算"
+  link: /zh/blog/2026/cardinality-estimation
+next:
+  text: "单机性能 Part 1：SF100 上的 121 道题 vs DuckDB"
+  link: /zh/blog/2026/single-node-performance
 ---
 
-上一篇[《给查询装上心电图》](/zh/blog/2026/query-heart-monitor)里，Q9 的 CPU 曲线上有一段平线：CPU busy 停在 6% 左右，差不多正好是 1/16。16 个核里只有一个在干活。
+在前面的[《给查询装上心电图》](/zh/blog/2026/query-heart-monitor)里，Q9 的 CPU 曲线上有一段平线：CPU busy 停在 6% 左右，差不多正好是 1/16。16 个核里只有一个在干活。
 
 总曲线能告诉你“有多忙”，但说不出是谁在忙、在替谁忙。那一次我们是读代码、猜，再验证，才把它定位到聚合准备阶段的一次单线程扫描。这次我们想让图直接回答这个问题，于是 flow 回放多了一张逐线程的 CPU 热力图。下面用两份真实 trace，把同一条 Q9 在修复前后各画一遍。
 

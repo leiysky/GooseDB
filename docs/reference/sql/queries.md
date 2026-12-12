@@ -1,57 +1,81 @@
-# Queries & Functions
+# Query Syntax
 
-GooseDB supports analytical SQL including CTEs, joins, set operations, window functions, `QUALIFY`, `ASOF JOIN`, `PIVOT`/`UNPIVOT`, `UNNEST`, and `SUMMARIZE`.
+GooseDB implements a declarative analytical SQL query grammar including leading-`FROM` queries, projection wildcard modifiers, streaming `ASOF JOIN`, `GROUP BY ALL`, `WINDOW` / `QUALIFY`, `PIVOT` / `UNPIVOT`, `UNNEST`, CTEs, and correlated subqueries. For built-in scalar, aggregate, window, and table functions, see [Functions Reference](/reference/sql/functions).
 
-## Query Clauses & Analytical Sugar
+## `SELECT`, Leading `FROM` & Wildcard Modifiers
 
-- **CTEs & sets**: Non-recursive `WITH` CTEs, `UNION`/`INTERSECT`/`EXCEPT [ALL|DISTINCT]`, `VALUES (...)`, `LIMIT n [OFFSET m]` / `LIMIT offset, count`.
-- **Wildcards**: `* EXCLUDE col|(c1, c2)`, `* EXCEPT (c1, c2)`, `* REPLACE (expr AS col, ...)` on `*` and `t.*`.
-- **`GROUP BY ALL` & `ORDER BY ALL`**: `GROUP BY ALL` groups by non-aggregate/non-window projections; supports `ROLLUP`, `CUBE`, `GROUPING SETS` (up to `4,096`), `GROUPING(c1, ...)` (1–63 args), ordinals, and aliases. `ORDER BY ALL` sorts left-to-right (`NULLS LAST`).
-- **Joins**: `NATURAL JOIN`, `USING`, `LATERAL (SELECT ...)` (comma, `CROSS`, `INNER`, `LEFT`), plus `CROSS`, `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI`.
-- **`QUALIFY`**: Filter rows after window evaluation:
+Queries can begin with `SELECT` or directly with `FROM`. Omitting the `SELECT` list in a leading-`FROM` query returns all columns from the `FROM` relation:
 
 ```sql
-SELECT instrument_id, quote_ts, bid, ask FROM quotes
-QUALIFY ROW_NUMBER() OVER (PARTITION BY instrument_id ORDER BY quote_ts DESC) = 1;
+FROM events WHERE status >= 500;
+FROM events SELECT * EXCLUDE (raw_body) RENAME (event_ts AS ts) WHERE status >= 500;
 ```
 
-- **`ASOF JOIN`** (`ASOF [LEFT|INNER] JOIN` / `LEFT ASOF JOIN`): `O(N log N)` streaming join with zero or more equalities and one inequality (`>=`, `>`, `<=`, `<`), via `ON` or `MATCH_CONDITION(...)`:
+Wildcard projections (`*` and `alias.*`) accept composable column modifiers:
+
+| Wildcard Modifier | Syntax | Behavior |
+| --- | --- | --- |
+| `EXCLUDE` / `EXCEPT` | `* EXCLUDE col` or `* EXCLUDE (c1, c2)` | Omits the named column(s) from the expanded projection. |
+| `REPLACE` | `* REPLACE (expr AS col, ...)` | Substitutes `expr` in place of existing column `col` at its original position. |
+| `RENAME` | `* RENAME (old_name AS new_name, ...)` | Renames projected wildcard columns without altering values or order. |
+| `ILIKE` | `* ILIKE 'event_%'` | Keeps only wildcard columns whose names match the case-insensitive SQL pattern. |
+
+## Pattern Matching, Subscripting & Slicing
+
+- **String & regex predicates**: `[NOT] LIKE` and case-insensitive `[NOT] ILIKE` accept `%` and `_` wildcards with optional `ESCAPE 'c'`. Regular expression operators `~` (match), `~*` (case-insensitive), `!~`, and `!~*` match patterns up to a `2 MiB` compiled size limit.
+- **1-based SQL array subscripts vs. 0-based JSON accessors**:
+  - SQL bracket subscripts on `Variant` arrays start at `1`: `[10, 20, 30][1]` returns `10`, `[10, 20, 30][0]` returns `NULL`, and negative indices count from the end (`[10, 20, 30][-1]` returns `30`).
+  - Array slices `arr[start:end]` are 1-based with inclusive endpoints on both sides.
+  - Object keys can be accessed with `v['key']`, `v.key`, `v -> 'key'` (returning `Variant`), or `v ->> 'key'` (returning `Utf8`).
+  - JSON arrow operators and JSONPath strings use 0-based array offsets (`PARSE_JSON('[10, 20]') -> 0` returns `10`).
+
+## Joins & `ASOF JOIN`
+
+GooseDB supports `INNER`, `LEFT [OUTER]`, `RIGHT [OUTER]`, `FULL [OUTER]`, `CROSS`, `SEMI` (`LEFT SEMI`), and `ANTI` (`LEFT ANTI`) joins with `ON`, `USING (col, ...)`, or `NATURAL` conditions, plus `LATERAL (SELECT ...)` subqueries (comma, `CROSS`, `INNER`, and `LEFT` lateral joins).
+
+`ASOF JOIN` (`ASOF [LEFT|INNER] JOIN` or `LEFT ASOF JOIN`) performs an `O(N log N)` ordered time-series join combining zero or more equality keys with exactly one inequality condition (`>=`, `>`, `<=`, or `<`) supplied via `ON` or `MATCH_CONDITION(...)`:
 
 ```sql
 SELECT t.instrument_id, t.trade_ts, t.price, q.bid, q.ask
-FROM trades t LEFT ASOF JOIN quotes q
+FROM trades t
+LEFT ASOF JOIN quotes q
   ON t.instrument_id = q.instrument_id AND t.trade_ts >= q.quote_ts;
 ```
 
-- **`UNNEST`, `PIVOT`/`UNPIVOT`, `SUMMARIZE`, generators**: `SELECT UNNEST(arr)`, `CROSS`/`INNER`/`LEFT [LATERAL] JOIN UNNEST(arr) WITH ORDINALITY` expand `Variant` arrays; standalone or `FROM`-clause `PIVOT`/`UNPIVOT` (`IN (ANY)` caps at `1,024` distinct columns); `SUMMARIZE <table>|<query>` returns `(column_name, column_type, min, max, approx_unique, avg, std, q25, q50, q75, count, null_percentage)`; `range(...)` and `generate_series(...)` accept `Int64` or `DATE`/`TIMESTAMP` with `INTERVAL` steps, and scalar `GENERATE_SERIES(start, stop[, step])` / `RANGE(start, stop[, step])` build integer `Variant` arrays.
+## Grouping, Rollups & Ordering
 
-## Scalar Functions
+- **`GROUP BY`**: Accepts expressions, 1-based `SELECT` ordinals, output aliases, and `GROUP BY ALL` (automatically grouping by every non-aggregate, non-window projection expression).
+- **Multi-dimensional grouping**: `ROLLUP (...)`, `CUBE (...)`, and `GROUPING SETS (...)` expand up to `4,096` grouping sets per query. Use `GROUPING(c1, ...)` (1–63 columns) to distinguish super-aggregate `NULL` rows from stored `NULL` values.
+- **`ORDER BY` & `LIMIT`**: Supports `ASC` / `DESC`, `NULLS FIRST` / `NULLS LAST`, and `ORDER BY ALL` (sorting projected columns left-to-right with `NULLS LAST`). Row slicing accepts `LIMIT n [OFFSET m]` and `LIMIT offset, count`.
+- **Sampling**: `FROM tbl TABLESAMPLE SYSTEM (p) [REPEATABLE (seed)]` or `BERNOULLI (p)` samples block or row subsets deterministically when seeded.
 
-- **Temporal (UTC)**: `NOW()`, `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `EXTRACT(field FROM x)` (`YEAR`, `MONTH`, `DAY`, `EPOCH`, `QUARTER`, `WEEK`/`ISOWEEK`, `DOY`, `DOW`, `ISODOW`, `HOUR`, `MINUTE`, `SECOND`, `MILLISECOND`, `MICROSECOND`), `DATE_PART`, `DATE_TRUNC` (ISO Monday), `DATEADD`/`DATE_ADD`, `DATEDIFF`/`DATE_DIFF`, `+/- INTERVAL`, `DATE +/- INT`, `DATE - DATE` (`Int64` days), `STRFTIME`, `STRPTIME`/`TRY_STRPTIME`, `DATE_PARSE` (`%Y`/`%c`/`%i`/`%s`/`%b`/`%M`/`%f`, up to 9 fractional digits), `FROM_UNIXTIME`.
-- **String, binary & type helpers**: `UPPER`, `LOWER`, `LENGTH`/`CHAR_LENGTH`, `OCTET_LENGTH`/`STRLEN` (bytes), `HEX`, `UNHEX`, `SUBSTR`/`SUBSTRING`, `TRIM`/`LTRIM`/`RTRIM`, `LPAD`, `RPAD`, `REVERSE`, `REPEAT`, `CONCAT` (skips `NULL`), `||` (propagates `NULL`), `CONCAT_WS`, `REPLACE`, `SPLIT_PART`, `STRING_SPLIT`/`STR_SPLIT`/`STRING_TO_ARRAY`, `STARTS_WITH`, `ENDS_WITH`, `CONTAINS`, `STRPOS`/`INSTR`/`POSITION`, `[NOT] LIKE`/`ILIKE [ESCAPE c]`, `MAP(keys, values)`, and `TYPEOF(expr)`. For `SUBSTR` and `SUBSTRING`, positions count Unicode scalar values. Position 1 is the first character, 0 is immediately before it, and -1 is the last character. The result is clipped to the string.
-- **Regex (2 MiB limit; flags `'i'`, `'c'`, plus `'g'` for replace)**: `~`, `~*`, `!~`, `!~*`, `REGEXP_MATCHES`/`REGEXP_LIKE`, `REGEXP_EXTRACT(s, pat[, grp[, flags]])`, `REGEXP_REPLACE`.
-- **Math & conditional**: `ABS`, `ROUND(x[, digits])` (half-away-from-zero), `FLOOR`, `CEIL`/`CEILING`, `TRUNC(x)` (toward zero), `SIGN`, `MOD`, `POWER`/`POW`, `SQRT`, `EXP`, `LN`, `LOG10`, `LOG2`, `GREATEST`, `LEAST`, `COALESCE`, `NULLIF`, `IF`, `CASE`.
+## `WINDOW` & `QUALIFY`
 
-`LEFT(text, n)` and `RIGHT(text, n)` take up to `n` Unicode scalar values from the named end. A negative count drops that many characters from the opposite end. Zero yields an empty string. A NULL argument yields NULL.
+Define reusable window specifications in a `WINDOW` clause and filter window results directly with `QUALIFY` without wrapping the query in a CTE:
 
-A query can start with `FROM events WHERE ...` to return all columns. Use `SELECT * RENAME (old_name AS new_name)` to rename projected fields or `SELECT * ILIKE 'event_%'` to select fields by name. Define a reusable window with `WINDOW w AS (PARTITION BY region ORDER BY ts)` and reference it with `OVER w`.
+```sql
+SELECT instrument_id, quote_ts, bid, ask
+FROM quotes
+WINDOW w AS (PARTITION BY instrument_id ORDER BY quote_ts DESC)
+QUALIFY ROW_NUMBER() OVER w = 1;
+```
 
-Array subscripts start at one. `[10, 20][1]` yields `10`, a zero subscript yields `NULL`, and negative indices count from the end. Slice endpoints are inclusive. JSON operators and JSON paths use zero-based offsets, so `PARSE_JSON('[10,20]') -> 0` selects the first element. `UNNEST(arr) WITH ORDINALITY` emits a one-based position for each element.
+See [Window Functions](/reference/sql/functions#window-functions) for supported ranking, navigation, aggregate window functions, and `ROWS` / `RANGE` frame bounds.
 
-`DATE_BIN(INTERVAL '15 minutes', ts)` aligns buckets to the Unix epoch. Supply a third argument to select an origin. `TIME_BUCKET` defaults to Monday, 2000-01-03 for fixed durations and the start of January 2000 for month widths. Temporal arithmetic accepts compound intervals such as `DATE '2024-01-31' + INTERVAL '1 month 2 days'`.
+## `PIVOT`, `UNPIVOT`, `UNNEST` & `SUMMARIZE`
 
-## Aggregate & Window Functions
+- **`PIVOT` & `UNPIVOT`**: Available as standalone statements or inside `FROM` clauses. Dynamic `PIVOT ... ON col IN (ANY)` discovers distinct pivot values automatically (capped at `1,024` generated columns).
 
-All aggregates accept `FILTER (WHERE ...)`; standard aggregates accept `DISTINCT`:
+```sql
+PIVOT sales ON quarter IN ('Q1', 'Q2', 'Q3', 'Q4') USING SUM(revenue) GROUP BY region;
+UNPIVOT quarterly_sales ON q1, q2, q3, q4 INTO NAME quarter VALUE revenue;
+```
 
-| Category | Functions |
-| --- | --- |
-| **Standard** | `COUNT(*)` / `COUNT(x)`, `SUM(x)` (signed→`Int64`, unsigned→`UInt64`, `Decimal(_, s)`→`Decimal(38, s)`, float→`Float64`), `AVG`, `MIN`, `MAX`, `STDDEV_SAMP` |
-| **Value & Boolean** | `ANY_VALUE`, `BOOL_AND`/`EVERY`, `BOOL_OR`, `ARG_MAX`/`MAX_BY`, `ARG_MIN`/`MIN_BY` |
-| **Collection** | `STRING_AGG`/`LISTAGG`, `ARRAY_AGG`/`LIST` (`Variant` array) |
-| **HyperLogLog** | `APPROX_COUNT_DISTINCT(x[, rse])` / `APPROX_DISTINCT` (`lg_k = 12`; `rse` in `[0.0040625, 0.26]` picks `lg_k` `4..=16`) |
-| **Quantiles** | `MEDIAN`, `PERCENTILE_DISC(q) WITHIN GROUP (ORDER BY x)`, `PERCENTILE_CONT(q) WITHIN GROUP (ORDER BY x [ASC\|DESC])`, `QUANTILE_CONT(x, q)` |
+- **`UNNEST`**: Expand `Variant` arrays inline (`SELECT UNNEST(arr)`) or relationally via `CROSS`, `INNER`, or `LEFT [LATERAL] JOIN UNNEST(arr) [WITH ORDINALITY]` (emitting a 1-based `Int64` position column).
+- **`SUMMARIZE`**: `SUMMARIZE <table>` or `SUMMARIZE (<query>)` computes a 12-column profile `(column_name, column_type, min, max, approx_unique, avg, std, q25, q50, q75, count, null_percentage)`.
 
-`MODE() WITHIN GROUP (ORDER BY x)` returns a most frequent value. Statistical aggregates include `STDDEV_POP`, `STDDEV_SAMP` (`STDDEV`), `VAR_POP`, `VAR_SAMP` (`VARIANCE`), `CORR`, `COVAR_POP` and `COVAR_SAMP`. Pairwise aggregates use rows where both arguments have values.
+## CTEs, Set Operations & Subqueries
 
-Window functions: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, and `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` (`FILTER (WHERE ...)`), with `ROWS` (`UNBOUNDED PRECEDING`, `n PRECEDING`, `CURRENT ROW`, `n FOLLOWING`, `UNBOUNDED FOLLOWING`) and `RANGE` (`UNBOUNDED PRECEDING`, `CURRENT ROW`, `UNBOUNDED FOLLOWING`) frames.
+- **CTEs & inline tables**: Non-recursive `WITH name [(cols)] AS (...)` common table expressions and typed `VALUES (...), ...` relations (including `VERSION AS OF <snapshot_id>` time travel on Iceberg tables).
+- **Set operations**: `UNION`, `INTERSECT`, and `EXCEPT` with `DISTINCT` (default) or `ALL`, bound under variadic [SQL Type Rules](/reference/sql/type-rules).
+- **Subqueries**: Scalar subqueries, correlated predicates, `[NOT] EXISTS (...)`, and `expr [NOT] IN (SELECT ...)` with full three-valued `NULL` semantics.
