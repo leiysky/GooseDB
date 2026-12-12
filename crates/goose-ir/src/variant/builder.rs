@@ -274,6 +274,12 @@ impl VariantBuilder {
     /// deduplicates duplicate keys (last key wins, compacting dead payloads), and writes
     /// `| [(key_entry, val_entry); len] | len: u32 | byte_size: u32 |`.
     pub fn end_object(&mut self) -> Result<(), crate::IrError> {
+        self.end_object_with_key_count().map(|_| ())
+    }
+
+    /// Finish an object and return the number of distinct keys. Callers that
+    /// require unique keys can compare this with the number of pairs they supplied.
+    pub fn end_object_with_key_count(&mut self) -> Result<usize, crate::IrError> {
         let &(start, npointer) = self
             .container_starts
             .last()
@@ -378,7 +384,7 @@ impl VariantBuilder {
         let off = self.offset();
         self.pointers.truncate(npointer);
         self.pointers.push(Entry::object(off));
-        Ok(())
+        Ok(unique_len)
     }
 
     /// Appends an arbitrary [`VariantRef`]. Sub-arrays and sub-objects are copied in O(1) via a

@@ -1211,13 +1211,17 @@ pub fn decode_hex(text: &str) -> Result<Vec<u8>, IrError> {
 }
 
 pub fn decode_hex_into(text: &str, bytes: &mut Vec<u8>) -> Result<(), IrError> {
-    bytes.clear();
-    let nibble = |byte| match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
+    const NIBBLES: [u8; 256] = {
+        let mut values = [u8::MAX; 256];
+        let mut digit = 0;
+        while digit < 16 {
+            values[b"0123456789abcdef"[digit] as usize] = digit as u8;
+            values[b"0123456789ABCDEF"[digit] as usize] = digit as u8;
+            digit += 1;
+        }
+        values
     };
+    bytes.clear();
     if !text.len().is_multiple_of(2) {
         return Err(IrError::invalid_sql(
             "Hex requires an even number of digits",
@@ -1226,12 +1230,13 @@ pub fn decode_hex_into(text: &str, bytes: &mut Vec<u8>) -> Result<(), IrError> {
     bytes
         .try_reserve(text.len() / 2)
         .map_err(|_| IrError::overflow("Could not reserve hex result"))?;
-    for pair in text.as_bytes().as_chunks::<2>().0 {
-        let byte = nibble(pair[0])
-            .zip(nibble(pair[1]))
-            .map(|(hi, lo)| (hi << 4) | lo)
-            .ok_or_else(|| IrError::invalid_sql("Invalid hex digit"))?;
-        bytes.push(byte);
+    for &[high, low] in text.as_bytes().as_chunks::<2>().0 {
+        let hi = NIBBLES[high as usize];
+        let lo = NIBBLES[low as usize];
+        if hi | lo == u8::MAX {
+            return Err(IrError::invalid_sql("Invalid hex digit"));
+        }
+        bytes.push((hi << 4) | lo);
     }
     Ok(())
 }
@@ -1426,6 +1431,22 @@ pub fn cast_variant_ref(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_decoder_accepts_only_pairs_of_ascii_hex_digits() {
+        let mut bytes = Vec::new();
+        for byte in u8::MIN..=u8::MAX {
+            for text in [format!("{byte:02X}"), format!("{byte:02x}")] {
+                decode_hex_into(&text, &mut bytes).unwrap();
+                assert_eq!(bytes, [byte]);
+            }
+        }
+        for text in ["0", "0g", "G0", "ff+1", "é"] {
+            assert!(decode_hex_into(text, &mut bytes).is_err());
+        }
+        decode_hex_into("", &mut bytes).unwrap();
+        assert!(bytes.is_empty());
+    }
 
     #[test]
     fn integer_text_casts_separate_malformed_input_from_out_of_range_numbers() {

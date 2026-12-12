@@ -19,6 +19,8 @@ use goose_ir::ScalarFunc;
 use goose_ir::civil_from_days;
 use goose_ir::types::TemporalUnit;
 use goose_ir::types::days_from_civil_wide;
+use goose_vector::ConcreteFlatVector;
+use goose_vector::ConcreteFlatVectorBuilder;
 use goose_vector::ConcreteType;
 use goose_vector::ConcreteVector;
 use goose_vector::Date32;
@@ -30,6 +32,7 @@ use goose_vector::Int32Type;
 use goose_vector::Int64;
 use goose_vector::Int64Type;
 use goose_vector::SelectivityVector;
+use goose_vector::StringViewBuilder;
 use goose_vector::TimestampMicros;
 use goose_vector::TimestampMicrosType;
 use goose_vector::Utf8Type;
@@ -99,6 +102,22 @@ fn parse_unit(unit: &str) -> exn::Result<TemporalUnit, FunctionError> {
     TemporalUnit::parse(unit).ok_or_else(|| {
         FunctionError::invalid_sql(format!("Unsupported temporal unit '{unit}'")).into()
     })
+}
+
+// Only successful parses may be reused. Invalid units must still be
+// reported lazily, after checking the selection and all argument validities.
+fn constant_unit(unit: &ConcreteVector<Utf8Type>) -> Option<TemporalUnit> {
+    match unit {
+        ConcreteVector::Const { value: Some(s), .. } => TemporalUnit::parse(s),
+        _ => None,
+    }
+}
+
+fn unit_parser(
+    units: &ConcreteVector<Utf8Type>,
+) -> impl Fn(&str) -> exn::Result<TemporalUnit, FunctionError> + use<> {
+    let unit = constant_unit(units);
+    move |s| unit.map_or_else(|| parse_unit(s), Ok)
 }
 
 fn date_overflow() -> FunctionError {
@@ -213,27 +232,33 @@ fn iso_week(days: i32) -> i64 {
     (days - start) / 7 + 1
 }
 
-fn date_part(part: &str, micros: i128) -> exn::Result<Int64, FunctionError> {
+fn date_part(
+    part: &str,
+    unit: Option<TemporalUnit>,
+    micros: i128,
+) -> exn::Result<Int64, FunctionError> {
     let date = day_of(micros)?;
     let (year, month, day) = civil_from_days(date);
     let time = micros.rem_euclid(DAY) as i64;
     let days = i64::from(date);
     let part = part.trim();
-    let value = if part.eq_ignore_ascii_case("isodow") {
+    let value = if unit.is_none() && part.eq_ignore_ascii_case("isodow") {
         iso_weekday(days)
-    } else if ["dow", "dayofweek"]
-        .iter()
-        .any(|p| part.eq_ignore_ascii_case(p))
+    } else if unit.is_none()
+        && ["dow", "dayofweek"]
+            .iter()
+            .any(|p| part.eq_ignore_ascii_case(p))
     {
         iso_weekday(days) % 7
-    } else if ["doy", "dayofyear"]
-        .iter()
-        .any(|p| part.eq_ignore_ascii_case(p))
+    } else if unit.is_none()
+        && ["doy", "dayofyear"]
+            .iter()
+            .any(|p| part.eq_ignore_ascii_case(p))
     {
         days - days_from_civil_wide(year, 1, 1) + 1
     } else {
         use TemporalUnit::*;
-        match parse_unit(part)? {
+        match unit.map_or_else(|| parse_unit(part), Ok)? {
             Year => i64::from(year),
             Quarter => i64::from((month - 1) / 3 + 1),
             Month => i64::from(month),
@@ -307,6 +332,7 @@ pub fn eval_date_add(
         return Ok(Vector::new_null(out.clone(), len));
     }
     let unit = typed::<Utf8Type>(args[0])?;
+    let parse = unit_parser(&unit);
     let count = typed::<Int64Type>(args[1])?;
     with_temporal!(args[2], Input, values, {
         Ok(if *out == DataType::Date32 {
@@ -316,7 +342,7 @@ pub fn eval_date_add(
                 &values,
                 active,
                 (),
-                |u, n, v| day_of(date_add(parse_unit(u)?, n.0, Input::micros(v))?).map(Date32),
+                |u, n, v| day_of(date_add(parse(u)?, n.0, Input::micros(v))?).map(Date32),
             )?
             .upcast()
         } else {
@@ -326,11 +352,109 @@ pub fn eval_date_add(
                 &values,
                 active,
                 (),
-                |u, n, v| timestamp(date_add(parse_unit(u)?, n.0, Input::micros(v))?),
+                |u, n, v| timestamp(date_add(parse(u)?, n.0, Input::micros(v))?),
             )?
             .upcast()
         })
     })
+}
+
+#[derive(Clone, Copy)]
+enum BucketGrid {
+    Fixed {
+        origin: i128,
+        stride: i128,
+    },
+    Calendar {
+        base: i128,
+        day: u32,
+        time: i128,
+        stride: i128,
+    },
+}
+
+impl BucketGrid {
+    fn new(
+        unit: &str,
+        count: i64,
+        origin: Option<i128>,
+        calendar: bool,
+    ) -> exn::Result<Self, FunctionError> {
+        if count <= 0 {
+            exn::bail!(FunctionError::invalid_sql("Bucket width must be positive"));
+        }
+        let unit = parse_unit(unit)?;
+        let count = i128::from(count);
+        // Fixed widths start on Monday Jan 3, calendar widths on Jan 1.
+        if let Some(width) = fixed_width(unit) {
+            return Ok(Self::Fixed {
+                origin: origin
+                    .unwrap_or_else(|| i128::from(days_from_civil_wide(2000, 1, 3)) * DAY),
+                stride: width * count,
+            });
+        }
+        if !calendar {
+            exn::bail!(FunctionError::invalid_sql(
+                "DATE_BIN requires a fixed-width interval"
+            ));
+        }
+        let origin = origin.unwrap_or_else(|| i128::from(days_from_civil_wide(2000, 1, 1)) * DAY);
+        let (y, m, day) = calendar_parts(origin)?;
+        Ok(Self::Calendar {
+            base: month_index(y, m),
+            day,
+            time: origin.rem_euclid(DAY),
+            stride: month_width(unit) * count,
+        })
+    }
+
+    fn bucket(self, value: i128) -> exn::Result<i128, FunctionError> {
+        match self {
+            Self::Fixed { origin, stride } => {
+                Ok(origin + (value - origin).div_euclid(stride) * stride)
+            }
+            Self::Calendar {
+                base,
+                day,
+                time,
+                stride,
+            } => {
+                let (y, m, _) = calendar_parts(value)?;
+                let pos = base + (month_index(y, m) - base).div_euclid(stride) * stride;
+                let at = |idx| -> exn::Result<i128, FunctionError> {
+                    Ok(i128::from(month_date(idx, day)?) * DAY + time)
+                };
+                let edge = at(pos)?;
+                if edge > value {
+                    at(pos - stride)
+                } else {
+                    Ok(edge)
+                }
+            }
+        }
+    }
+}
+
+enum TemporalColumn {
+    Date(ConcreteVector<Date32Type>),
+    Timestamp(ConcreteVector<TimestampMicrosType>),
+}
+
+impl TemporalColumn {
+    fn new(arg: &Vector) -> exn::Result<Self, FunctionError> {
+        Ok(match arg.data_type() {
+            DataType::Date32 => Self::Date(typed(arg)?),
+            DataType::TimestampMicros => Self::Timestamp(typed(arg)?),
+            _ => exn::bail!(FunctionError::type_mismatch("Expected date or timestamp")),
+        })
+    }
+
+    fn micros(&self, row: usize) -> Option<i128> {
+        match self {
+            Self::Date(v) => v.get(row).map(Date32Type::micros),
+            Self::Timestamp(v) => v.get(row).map(TimestampMicrosType::micros),
+        }
+    }
 }
 
 pub(crate) fn eval_bucket(
@@ -340,75 +464,80 @@ pub(crate) fn eval_bucket(
     len: usize,
     calendar: bool,
 ) -> exn::Result<Vector, FunctionError> {
-    use goose_ir::ScalarValue;
-    let micros = |v: &ScalarValue| -> exn::Result<i128, FunctionError> {
-        match v {
-            ScalarValue::TimestampMicros(ts) => Ok(i128::from(*ts)),
-            ScalarValue::Date32(days) => Ok(i128::from(*days) * DAY),
-            _ => exn::bail!(FunctionError::type_mismatch(
-                "Bucket origin and input must be temporal"
-            )),
+    if null_input(args, active, len)
+        || args
+            .iter()
+            .any(|v| matches!(v, Vector::Constant(c) if c.value.is_null()))
+    {
+        return Ok(Vector::new_null(out.clone(), len));
+    }
+    let units = typed::<Utf8Type>(args[0])?;
+    let counts = typed::<Int64Type>(args[1])?;
+    let input = TemporalColumn::new(args[2])?;
+    let origins = args.get(3).map(|v| TemporalColumn::new(v)).transpose()?;
+    let fixed = args
+        .iter()
+        .enumerate()
+        .all(|(i, v)| i == 2 || matches!(v, Vector::Constant(_)));
+    let mut cached = None;
+    let mut evaluate = |row: usize| -> exn::Result<Option<i128>, FunctionError> {
+        if active.is_some_and(|s| !s.is_selected(row)) {
+            return Ok(None);
         }
-    };
-    crate::vectorize::eval_masked_scalar(args, active, out, len, |row| {
-        if row.iter().any(ScalarValue::is_null) {
-            return Ok(ScalarValue::Null(out.clone()));
-        }
-        let [
-            ScalarValue::Utf8(unit),
-            ScalarValue::Int64(count),
-            value,
-            rest @ ..,
-        ] = row
-        else {
-            exn::bail!(FunctionError::type_mismatch("Invalid bucket width"));
+        let Some(value) = input.micros(row) else {
+            return Ok(None);
         };
-        if *count <= 0 {
-            exn::bail!(FunctionError::invalid_sql("Bucket width must be positive"));
-        }
-        let unit = parse_unit(unit)?;
-        let value = micros(value)?;
-        let fixed = fixed_width(unit);
-        // The default grid starts on Jan 1 for months and Monday Jan 3 for fixed widths.
-        let origin = match rest {
-            [origin] => micros(origin)?,
-            _ => {
-                i128::from(days_from_civil_wide(
-                    2000,
-                    1,
-                    if fixed.is_some() { 3 } else { 1 },
-                )) * DAY
-            }
-        };
-        let count = i128::from(*count);
-        let bucket = if let Some(width) = fixed {
-            let stride = width * count;
-            origin + (value - origin).div_euclid(stride) * stride
-        } else if calendar {
-            let stride = month_width(unit) * count;
-            let (y, m, d) = calendar_parts(origin)?;
-            let base = month_index(y, m);
-            let (vy, vm, _) = calendar_parts(value)?;
-            let pos = base + (month_index(vy, vm) - base).div_euclid(stride) * stride;
-            let at = |idx| -> exn::Result<i128, FunctionError> {
-                Ok(i128::from(month_date(idx, d)?) * DAY + origin.rem_euclid(DAY))
+        let grid = if let Some(grid) = cached {
+            grid
+        } else {
+            let Some((unit, count)) = units.get(row).zip(counts.get(row)) else {
+                return Ok(None);
             };
-            let edge = at(pos)?;
-            if edge > value {
-                at(pos - stride)?
-            } else {
-                edge
+            let origin = match &origins {
+                Some(v) => match v.micros(row) {
+                    Some(x) => Some(x),
+                    None => return Ok(None),
+                },
+                None => None,
+            };
+            let grid = BucketGrid::new(unit, count.0, origin, calendar)?;
+            if fixed {
+                cached = Some(grid);
             }
-        } else {
-            exn::bail!(FunctionError::invalid_sql(
-                "DATE_BIN requires a fixed-width interval"
-            ));
+            grid
         };
-        Ok(if *out == DataType::Date32 {
-            ScalarValue::Date32(day_of(bucket)?)
+        grid.bucket(value).map(Some)
+    };
+    if fixed && matches!(args[2], Vector::Constant(_)) {
+        let row = active
+            .and_then(SelectivityVector::bitmap)
+            .and_then(|b| b.iter_set_bits().next())
+            .unwrap_or(0);
+        let Some(bucket) = evaluate(row)? else {
+            return Ok(Vector::new_null(out.clone(), len));
+        };
+        let value = if *out == DataType::Date32 {
+            goose_ir::ScalarValue::Date32(day_of(bucket)?)
         } else {
-            ScalarValue::TimestampMicros(timestamp(bucket)?.0)
-        })
+            goose_ir::ScalarValue::TimestampMicros(timestamp(bucket)?.0)
+        };
+        return Vector::new_constant(value, len)
+            .with_active_rows(active.and_then(SelectivityVector::bitmap))
+            .map_err(FunctionError::from_vector);
+    }
+    macro_rules! collect {
+        ($ty:ty, $convert:expr) => {{
+            let mut builder = <$ty as ConcreteType>::Builder::with_capacity(len);
+            for row in 0..len {
+                builder.append_option(evaluate(row)?.map($convert).transpose()?);
+            }
+            Vector::Flat(builder.finish().upcast())
+        }};
+    }
+    Ok(if *out == DataType::Date32 {
+        collect!(Date32Type, |v| day_of(v).map(Date32))
+    } else {
+        collect!(TimestampMicrosType, timestamp)
     })
 }
 
@@ -422,6 +551,7 @@ pub fn eval_date_trunc(
         return Ok(Vector::new_null(out.clone(), len));
     }
     let unit = typed::<Utf8Type>(args[0])?;
+    let parse = unit_parser(&unit);
     with_temporal!(args[1], Input, values, {
         Ok(if *out == DataType::Date32 {
             vectorize_2_fallible::<Utf8Type, Input, Date32Type, _>(
@@ -429,7 +559,7 @@ pub fn eval_date_trunc(
                 &values,
                 active,
                 (),
-                |u, v| day_of(date_trunc(parse_unit(u)?, Input::micros(v))?).map(Date32),
+                |u, v| day_of(date_trunc(parse(u)?, Input::micros(v))?).map(Date32),
             )?
             .upcast()
         } else {
@@ -438,7 +568,7 @@ pub fn eval_date_trunc(
                 &values,
                 active,
                 (),
-                |u, v| timestamp(date_trunc(parse_unit(u)?, Input::micros(v))?),
+                |u, v| timestamp(date_trunc(parse(u)?, Input::micros(v))?),
             )?
             .upcast()
         })
@@ -455,6 +585,7 @@ pub fn eval_date_diff(
         return Ok(Vector::new_null(out.clone(), len));
     }
     let unit = typed::<Utf8Type>(args[0])?;
+    let parse = unit_parser(&unit);
     with_temporal!(args[1], Start, starts, {
         with_temporal!(args[2], End, ends, {
             Ok(vectorize_3_fallible::<Utf8Type, Start, End, Int64Type, _>(
@@ -464,7 +595,7 @@ pub fn eval_date_diff(
                 active,
                 (),
                 |u, start, end| {
-                    let unit = parse_unit(u)?;
+                    let unit = parse(u)?;
                     let delta = boundary_index(unit, End::micros(end))?
                         - boundary_index(unit, Start::micros(start))?;
                     Ok(Int64(i64::try_from(delta).map_err(|_| date_overflow())?))
@@ -485,13 +616,14 @@ pub fn eval_date_part(
         return Ok(Vector::new_null(out.clone(), len));
     }
     let part = typed::<Utf8Type>(args[0])?;
+    let unit = constant_unit(&part);
     with_temporal!(args[1], Input, values, {
         Ok(vectorize_2_fallible::<Utf8Type, Input, Int64Type, _>(
             &part,
             &values,
             active,
             (),
-            |p, v| date_part(p, Input::micros(v)),
+            |p, v| date_part(p, unit, Input::micros(v)),
         )?
         .upcast())
     })
@@ -526,16 +658,31 @@ pub fn eval_strftime(
         return Ok(Vector::new_null(out.clone(), len));
     }
     let fmt = typed::<Utf8Type>(args[1])?;
-    with_temporal!(args[0], Input, values, {
-        Ok(vectorize_2_fallible::<Input, Utf8Type, Utf8Type, _>(
-            &values,
-            &fmt,
-            active,
-            (),
-            |v, fmt| format::format(Input::micros(v), fmt),
-        )?
-        .upcast())
-    })
+    let input = TemporalColumn::new(args[0])?;
+    let mut scratch = String::new();
+    if args.iter().all(|v| matches!(v, Vector::Constant(_))) {
+        let Some((value, format)) = input.micros(0).zip(fmt.get(0)) else {
+            return Ok(Vector::new_null(out.clone(), len));
+        };
+        format::format_into(value, format, &mut scratch)?;
+        return Vector::new_constant(goose_ir::ScalarValue::Utf8(scratch), len)
+            .with_active_rows(active.and_then(SelectivityVector::bitmap))
+            .map_err(FunctionError::from_vector);
+    }
+    let mut output = StringViewBuilder::with_capacity(len);
+    for row in 0..len {
+        if active.is_none_or(|s| s.is_selected(row))
+            && let Some((value, format)) = input.micros(row).zip(fmt.get(row))
+        {
+            format::format_into(value, format, &mut scratch)?;
+            output
+                .try_append_str(&scratch)
+                .map_err(FunctionError::from_vector)?;
+        } else {
+            output.append_null();
+        }
+    }
+    Ok(Vector::Flat(output.finish()))
 }
 
 pub fn eval_strptime(

@@ -108,7 +108,19 @@ impl<'a> Format<'a> {
     }
 }
 
-pub(super) fn format(micros: i128, fmt: &str) -> exn::Result<String, FunctionError> {
+// These directives always emit two ASCII digits. Avoid constructing a
+// formatting context for each component of every timestamp.
+fn two_digits(out: &mut String, value: i64) -> std::fmt::Result {
+    out.push(char::from(b'0' + (value / 10) as u8));
+    out.push(char::from(b'0' + (value % 10) as u8));
+    Ok(())
+}
+
+pub(super) fn format_into(
+    micros: i128,
+    fmt: &str,
+    out: &mut String,
+) -> exn::Result<(), FunctionError> {
     // Bound the per-value allocation even when a format repeats expanding directives.
     const MAX_FORMATTED_BYTES: usize = 16 * 1024 * 1024;
     let day = day_of(micros)?;
@@ -118,7 +130,7 @@ pub(super) fn format(micros: i128, fmt: &str) -> exn::Result<String, FunctionErr
     let minute = time / 60_000_000 % 60;
     let second = time / 1_000_000 % 60;
     let mut fmt = Format::new(fmt, FormatStyle::Posix);
-    let mut out = String::new();
+    out.clear();
     while let Some(token) = fmt.token() {
         let result = match token {
             Token::Literal(c) => {
@@ -128,15 +140,15 @@ pub(super) fn format(micros: i128, fmt: &str) -> exn::Result<String, FunctionErr
             Token::Directive(c) => match c {
                 'Y' if year < 0 => write!(out, "-{:04}", -i64::from(year)),
                 'Y' => write!(out, "{year:04}"),
-                'y' => write!(out, "{:02}", year.rem_euclid(100)),
-                'm' => write!(out, "{month:02}"),
-                'd' => write!(out, "{month_day:02}"),
+                'y' => two_digits(out, i64::from(year.rem_euclid(100))),
+                'm' => two_digits(out, i64::from(month)),
+                'd' => two_digits(out, i64::from(month_day)),
                 'e' => write!(out, "{month_day:2}"),
-                'H' => write!(out, "{hour:02}"),
-                'I' => write!(out, "{:02}", (hour + 11) % 12 + 1),
+                'H' => two_digits(out, hour),
+                'I' => two_digits(out, (hour + 11) % 12 + 1),
                 'p' => out.write_str(if hour >= 12 { "PM" } else { "AM" }),
-                'M' => write!(out, "{minute:02}"),
-                'S' => write!(out, "{second:02}"),
+                'M' => two_digits(out, minute),
+                'S' => two_digits(out, second),
                 'f' => write!(out, "{:06}", time % 1_000_000),
                 'j' => write!(
                     out,
@@ -155,7 +167,7 @@ pub(super) fn format(micros: i128, fmt: &str) -> exn::Result<String, FunctionErr
             exn::bail!(FunctionError::overflow("STRFTIME result exceeds 16 MiB"));
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 #[derive(Default)]

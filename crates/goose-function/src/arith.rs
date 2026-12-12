@@ -18,10 +18,16 @@ use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
+use goose_vector::ConcreteFlatVector;
+use goose_vector::ConcreteFlatVectorBuilder;
+use goose_vector::ConcreteType;
 use goose_vector::ConcreteVector;
 use goose_vector::Decimal128;
 use goose_vector::Decimal128Type;
 use goose_vector::DecimalMeta;
+use goose_vector::Float64;
+use goose_vector::Float64Type;
+use goose_vector::Int32;
 use goose_vector::Int32Type;
 use goose_vector::Int64Type;
 use goose_vector::SelectivityVector;
@@ -33,6 +39,7 @@ use goose_vector::eval_unary_neg as vec_eval_unary_neg;
 use crate::cast::eval_cast;
 use crate::error::FunctionError;
 use crate::vectorize::vectorize_1;
+use crate::vectorize::vectorize_1_fallible;
 use crate::vectorize::vectorize_2_fallible;
 
 /// Evaluates binary arithmetic (`+`, `-`, `*`, `/`, `%`) respecting `active` lanes.
@@ -538,6 +545,85 @@ pub fn eval_round(
     })
 }
 
+// The binder coerces comparable arguments to a common type. Keep borrowed
+// strings and binary slices until the winning value is appended.
+fn extrema<T: ConcreteType>(
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    greatest: bool,
+    cmp: impl for<'a> Fn(T::DatumRef<'a>, T::DatumRef<'a>) -> std::cmp::Ordering,
+) -> exn::Result<Vector, FunctionError> {
+    let inputs: Vec<_> = args
+        .iter()
+        .map(|v| v.downcast::<T>().expect("common type"))
+        .collect();
+    let len = inputs[0].len();
+    let mut out = T::Builder::with_capacity_and_meta(len, inputs[0].meta());
+    for row in 0..len {
+        if active.is_some_and(|s| !s.is_selected(row)) {
+            out.append_null();
+            continue;
+        }
+        let values = inputs.iter().filter_map(|v| v.get(row));
+        // Match Iterator::max (last equal) and min (first equal), including signed zero.
+        let winner = if greatest {
+            values.max_by(|a, b| cmp(*a, *b))
+        } else {
+            values.min_by(|a, b| cmp(*a, *b))
+        };
+        if let Some(v) = winner {
+            out.try_append(v).map_err(FunctionError::from_vector)?;
+        } else {
+            out.append_null();
+        }
+    }
+    Ok(Vector::Flat(out.finish().upcast()))
+}
+
+fn eval_extrema(
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    out_type: &DataType,
+    len: usize,
+    greatest: bool,
+) -> exn::Result<Vector, FunctionError> {
+    if args.iter().all(|v| v.data_type() == *out_type)
+        && args.iter().any(|v| !matches!(v, Vector::Constant(_)))
+    {
+        if args.len() == 1 {
+            return mask_vector(args[0], active);
+        }
+        goose_vector::with_number_types!(|T| {
+            if <T as ConcreteType>::default_data_type() == *out_type {
+                return extrema::<T>(args, active, greatest, |a, b| {
+                    a.to_range_elem().cmp(&b.to_range_elem())
+                });
+            }
+        });
+        macro_rules! ordered {
+            ($ty:ty) => {
+                return extrema::<$ty>(args, active, greatest, |a, b| a.cmp(&b))
+            };
+        }
+        match out_type {
+            DataType::Decimal(..) => ordered!(Decimal128Type),
+            DataType::Date32 => ordered!(goose_vector::Date32Type),
+            DataType::TimestampMicros => ordered!(goose_vector::TimestampMicrosType),
+            DataType::Boolean => ordered!(goose_vector::BooleanType),
+            DataType::Utf8 => ordered!(goose_vector::Utf8Type),
+            DataType::Binary => ordered!(goose_vector::concrete::BinaryType),
+            _ => {}
+        }
+    }
+    crate::vectorize::eval_masked_scalar(args, active, out_type, len, |row| {
+        let values = row.iter().filter(|v| !v.is_null());
+        let result = if greatest { values.max() } else { values.min() };
+        Ok(result
+            .cloned()
+            .unwrap_or_else(|| ScalarValue::Null(out_type.clone())))
+    })
+}
+
 pub(crate) fn eval_numeric_func(
     func: ScalarFunc,
     args: &[&Vector],
@@ -545,98 +631,123 @@ pub(crate) fn eval_numeric_func(
     out_type: &DataType,
     len: usize,
 ) -> exn::Result<Vector, FunctionError> {
-    crate::vectorize::eval_masked_scalar(args, active, out_type, len, |row| {
-        if matches!(func, ScalarFunc::Greatest | ScalarFunc::Least) {
-            let values = row.iter().filter(|v| !v.is_null());
-            let result = if func == ScalarFunc::Greatest {
-                values.max()
-            } else {
-                values.min()
-            };
-            return Ok(result
-                .cloned()
-                .unwrap_or_else(|| ScalarValue::Null(out_type.clone())));
-        }
-        if row.iter().any(ScalarValue::is_null) {
-            return Ok(ScalarValue::Null(out_type.clone()));
-        }
-        Ok(match (func, row) {
-            (ScalarFunc::Floor | ScalarFunc::Ceil, [value]) => {
-                let floor = func == ScalarFunc::Floor;
-                match value {
-                    v if v.as_integer().is_some() => v.clone(),
-                    ScalarValue::Float32(x) => {
-                        ScalarValue::Float32(if floor { x.floor() } else { x.ceil() })
-                    }
-                    ScalarValue::Float64(x) => {
-                        ScalarValue::Float64(if floor { x.floor() } else { x.ceil() })
-                    }
-                    ScalarValue::Decimal128(coef, p, scale) => {
-                        let factor = 10_i128.pow(*scale as u32);
-                        let quotient = coef.div_euclid(factor);
-                        let rounded = quotient + i128::from(!floor && coef.rem_euclid(factor) != 0);
-                        goose_ir::decimal::checked(rounded, *p, 0)
-                            .map_err(FunctionError::from_ir)?
-                    }
-                    _ => exn::bail!(FunctionError::type_mismatch(format!(
-                        "{func} expects a number"
-                    ))),
-                }
+    use ScalarFunc::*;
+    if len == 0 || active.is_some_and(SelectivityVector::is_empty_selection) {
+        return Ok(Vector::new_null(out_type.clone(), len));
+    }
+    if matches!(func, Greatest | Least) {
+        return eval_extrema(args, active, out_type, len, func == Greatest);
+    }
+    if args.iter().any(|v| {
+        v.data_type() == DataType::Null || matches!(v, Vector::Constant(c) if c.value.is_null())
+    }) {
+        return Ok(Vector::new_null(out_type.clone(), len));
+    }
+    let arg = args[0];
+    let dt = arg.data_type();
+    let invalid = || FunctionError::type_mismatch(format!("Invalid arguments for {func}"));
+    if func == Sign {
+        goose_vector::with_number_types!(|T| {
+            if dt == <T as ConcreteType>::default_data_type() {
+                let input = arg.downcast::<T>().ok_or_else(invalid)?;
+                return Ok(vectorize_1::<T, Int32Type, _>(&input, active, (), |x| {
+                    // Both comparisons are false for NaN and for either signed zero.
+                    Int32(i32::from(x.0 > Default::default()) - i32::from(x.0 < Default::default()))
+                })
+                .upcast());
             }
-            (ScalarFunc::Trunc, [value]) => match value {
-                ScalarValue::Float32(x) => ScalarValue::Float32(x.trunc()),
-                ScalarValue::Float64(x) => ScalarValue::Float64(x.trunc()),
-                ScalarValue::Decimal128(coef, precision, scale) => {
-                    let units = coef / 10_i128.pow(*scale as u32);
-                    goose_ir::decimal::checked(units, *precision, 0)
-                        .map_err(FunctionError::from_ir)?
-                }
-                v if v.data_type().is_integer() => v.clone(),
-                _ => exn::bail!(FunctionError::type_mismatch("TRUNC expects a number")),
-            },
-            (ScalarFunc::Sign, [value]) => {
-                let sign = match value {
-                    ScalarValue::Decimal128(x, _, _) => x.signum() as i32,
-                    ScalarValue::Float32(x) => i32::from(*x > 0.0) - i32::from(*x < 0.0),
-                    ScalarValue::Float64(x) => i32::from(*x > 0.0) - i32::from(*x < 0.0),
-                    v => match v.as_integer() {
-                        Some(x) => x.signum() as i32,
-                        None => exn::bail!(FunctionError::type_mismatch("SIGN expects a number")),
+        });
+        let input = arg.downcast::<Decimal128Type>().ok_or_else(invalid)?;
+        return Ok(
+            vectorize_1::<Decimal128Type, Int32Type, _>(&input, active, (), |x| {
+                Int32(x.0.signum() as i32)
+            })
+            .upcast(),
+        );
+    }
+    if matches!(func, Floor | Ceil | Trunc) {
+        macro_rules! round_float {
+            ($ty:ident, $kind:ident) => {{
+                let input = arg.downcast::<goose_vector::$ty>().ok_or_else(invalid)?;
+                vectorize_1::<goose_vector::$ty, goose_vector::$ty, _>(&input, active, (), |x| {
+                    goose_vector::$kind(match func {
+                        Floor => x.0.floor(),
+                        Ceil => x.0.ceil(),
+                        _ => x.0.trunc(),
+                    })
+                })
+                .upcast()
+            }};
+        }
+        return Ok(match dt {
+            dt if dt.is_integer() => return mask_vector(arg, active),
+            DataType::Float32 => round_float!(Float32Type, Float32),
+            DataType::Float64 => round_float!(Float64Type, Float64),
+            DataType::Decimal(p, s) => {
+                let input = arg.downcast::<Decimal128Type>().ok_or_else(invalid)?;
+                let factor = 10_i128.pow(s as u32);
+                vectorize_1_fallible::<Decimal128Type, Decimal128Type, _>(
+                    &input,
+                    active,
+                    DecimalMeta::new(p, 0),
+                    |x| {
+                        let rounded = match func {
+                            Floor => x.0.div_euclid(factor),
+                            Ceil => {
+                                x.0.div_euclid(factor) + i128::from(x.0.rem_euclid(factor) != 0)
+                            }
+                            _ => x.0 / factor,
+                        };
+                        goose_ir::decimal::checked_coefficient(rounded, p, 0)
+                            .map(Decimal128)
+                            .map_err(|e| FunctionError::from_ir(e).into())
                     },
-                };
-                ScalarValue::Int32(sign)
+                )?
+                .upcast()
             }
-            (ScalarFunc::Power, [ScalarValue::Float64(base), ScalarValue::Float64(exponent)]) => {
-                if *base < 0.0 && exponent.is_finite() && exponent.fract() != 0.0 {
-                    exn::bail!(FunctionError::invalid_sql(
-                        "POWER expects an integral exponent for a negative base"
-                    ));
-                }
-                ScalarValue::Float64(base.powf(*exponent))
-            }
-            (func, [ScalarValue::Float64(x)]) => ScalarValue::Float64(match func {
-                ScalarFunc::Sqrt if *x < 0.0 => exn::bail!(FunctionError::invalid_sql(
+            _ => exn::bail!(invalid()),
+        });
+    }
+    let input = arg.downcast::<Float64Type>().ok_or_else(invalid)?;
+    if func == Power {
+        let exponent = args[1].downcast::<Float64Type>().ok_or_else(invalid)?;
+        return Ok(
+            vectorize_2_fallible::<Float64Type, Float64Type, Float64Type, _>(
+                &input,
+                &exponent,
+                active,
+                (),
+                |Float64(base), Float64(exp)| {
+                    if base < 0.0 && exp.is_finite() && exp.fract() != 0.0 {
+                        exn::bail!(FunctionError::invalid_sql(
+                            "POWER expects an integral exponent for a negative base"
+                        ));
+                    }
+                    Ok(Float64(base.powf(exp)))
+                },
+            )?
+            .upcast(),
+        );
+    }
+    Ok(
+        vectorize_1_fallible::<Float64Type, Float64Type, _>(&input, active, (), |Float64(x)| {
+            Ok(Float64(match func {
+                Sqrt if x < 0.0 => exn::bail!(FunctionError::invalid_sql(
                     "SQRT expects a non-negative argument"
                 )),
-                ScalarFunc::Ln | ScalarFunc::Log10 | ScalarFunc::Log2 if *x <= 0.0 => {
-                    exn::bail!(FunctionError::invalid_sql(format!(
-                        "{func} expects a positive argument"
-                    )));
-                }
-                ScalarFunc::Sqrt => x.sqrt(),
-                ScalarFunc::Exp => x.exp(),
-                ScalarFunc::Ln => x.ln(),
-                ScalarFunc::Log10 => x.log10(),
-                ScalarFunc::Log2 => x.log2(),
-                _ => exn::bail!(FunctionError::invalid_sql(format!(
-                    "Invalid arguments for {func}"
+                Ln | Log10 | Log2 if x <= 0.0 => exn::bail!(FunctionError::invalid_sql(format!(
+                    "{func} expects a positive argument"
                 ))),
-            }),
-            _ => exn::bail!(FunctionError::invalid_sql(format!(
-                "Invalid arguments for {func}"
-            ))),
-        })
-    })
+                Sqrt => x.sqrt(),
+                Exp => x.exp(),
+                Ln => x.ln(),
+                Log10 => x.log10(),
+                Log2 => x.log2(),
+                _ => exn::bail!(invalid()),
+            }))
+        })?
+        .upcast(),
+    )
 }
 
 #[cfg(test)]

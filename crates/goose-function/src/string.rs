@@ -304,10 +304,6 @@ fn eval_string_scalar(
     }
     match (func, args) {
         (ScalarFunc::ConcatStrict, [_, _]) => concat_values(args),
-        (ScalarFunc::Left | ScalarFunc::Right, [ScalarValue::Utf8(s), count]) => {
-            let result = edge_slice(s, scalar_i64(count)?, func == ScalarFunc::Left);
-            Ok(ScalarValue::Utf8(result.to_owned()))
-        }
         (ScalarFunc::Substring, [ScalarValue::Utf8(s), start, ..])
             if args.len() == 2 || args.len() == 3 =>
         {
@@ -335,57 +331,6 @@ fn eval_string_scalar(
             });
             Ok(ScalarValue::Utf8(trim_text(s, trim_chars, func).to_owned()))
         }
-        (
-            ScalarFunc::Replace,
-            [
-                ScalarValue::Utf8(s),
-                ScalarValue::Utf8(from),
-                ScalarValue::Utf8(to),
-            ],
-        ) => {
-            if from.is_empty() {
-                return Ok(ScalarValue::Utf8(s.clone()));
-            }
-            let mut result = String::new();
-            let mut end = 0;
-            for (at, matched) in s.match_indices(from.as_str()) {
-                push_bounded(&mut result, &s[end..at])?;
-                push_bounded(&mut result, to)?;
-                end = at + matched.len();
-            }
-            push_bounded(&mut result, &s[end..])?;
-            Ok(ScalarValue::Utf8(result))
-        }
-        (
-            ScalarFunc::SplitPart,
-            [
-                ScalarValue::Utf8(s),
-                ScalarValue::Utf8(delim),
-                ScalarValue::Int64(index),
-            ],
-        ) => {
-            let part = if delim.is_empty() {
-                if matches!(index, -1 | 1) {
-                    s.as_str()
-                } else {
-                    ""
-                }
-            } else if *index < 0 {
-                usize::try_from(index.unsigned_abs() - 1)
-                    .ok()
-                    .and_then(|i| s.split(delim).count().checked_sub(i + 1))
-                    .and_then(|i| s.split(delim).nth(i))
-                    .unwrap_or("")
-            } else if *index > 0 {
-                usize::try_from(index - 1)
-                    .ok()
-                    .and_then(|i| s.split(delim).nth(i))
-                    .unwrap_or("")
-            } else {
-                ""
-            };
-            Ok(ScalarValue::Utf8(part.to_owned()))
-        }
         (ScalarFunc::StartsWith, [ScalarValue::Utf8(s), ScalarValue::Utf8(search)]) => {
             Ok(ScalarValue::Boolean(s.starts_with(search)))
         }
@@ -395,42 +340,229 @@ fn eval_string_scalar(
         (ScalarFunc::Contains, [ScalarValue::Utf8(s), ScalarValue::Utf8(search)]) => {
             Ok(ScalarValue::Boolean(s.contains(search)))
         }
-        (ScalarFunc::Strpos, [ScalarValue::Utf8(s), ScalarValue::Utf8(search)]) => {
-            let index = s
-                .find(search)
-                .map_or(0, |at| s[..at].chars().count() as i64 + 1);
-            Ok(ScalarValue::Int64(index))
-        }
-        (ScalarFunc::Reverse, [ScalarValue::Utf8(s)]) => {
-            Ok(ScalarValue::Utf8(s.chars().rev().collect()))
-        }
-        (ScalarFunc::Repeat, [ScalarValue::Utf8(s), ScalarValue::Int64(n)]) => {
-            let n = usize::try_from((*n).max(0)).map_err(|_| string_overflow())?;
-            if s.len().checked_mul(n).is_none_or(|n| n > MAX_STRING_BYTES) {
-                exn::bail!(string_overflow());
-            }
-            Ok(ScalarValue::Utf8(s.repeat(n)))
-        }
-        (
-            ScalarFunc::Lpad | ScalarFunc::Rpad,
-            [ScalarValue::Utf8(s), ScalarValue::Int64(n), tail @ ..],
-        ) => {
-            let n = usize::try_from((*n).max(0)).map_err(|_| string_overflow())?;
-            let pad = match tail {
-                [ScalarValue::Utf8(pad)] => pad.as_str(),
-                _ => " ",
-            };
-            Ok(ScalarValue::Utf8(pad_to(
-                s,
-                n,
-                pad,
-                func == ScalarFunc::Lpad,
-            )?))
-        }
         _ => exn::bail!(FunctionError::invalid_sql(format!(
             "Invalid arguments for {func}"
         ))),
     }
+}
+
+// Negative indices count the same non-overlapping fields as positive ones.
+// Only a single-character separator is guaranteed to split identically backwards.
+fn split_part<'a>(s: &'a str, delim: &str, index: i64) -> &'a str {
+    if delim.is_empty() {
+        return if matches!(index, -1 | 1) { s } else { "" };
+    }
+    let Ok(n) = usize::try_from(index.unsigned_abs()) else {
+        return "";
+    };
+    if n == 0 {
+        return "";
+    }
+    if delim.len() == 1 {
+        let sep = char::from(delim.as_bytes()[0]);
+        return if index < 0 {
+            s.rsplit(sep).nth(n - 1)
+        } else {
+            s.split(sep).nth(n - 1)
+        }
+        .unwrap_or("");
+    }
+    let mut parts = s.split(delim);
+    if index < 0 {
+        let Some(idx) = parts.clone().count().checked_sub(n) else {
+            return "";
+        };
+        parts.nth(idx).unwrap_or("")
+    } else {
+        parts.nth(n - 1).unwrap_or("")
+    }
+}
+
+fn replace_into<'a>(
+    s: &'a str,
+    from: &str,
+    to: &str,
+    out: &'a mut String,
+) -> exn::Result<&'a str, FunctionError> {
+    if from.is_empty() {
+        return Ok(s);
+    }
+    let mut end = 0;
+    for (at, matched) in s.match_indices(from) {
+        push_bounded(out, &s[end..at])?;
+        push_bounded(out, to)?;
+        end = at + matched.len();
+    }
+    if end == 0 && s.len() <= MAX_STRING_BYTES {
+        return Ok(s);
+    }
+    push_bounded(out, &s[end..])?;
+    Ok(out)
+}
+
+// Grow in powers of two so large repeats need logarithmically many copies.
+fn append_repeated(out: &mut String, text: &str, count: usize) -> exn::Result<(), FunctionError> {
+    if count == 0 || text.is_empty() {
+        return Ok(());
+    }
+    let start = out.len();
+    let size = text
+        .len()
+        .checked_mul(count)
+        .filter(|&n| n <= MAX_STRING_BYTES - start)
+        .ok_or_else(string_overflow)?;
+    out.try_reserve(size).map_err(|_| string_overflow())?;
+    out.push_str(text);
+    while out.len() - start < size {
+        let copied = out.len() - start;
+        out.extend_from_within(start..start + copied.min(size - copied));
+    }
+    Ok(())
+}
+
+enum Transform {
+    Edge {
+        count: ConcreteVector<Int64Type>,
+        left: bool,
+    },
+    Split(ConcreteVector<Utf8Type>, ConcreteVector<Int64Type>),
+    Replace(ConcreteVector<Utf8Type>, ConcreteVector<Utf8Type>),
+    Pad {
+        count: ConcreteVector<Int64Type>,
+        pad: Option<ConcreteVector<Utf8Type>>,
+        left: bool,
+    },
+    Repeat(ConcreteVector<Int64Type>),
+    Reverse,
+}
+
+impl Transform {
+    fn apply<'a>(
+        &'a self,
+        row: usize,
+        s: &'a str,
+        scratch: &'a mut String,
+    ) -> exn::Result<Option<&'a str>, FunctionError> {
+        scratch.clear();
+        Ok(match self {
+            Self::Edge { count, left } => count.get(row).map(|n| edge_slice(s, n.0, *left)),
+            Self::Split(delimiter, index) => delimiter
+                .get(row)
+                .zip(index.get(row))
+                .map(|(d, i)| split_part(s, d, i.0)),
+            Self::Replace(from, to) => match from.get(row).zip(to.get(row)) {
+                Some((f, t)) => Some(replace_into(s, f, t, scratch)?),
+                None => None,
+            },
+            Self::Pad { count, pad, left } => {
+                let pad = pad.as_ref().map_or(Some(" "), |v| v.get(row));
+                let Some((n, pad)) = count.get(row).zip(pad) else {
+                    return Ok(None);
+                };
+                let len = usize::try_from(n.0.max(0)).map_err(|_| string_overflow())?;
+                Some(pad_to(s, len, pad, *left, scratch)?)
+            }
+            Self::Repeat(count) => {
+                let Some(n) = count.get(row) else {
+                    return Ok(None);
+                };
+                append_repeated(
+                    scratch,
+                    s,
+                    usize::try_from(n.0.max(0)).map_err(|_| string_overflow())?,
+                )?;
+                Some(scratch)
+            }
+            Self::Reverse => {
+                scratch.extend(s.chars().rev());
+                Some(scratch)
+            }
+        })
+    }
+}
+
+fn eval_transform(
+    func: ScalarFunc,
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    use ScalarFunc::*;
+    if len == 0
+        || active.is_some_and(SelectivityVector::is_empty_selection)
+        || args.iter().any(|v| {
+            v.data_type() == DataType::Null || matches!(v, Vector::Constant(c) if c.value.is_null())
+        })
+    {
+        return Ok(Vector::new_null(DataType::Utf8, len));
+    }
+    let text = |v: &Vector| {
+        v.downcast::<Utf8Type>()
+            .ok_or_else(|| FunctionError::type_mismatch("Expected text"))
+    };
+    let constant = args.iter().all(|v| matches!(v, Vector::Constant(_)));
+    let number = |v: &Vector| -> exn::Result<_, FunctionError> {
+        let cast;
+        let v = if v.data_type() != DataType::Int64 {
+            cast = goose_vector::cast_vector_with_active(
+                v,
+                if constant {
+                    None
+                } else {
+                    active.and_then(SelectivityVector::bitmap)
+                },
+                &DataType::Int64,
+                false,
+            )
+            .map_err(FunctionError::from_vector)?;
+            &cast
+        } else {
+            v
+        };
+        v.downcast::<Int64Type>()
+            .ok_or_else(|| FunctionError::type_mismatch("Expected integer").into())
+    };
+    let input = text(args[0])?;
+    let op = match func {
+        Left | Right => Transform::Edge {
+            count: number(args[1])?,
+            left: func == Left,
+        },
+        SplitPart => Transform::Split(text(args[1])?, number(args[2])?),
+        Replace => Transform::Replace(text(args[1])?, text(args[2])?),
+        Lpad | Rpad => Transform::Pad {
+            count: number(args[1])?,
+            pad: args.get(2).map(|v| text(v)).transpose()?,
+            left: func == Lpad,
+        },
+        Repeat => Transform::Repeat(number(args[1])?),
+        Reverse => Transform::Reverse,
+        _ => unreachable!("text transformation"),
+    };
+    let mut scratch = String::new();
+    if constant {
+        let value = op
+            .apply(0, input.get(0).unwrap(), &mut scratch)?
+            .map_or(ScalarValue::Null(DataType::Utf8), |s| {
+                ScalarValue::Utf8(s.to_owned())
+            });
+        return Vector::new_constant(value, len)
+            .with_active_rows(active.and_then(SelectivityVector::bitmap))
+            .map_err(FunctionError::from_vector);
+    }
+    let mut out = StringViewBuilder::with_capacity(len);
+    for row in 0..len {
+        if active.is_none_or(|m| m.is_selected(row))
+            && let Some(s) = input.get(row)
+            && let Some(value) = op.apply(row, s, &mut scratch)?
+        {
+            out.try_append_str(value)
+                .map_err(FunctionError::from_vector)?;
+        } else {
+            out.append_null();
+        }
+    }
+    Ok(Vector::Flat(out.finish()))
 }
 
 fn valid_rows(nulls: &Option<Bitmap>, active: Option<&SelectivityVector>) -> Option<Bitmap> {
@@ -530,6 +662,24 @@ fn eval_typed_text(
     active: Option<&SelectivityVector>,
     len: usize,
 ) -> exn::Result<Vector, FunctionError> {
+    if let [
+        input,
+        ConcreteVector::Const {
+            value: Some(needle),
+            ..
+        },
+    ] = inputs
+    {
+        let literal = match func {
+            ScalarFunc::StartsWith => Some(LiteralPattern::Prefix(needle)),
+            ScalarFunc::EndsWith => Some(LiteralPattern::Suffix(needle)),
+            ScalarFunc::Contains => Some(LiteralPattern::Contains(needle)),
+            _ => None,
+        };
+        if let Some(literal) = literal {
+            return literal.eval(input, active);
+        }
+    }
     if func == ScalarFunc::Like
         && let [
             input,
@@ -586,20 +736,47 @@ fn eval_typed_text(
             }
             Ok(Vector::Flat(out.finish().upcast()))
         }
-        ScalarFunc::Concat | ScalarFunc::ConcatStrict => {
+        ScalarFunc::Concat | ScalarFunc::ConcatStrict | ScalarFunc::ConcatWs => {
             let mut output = StringViewBuilder::with_capacity(len);
             let mut scratch = String::new();
             for row in 0..len {
-                if !in_scope(row)
-                    || (func == ScalarFunc::ConcatStrict
-                        && inputs.iter().any(|arg| arg.is_null(row)))
-                {
+                if !in_scope(row) {
                     output.append_null();
                     continue;
                 }
                 scratch.clear();
-                for value in inputs.iter().filter_map(|arg| arg.get(row)) {
-                    push_bounded(&mut scratch, value)?;
+                if func == ScalarFunc::ConcatWs {
+                    let Some(sep) = inputs[0].get(row) else {
+                        output.append_null();
+                        continue;
+                    };
+                    let mut values = inputs[1..].iter().filter_map(|arg| arg.get(row));
+                    if let Some(first) = values.next() {
+                        push_bounded(&mut scratch, first)?;
+                        for value in values {
+                            push_bounded(&mut scratch, sep)?;
+                            push_bounded(&mut scratch, value)?;
+                        }
+                    }
+                } else if let [left, right] = inputs {
+                    // The strict operator is always binary. Read each nullable input once.
+                    let (left, right) = (left.get(row), right.get(row));
+                    if func == ScalarFunc::ConcatStrict && (left.is_none() || right.is_none()) {
+                        output.append_null();
+                        continue;
+                    }
+                    let (left, right) = (left.unwrap_or_default(), right.unwrap_or_default());
+                    let bytes = left.len().saturating_add(right.len());
+                    if bytes > MAX_STRING_BYTES {
+                        exn::bail!(string_overflow());
+                    }
+                    scratch.try_reserve(bytes).map_err(|_| string_overflow())?;
+                    scratch.push_str(left);
+                    scratch.push_str(right);
+                } else {
+                    for value in inputs.iter().filter_map(|arg| arg.get(row)) {
+                        push_bounded(&mut scratch, value)?;
+                    }
                 }
                 output
                     .try_append_str(&scratch)
@@ -666,6 +843,43 @@ pub fn eval_generic_string_func(
     out_type: &DataType,
     len: usize,
 ) -> exn::Result<Vector, FunctionError> {
+    if matches!(
+        func,
+        ScalarFunc::Left
+            | ScalarFunc::Right
+            | ScalarFunc::Lpad
+            | ScalarFunc::Rpad
+            | ScalarFunc::Repeat
+            | ScalarFunc::Reverse
+            | ScalarFunc::SplitPart
+            | ScalarFunc::Replace
+    ) {
+        return eval_transform(func, args, active, len);
+    }
+    if func == ScalarFunc::Strpos {
+        if args.iter().any(|v| v.data_type() == DataType::Null) {
+            return Ok(Vector::new_null(DataType::Int64, len));
+        }
+        let text = |v: &Vector| {
+            v.downcast::<Utf8Type>()
+                .ok_or_else(|| FunctionError::type_mismatch("Expected text"))
+        };
+        return Ok(
+            crate::vectorize::vectorize_2::<Utf8Type, Utf8Type, Int64Type, _>(
+                &text(args[0])?,
+                &text(args[1])?,
+                active,
+                (),
+                |s, search| {
+                    goose_vector::Int64(
+                        s.find(search)
+                            .map_or(0, |at| s[..at].chars().count() as i64 + 1),
+                    )
+                },
+            )
+            .upcast(),
+        );
+    }
     if func == ScalarFunc::Substring
         && (2..=3).contains(&args.len())
         && args.iter().any(|arg| !matches!(arg, Vector::Constant(_)))
@@ -689,7 +903,7 @@ pub fn eval_generic_string_func(
         | ScalarFunc::ConcatStrict => args.len() == 2,
         ScalarFunc::Like => (2..=3).contains(&args.len()),
         ScalarFunc::Trim | ScalarFunc::Ltrim | ScalarFunc::Rtrim => (1..=2).contains(&args.len()),
-        ScalarFunc::Concat => true,
+        ScalarFunc::Concat | ScalarFunc::ConcatWs => true,
         _ => false,
     };
     if typed_arity && args.iter().any(|arg| !matches!(arg, Vector::Constant(_))) {
@@ -751,42 +965,40 @@ pub(crate) fn push_bounded(out: &mut String, s: &str) -> exn::Result<(), Functio
     Ok(())
 }
 
-fn pad_to(s: &str, length: usize, pad: &str, left: bool) -> exn::Result<String, FunctionError> {
-    let mut actual = 0;
-    let mut end = s.len();
-    for (index, _) in s.char_indices() {
-        if actual == length {
-            end = index;
-            break;
-        }
-        actual += 1;
-    }
-    let missing = length - actual;
-    let pad_count = pad.chars().count();
-    if missing == 0 || pad_count == 0 {
+fn pad_to<'a>(
+    s: &'a str,
+    length: usize,
+    pad: &str,
+    left: bool,
+    out: &'a mut String,
+) -> exn::Result<&'a str, FunctionError> {
+    let actual = s.chars().count();
+    if actual >= length || pad.is_empty() {
+        let end = if actual > length {
+            s.len() - skip_chars(s, length).len()
+        } else {
+            s.len()
+        };
         if end > MAX_STRING_BYTES {
             exn::bail!(string_overflow());
         }
-        return Ok(s[..end].to_owned());
+        return Ok(&s[..end]);
     }
+    let missing = length - actual;
+    let pad_count = pad.chars().count();
     let repeats = missing / pad_count;
-    let remainder = pad
-        .char_indices()
-        .nth(missing % pad_count)
-        .map_or(pad.len(), |(i, _)| i);
+    let remainder = pad.len() - skip_chars(pad, missing % pad_count).len();
     let bytes = repeats
         .checked_mul(pad.len())
         .and_then(|n| n.checked_add(remainder))
-        .and_then(|n| n.checked_add(end))
+        .and_then(|n| n.checked_add(s.len()))
         .filter(|&n| n <= MAX_STRING_BYTES)
         .ok_or_else(string_overflow)?;
-    let mut out = String::with_capacity(bytes);
+    out.try_reserve(bytes).map_err(|_| string_overflow())?;
     if !left {
         out.push_str(s);
     }
-    for _ in 0..repeats {
-        out.push_str(pad);
-    }
+    append_repeated(out, pad, repeats)?;
     out.push_str(&pad[..remainder]);
     if left {
         out.push_str(s);
