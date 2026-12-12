@@ -44,19 +44,16 @@ fn exact_join_comparison() {
 }
 
 #[test]
-#[ignore = "known bug: NATURAL JOIN rounds mixed numeric keys"]
 fn exact_natural_join_comparison() {
     join_count("NATURAL JOIN", "");
 }
 
 #[test]
-#[ignore = "known bug: USING rounds mixed numeric keys"]
 fn exact_using_join_comparison() {
     join_count("JOIN", "USING (k)");
 }
 
 #[test]
-#[ignore = "known bug: BETWEEN rounds the unsigned operand to DOUBLE"]
 fn exact_between_comparison() {
     assert_scalar(
         "SELECT u BETWEEN d AND d FROM (VALUES
@@ -66,7 +63,6 @@ fn exact_between_comparison() {
 }
 
 #[test]
-#[ignore = "known bug: NULLIF rounds the unsigned operand to DOUBLE"]
 fn exact_nullif_comparison() {
     assert_scalar(
         "SELECT NULLIF(d,u) FROM (VALUES
@@ -76,7 +72,6 @@ fn exact_nullif_comparison() {
 }
 
 #[test]
-#[ignore = "known bug: NULLIF overflows while coercing the integer operand"]
 fn nullif_decimal_comparison() {
     assert_scalar(
         "SELECT NULLIF(CAST(0.5 AS DECIMAL(38,38)), CAST(1 AS UBIGINT))",
@@ -85,7 +80,6 @@ fn nullif_decimal_comparison() {
 }
 
 #[test]
-#[ignore = "known bug: group key substitution changes the displayed decimal scale"]
 fn grouped_decimal_scale() {
     assert_scalar(
         "SELECT CAST(1.00 AS VARCHAR) FROM (VALUES (1)) t(x) GROUP BY 1.0",

@@ -269,6 +269,15 @@ mod tests {
     }
 
     #[test]
+    fn decimal_literal_identity_preserves_type_while_sql_values_compare_by_value() {
+        let a = ScalarValue::Decimal128(10, 2, 1);
+        let b = ScalarValue::Decimal128(100, 3, 2);
+        let c = ScalarValue::Decimal128(10, 3, 1);
+        assert_eq!(HashSet::from([a.clone(), b.clone(), c.clone()]).len(), 1);
+        assert_eq!(HashSet::from([lit(a), lit(b), lit(c)]).len(), 3);
+    }
+
+    #[test]
     fn expression_identity_uses_bound_columns_and_ignores_cached_result_types() {
         let id = next_column_id();
         let original = col_with_id(id, None, "key", DataType::Int64).eq(lit(1_i64));

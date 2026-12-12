@@ -407,23 +407,24 @@ impl SqlBinder<'_> {
                         .map_err(ResolveError::into_sql_error)?;
                     let l_expr = col_with_id(lc.id, None, &lc.ir_name, lc.data_type.clone());
                     let r_expr = col_with_id(rc.id, None, &rc.ir_name, rc.data_type.clone());
-                    let (l_expr, r_expr) = if lc.data_type != rc.data_type {
-                        let common = DataType::super_type(&lc.data_type, &rc.data_type)
-                            .ok_or_else(|| {
-                                SqlError::type_mismatch(format!(
-                                    "Incompatible USING column '{}' types: {} and {}",
-                                    col_name.value, lc.data_type, rc.data_type
-                                ))
-                            })?;
-                        (
-                            goose_function::check::coerce_to(l_expr, &common),
-                            goose_function::check::coerce_to(r_expr, &common),
-                        )
-                    } else {
-                        (l_expr, r_expr)
-                    };
-                    using.push((lc.orig_name, l_expr.clone(), r_expr.clone()));
-                    on.push((l_expr, r_expr));
+                    let common =
+                        DataType::super_type(&lc.data_type, &rc.data_type).ok_or_else(|| {
+                            SqlError::type_mismatch(format!(
+                                "Incompatible USING column '{}' types: {} and {}",
+                                col_name.value, lc.data_type, rc.data_type
+                            ))
+                        })?;
+                    // The merged column needs a common display type. Match on the same
+                    // operands as ON before applying any potentially lossy projection.
+                    using.push((
+                        lc.orig_name,
+                        goose_function::check::coerce_to(l_expr.clone(), &common),
+                        goose_function::check::coerce_to(r_expr.clone(), &common),
+                    ));
+                    on.push(
+                        goose_function::check::comparison_operands(l_expr, r_expr, BinaryOp::Eq)
+                            .map_err(SqlError::from_function)?,
+                    );
                 }
             }
             other => {

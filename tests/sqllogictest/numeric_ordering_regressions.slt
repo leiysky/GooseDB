@@ -6,6 +6,48 @@ SELECT k FROM ints JOIN floats ON k = f
 ----
 9007199254740992
 
+# Only the exact match survives the hash lookup, in either input order.
+query I
+WITH ints(k) AS (VALUES (9007199254740992::UBIGINT), (9007199254740993::UBIGINT), (NULL)),
+     floats(k) AS (VALUES (9007199254740992::DOUBLE), (NULL))
+SELECT COUNT(*) FROM floats JOIN ints USING (k)
+----
+1
+
+query I
+WITH ints(k) AS (VALUES (9007199254740992::UBIGINT), (9007199254740993::UBIGINT), (NULL)),
+     floats(k) AS (VALUES (9007199254740992::DOUBLE), (NULL))
+SELECT COUNT(*) FROM ints NATURAL FULL JOIN floats
+----
+4
+
+# Exercise a selected range as well as NULLIF in both argument orders.
+query UU
+WITH t(u, d) AS (VALUES (9007199254740992::UBIGINT, 9007199254740992::DOUBLE),
+                        (9007199254740993::UBIGINT, 9007199254740992::DOUBLE),
+                        (NULL, 9007199254740992::DOUBLE))
+SELECT u, NULLIF(u, d) FROM t WHERE d BETWEEN u AND u
+----
+9007199254740992 NULL
+
+query II
+WITH t(u, d) AS (VALUES (9007199254740992::UBIGINT, 9007199254740992::DOUBLE),
+                        (9007199254740993::UBIGINT, 9007199254740992::DOUBLE),
+                        (NULL, 9007199254740992::DOUBLE))
+SELECT COUNT(NULLIF(d, u)), COUNT(NULLIF(u, d)) FROM t
+----
+2 1
+
+query U
+SELECT NULLIF(18446744073709551615::UBIGINT, 0.5::DECIMAL(38,38))
+----
+18446744073709551615
+
+query TI
+SELECT CAST(1.00 AS VARCHAR), COUNT(*) FROM (VALUES (1), (2)) t(x) GROUP BY 1.0
+----
+1.00 2
+
 # Division errors are deferred until a row needs evaluation.
 query I
 SELECT 1 / 0 FROM (SELECT 1 AS x WHERE FALSE) empty

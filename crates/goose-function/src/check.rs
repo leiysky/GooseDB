@@ -704,16 +704,6 @@ fn common_super_type_at(
     Ok(out)
 }
 
-/// Returns `true` when mixed types should keep their native representation for exact comparison
-/// rather than casting to a common supertype that loses precision (`Int64` + float) or overflows
-/// (`Decimal` + integer).
-fn preserves_exact_cmp(types: &[DataType]) -> bool {
-    let has_i64 = types.contains(&DataType::Int64);
-    let has_float = types.iter().any(DataType::is_float);
-    let has_decimal = types.iter().any(|t| matches!(t, DataType::Decimal(..)));
-    (has_i64 && has_float && !has_decimal) || (has_decimal && !has_float)
-}
-
 fn widen_float32_for_exact_cmp(expr: Expr) -> Expr {
     if expr.get_type() == DataType::Float32 {
         coerce_to(expr, &DataType::Float64)
@@ -900,117 +890,57 @@ fn check_binary(
         });
     }
 
-    // Comparison operators (=, !=, <, <=, >, >=)
+    let (left, right) = comparison_operands(l, r, op)?;
+    Ok(Expr::BinaryExpr {
+        left: Box::new(left),
+        op,
+        right: Box::new(right),
+        data_type: DataType::Boolean,
+    })
+}
+
+/// Prepare comparison keys for both explicit predicates and implicit join equalities.
+/// The result column of USING may have a different type from either match key.
+pub fn comparison_operands(
+    l: Expr,
+    r: Expr,
+    op: BinaryOp,
+) -> exn::Result<(Expr, Expr), FunctionError> {
+    let lt = l.get_type();
+    let rt = r.get_type();
     if lt == rt || lt == DataType::Null || rt == DataType::Null {
-        return Ok(Expr::BinaryExpr {
-            left: Box::new(l),
-            op,
-            right: Box::new(r),
-            data_type: DataType::Boolean,
-        });
+        return Ok((l, r));
+    }
+    if lt.is_wide_integer_float_pair(&rt) {
+        return Ok((
+            widen_float32_for_exact_cmp(l),
+            widen_float32_for_exact_cmp(r),
+        ));
     }
 
-    // Preserve exact Int64 vs Float64 comparison (f64 loses precision for |k| > 2^53).
-    if matches!(
-        (&lt, &rt),
-        (
-            DataType::Int64 | DataType::UInt64,
-            DataType::Float64 | DataType::Float32
-        ) | (
-            DataType::Float64 | DataType::Float32,
-            DataType::Int64 | DataType::UInt64
-        )
-    ) {
-        let l = if lt == DataType::Float32 {
-            coerce_to(l, &DataType::Float64)
-        } else {
-            l
-        };
-        let r = if rt == DataType::Float32 {
-            coerce_to(r, &DataType::Float64)
-        } else {
-            r
-        };
-        return Ok(Expr::BinaryExpr {
-            left: Box::new(l),
-            op,
-            right: Box::new(r),
-            data_type: DataType::Boolean,
-        });
+    // Lossless literal narrowing keeps column predicates eligible for pruning.
+    if let Some(literal) = try_coerce_literal(&r, &lt) {
+        return Ok((l, literal));
     }
-
-    // Prefer lossless literal narrowing to the column's exact type (keeps Parquet pruning &
-    // SIMD comparison fast paths intact).
-    if let Some(coerced_r) = try_coerce_literal(&r, &lt) {
-        return Ok(Expr::BinaryExpr {
-            left: Box::new(l),
-            op,
-            right: Box::new(coerced_r),
-            data_type: DataType::Boolean,
-        });
-    }
-    if let Some(coerced_l) = try_coerce_literal(&l, &rt) {
-        return Ok(Expr::BinaryExpr {
-            left: Box::new(coerced_l),
-            op,
-            right: Box::new(r),
-            data_type: DataType::Boolean,
-        });
-    }
-
-    // Decimal comparisons: if both are decimal or decimal + int, keep exact decimal comparison
-    // unless mixed with float (where float64 cast is explicit), or cast non-matching column to
-    // common super_type when neither is a literal.
-    if matches!(lt, DataType::Decimal(..)) || matches!(rt, DataType::Decimal(..)) {
-        if lt.is_float() || rt.is_float() {
-            return Ok(Expr::BinaryExpr {
-                left: Box::new(coerce_to(l, &DataType::Float64)),
-                op,
-                right: Box::new(coerce_to(r, &DataType::Float64)),
-                data_type: DataType::Boolean,
-            });
-        }
-        // Comparing two Decimal/Int expressions: if casting to super_type would overflow precision
-        // or wrap a Decimal column unnecessarily, only cast non-Decimal int to Decimal(10/19,0).
-        if matches!(lt, DataType::Decimal(..))
-            && rt.is_integer()
-            && let Some((p, s)) = goose_ir::decimal::parts(&rt)
-        {
-            return Ok(Expr::BinaryExpr {
-                left: Box::new(l),
-                op,
-                right: Box::new(coerce_to(r, &DataType::Decimal(p, s))),
-                data_type: DataType::Boolean,
-            });
-        }
-        if matches!(rt, DataType::Decimal(..))
-            && lt.is_integer()
-            && let Some((p, s)) = goose_ir::decimal::parts(&lt)
-        {
-            return Ok(Expr::BinaryExpr {
-                left: Box::new(coerce_to(l, &DataType::Decimal(p, s))),
-                op,
-                right: Box::new(r),
-                data_type: DataType::Boolean,
-            });
-        }
-        return Ok(Expr::BinaryExpr {
-            left: Box::new(l),
-            op,
-            right: Box::new(r),
-            data_type: DataType::Boolean,
-        });
+    if let Some(literal) = try_coerce_literal(&l, &rt) {
+        return Ok((literal, r));
     }
 
     let common = DataType::super_type(&lt, &rt).ok_or_else(|| {
         FunctionError::type_mismatch(format!("Cannot compare {lt} and {rt} with {op}"))
     })?;
-    Ok(Expr::BinaryExpr {
-        left: Box::new(coerce_to(l, &common)),
-        op,
-        right: Box::new(coerce_to(r, &common)),
-        data_type: DataType::Boolean,
-    })
+    if matches!(common, DataType::Decimal(..))
+        && (matches!(lt, DataType::Decimal(..)) || matches!(rt, DataType::Decimal(..)))
+    {
+        // An integer and a fractional decimal can need more than 38 digits together.
+        // Keep each scale and only change the integer's physical representation.
+        let decimal = |expr, ty: &DataType| match goose_ir::decimal::parts(ty) {
+            Some((p, s)) if ty.is_integer() => coerce_to(expr, &DataType::Decimal(p, s)),
+            _ => expr,
+        };
+        return Ok((decimal(l, &lt), decimal(r, &rt)));
+    }
+    Ok((coerce_to(l, &common), coerce_to(r, &common)))
 }
 
 fn check_between(
@@ -1045,9 +975,11 @@ fn check_between(
         }
     }
 
-    let all_types = [et.clone(), lt.clone(), ht.clone()];
-    let common = common_super_type(all_types.iter().cloned(), "BETWEEN")?;
-    if preserves_exact_cmp(&all_types) {
+    let common = common_super_type([et.clone(), lt.clone(), ht.clone()], "BETWEEN")?;
+    if matches!(common, DataType::Decimal(..))
+        || et.is_wide_integer_float_pair(&lt)
+        || et.is_wide_integer_float_pair(&ht)
+    {
         return Ok(Expr::Between {
             expr: Box::new(widen_float32_for_exact_cmp(expr)),
             negated,
@@ -1303,8 +1235,9 @@ fn check_scalar_function(
             let t1 = args[1].get_type();
             if t0 != DataType::Null && t1 != DataType::Null && t0 != t1 {
                 let common = common_super_type([t0.clone(), t1.clone()], "NULLIF")?;
-                // Preserve exact Int64/Float or Decimal/Int comparisons.
-                if common == t0 && !preserves_exact_cmp(&[t0.clone(), t1]) {
+                // NULLIF returns its first operand. Numeric equality can use both native
+                // values, even when the common output type would round or overflow.
+                if common == t0 && !(t0.is_numeric() && t1.is_numeric()) {
                     coerce_in_place(&mut args[1], &t0);
                 }
             }

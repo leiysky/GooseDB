@@ -1333,19 +1333,7 @@ fn nullif_pair(
     }
     let ta = a.data_type();
     let tb = b.data_type();
-    let equal = if ta == tb
-        || matches!(
-            (&ta, &tb),
-            (
-                DataType::Int64 | DataType::UInt64,
-                DataType::Float32 | DataType::Float64
-            ) | (
-                DataType::Float32 | DataType::Float64,
-                DataType::Int64 | DataType::UInt64
-            ) | (DataType::Decimal(..), DataType::Decimal(..))
-                | (DataType::Decimal(..), DataType::Int32 | DataType::Int64)
-                | (DataType::Int32 | DataType::Int64, DataType::Decimal(..))
-        ) {
+    let equal = if ta == tb || (ta.is_numeric() && tb.is_numeric()) {
         a.sql_partial_cmp(b).is_some_and(|o| o.is_eq())
     } else {
         let common = DataType::super_type(&ta, &tb).ok_or_else(|| {

@@ -167,11 +167,6 @@ pub(super) fn eval_logical(
     Ok(Vector::Flat(FlatVector::Boolean { values, nulls, len }))
 }
 
-fn is_exact_float_mix(lhs: &DataType, rhs: &DataType) -> bool {
-    (matches!(lhs, DataType::Int64 | DataType::UInt64) && rhs.is_float())
-        || (lhs.is_float() && matches!(rhs, DataType::Int64 | DataType::UInt64))
-}
-
 fn compare_constants(
     lhs: &ScalarValue,
     op: BinaryOp,
@@ -373,8 +368,10 @@ pub fn eval_between_selection(
     })?;
 
     // Preserve exact Int64 vs Float comparison (avoid lossy Int64 -> Float64 cast for |k| > 2^53).
-    let int64_float_mix = is_exact_float_mix(&vec.data_type(), &low.data_type())
-        || is_exact_float_mix(&vec.data_type(), &high.data_type());
+    let int64_float_mix = vec.data_type().is_wide_integer_float_pair(&low.data_type())
+        || vec
+            .data_type()
+            .is_wide_integer_float_pair(&high.data_type());
     let is_fast_prim = !int64_float_mix
         && matches!(
             dt,
@@ -651,7 +648,7 @@ fn eval_cmp_bitmaps_inner(
     })?;
     let lhs_type = lhs.data_type();
     let rhs_type = rhs_eff.data_type();
-    let exact_float_mix = is_exact_float_mix(&lhs_type, &rhs_type);
+    let exact_float_mix = lhs_type.is_wide_integer_float_pair(&rhs_type);
     if matches!(dt, DataType::Decimal(..)) || exact_float_mix {
         let lhs = flatten_dictionary(lhs)?;
         let rhs = flatten_dictionary(rhs_eff)?;
