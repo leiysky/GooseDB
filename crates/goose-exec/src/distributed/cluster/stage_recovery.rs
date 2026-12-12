@@ -308,6 +308,62 @@ impl<'a> StageRoster<'a> {
         });
     }
 
+    /// Called only after every consumer fragment committed. Keep all parents
+    /// if even one fragment could read them again during local recovery.
+    /// A non-replayable fragment can only restart from a fresh job on loss.
+    pub(super) fn retire_inputs(&self, env: &TcpExecEnv<'_>, consumer: u64, inputs: &[u64]) {
+        if inputs.is_empty() || env.shuffle_spec.is_some() {
+            return;
+        }
+        let (children, parents) = {
+            let completed = env.stages.completed_exchanges.lock();
+            let attempts = |id: &u64| {
+                completed
+                    .get(id)
+                    .into_iter()
+                    .filter(|ce| ce.replayable && !ce.object_store)
+                    .flat_map(|ce| ce.committed.iter().map(|run| run.attempt))
+                    .collect::<BTreeSet<_>>()
+            };
+            let children = attempts(&consumer);
+            let parents: BTreeSet<_> = inputs.iter().flat_map(attempts).collect();
+            (children, parents)
+        };
+        if children.is_empty() || parents.is_empty() {
+            return;
+        }
+        // refresh_inputs can install a new physical attempt under the original
+        // ID. Never hold the lineage map while acquiring a fragment's lock.
+        let lookup = |attempt| self.fragments.lock().get(&attempt).cloned();
+        for attempt in children {
+            if lookup(attempt).is_none_or(|entry| entry.lock().permits_local_replay()) {
+                return;
+            }
+        }
+        let mut holders = HashMap::<_, Vec<u64>>::new();
+        for attempt in parents {
+            let Some(entry) = lookup(attempt) else {
+                continue;
+            };
+            let parent = entry.lock();
+            if let Some(run) = parent.output.iter().find_map(|s| s.output) {
+                holders
+                    .entry((parent.holder.clone(), parent.instance))
+                    .or_default()
+                    .push(run.attempt);
+            }
+        }
+        std::thread::scope(|scope| {
+            for ((addr, instance), attempts) in holders {
+                spawn_rpc(scope, move || {
+                    crate::distributed::transport::release_attempts(
+                        &addr, env.job_id, instance, attempts,
+                    );
+                });
+            }
+        });
+    }
+
     pub(super) fn refresh_inputs(
         &self,
         env: &TcpExecEnv<'_>,
@@ -741,6 +797,68 @@ mod tests {
                 },
             ],
             schema,
+        }
+    }
+
+    #[test]
+    fn only_sealed_non_replayable_consumers_release_their_input() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use crate::distributed::cluster::worker::handle_worker_request;
+        use crate::distributed::protocol::WireMessage;
+        use crate::distributed::transport::start_listener;
+        use crate::planner::PhysicalPlan;
+
+        let releases = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut servers = Vec::new();
+        let mut workers = Vec::new();
+        let mut worker_addrs = Vec::new();
+        for _ in 0..2 {
+            let worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+            let state = worker.state.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            worker_addrs.push(listener.local_addr().unwrap().to_string());
+            let observed = releases.clone();
+            let stopped = stop.clone();
+            servers.push(
+                start_listener(listener, stop.clone(), false, move |msg| {
+                    if let WireMessage::ReleaseAttempts { attempts, .. } = &msg {
+                        observed.fetch_add(attempts.len(), Ordering::Relaxed);
+                        // An older peer can decline the optional cleanup.
+                        return WireMessage::error(goose_ir::ErrorCode::Transport, "unsupported");
+                    }
+                    handle_worker_request(msg, &state, &stopped)
+                })
+                .unwrap(),
+            );
+            workers.push(worker);
+        }
+        let mut cfg = ExecutionConfig::default()
+            .with_execution_mode(crate::ExecutionMode::DistributedTcp { worker_addrs });
+        cfg.stage_execution_mode = crate::StageExecutionMode::Batch;
+        let replayable = PhysicalPlan::Exchange {
+            input: Box::new(root_pair()),
+            partitioning: goose_ir::Partitioning::Single,
+        };
+        for (plan, should_release) in [(replayable, false), (interior_pair(), true)] {
+            let (batches, _) =
+                crate::Coordinator::execute(&plan, &cfg, &Default::default()).unwrap();
+            assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 1);
+            assert_eq!(
+                batches.iter().find(|b| b.num_rows > 0).unwrap().get_row(0),
+                vec![goose_ir::ScalarValue::Int64(17)]
+            );
+            assert_eq!(releases.load(Ordering::Relaxed) > 0, should_release);
+        }
+        stop.store(true, Ordering::Release);
+        for server in servers {
+            server.thread().unpark();
+            server.join().unwrap();
         }
     }
 

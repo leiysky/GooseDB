@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Release retained TCP shuffle frames after their only reader commits when no fragment needs the input for recovery. This returns memory and spill space before the next stage starts.
+
 - Distributed queries keep probe inboxes from crowding out multi-input hash joins in `auto` mode, use selective dense Bloom filters when column statistics justify them and group adjacent buckets for replayable object reads.
 
 - `USING`, `NATURAL JOIN`, `BETWEEN` and `NULLIF` distinguish 64-bit integers that round to the same floating-point value. `NULLIF` also compares integers against high-scale decimals without overflowing. Grouped queries preserve the scale of decimal literals cast to text.

@@ -45,6 +45,7 @@ pub use client::probe_worker;
 pub(crate) use client::push_chunk_blocking;
 pub(crate) use client::push_chunk_vectored;
 pub(super) use client::read_static_progress;
+pub(super) use client::release_attempts;
 pub(super) use client::restore_exchange_chunks;
 pub(super) use client::send_result_stage;
 pub use client::send_rpc;

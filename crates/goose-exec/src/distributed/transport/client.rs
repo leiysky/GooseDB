@@ -793,6 +793,26 @@ pub(in super::super) fn send_scan_charge(
     send_scoped_rpc_typed(&endpoint.addr, msg, FRAME_TIMEOUT, Some(endpoint.instance))
 }
 
+/// Cleanup is optional. A lost reply or a peer without this message can
+/// at worst leave frames resident until the normal end-of-job cleanup.
+pub(in super::super) fn release_attempts(
+    addr: &str,
+    job_id: u64,
+    instance_id: u64,
+    attempts: Vec<u64>,
+) {
+    let _ = send_scoped_rpc_typed(
+        addr,
+        &WireMessage::ReleaseAttempts {
+            job_id,
+            instance_id,
+            attempts,
+        },
+        Duration::from_millis(100),
+        None,
+    );
+}
+
 pub(in super::super) fn read_static_progress(
     addr: &str,
     job_id: u64,

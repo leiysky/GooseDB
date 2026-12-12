@@ -337,13 +337,19 @@ impl RetainedFrames {
     /// No consumer can select such an attempt, so its hot bytes and spill files would otherwise
     /// stay pinned until the whole job is cleared.
     pub(super) fn discard_attempt(&self, job: u64, attempt: u64) {
+        self.release_attempts(job, &[attempt]);
+    }
+
+    /// Remove just these runs. Existing reads own their frames independently.
+    pub(super) fn release_attempts(&self, job: u64, attempts: &[u64]) {
+        let attempts: std::collections::HashSet<_> = attempts.iter().copied().collect();
         let discarded: Vec<Arc<Frame>> = {
             let mut jobs = self.jobs.lock();
             let Some(frames) = jobs.get_mut(&job) else {
                 return;
             };
             let discarded = frames
-                .extract_if(|key, _| key.0 == attempt)
+                .extract_if(|key, _| attempts.contains(&key.0))
                 .map(|(_, frame)| frame)
                 .collect();
             if frames.is_empty() {
