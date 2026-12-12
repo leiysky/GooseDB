@@ -324,7 +324,9 @@ impl KeyRange {
         let distinct: u64 = self.words.iter().map(|w| u64::from(w.count_ones())).sum();
         // A near-dense membership adds per-row work with little rejection.
         (if bloom {
-            distinct * 4 <= len as u64 * 64 * 3
+            // With three probes, 7/8 occupancy still rejects about 1/3
+            // of absent keys. The scan also prices actual key coverage.
+            distinct * 8 <= len as u64 * 64 * 7
         } else {
             distinct * 2 <= self.max.abs_diff(self.min).saturating_add(1)
         })

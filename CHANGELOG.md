@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Distributed queries keep probe inboxes from crowding out multi-input hash joins in `auto` mode, use selective dense Bloom filters when column statistics justify them and group adjacent buckets for replayable object reads.
+
 - `USING`, `NATURAL JOIN`, `BETWEEN` and `NULLIF` distinguish 64-bit integers that round to the same floating-point value. `NULLIF` also compares integers against high-scale decimals without overflowing. Grouped queries preserve the scale of decimal literals cast to text.
 
 - Distributed profiles show the critical path from first dispatch to last reply and estimate how much time a faster stage, balanced fragments or shorter waits could save. The offline HTML report and `profile.json` include the same results.

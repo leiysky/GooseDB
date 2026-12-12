@@ -114,6 +114,18 @@ enum Output {
 }
 
 impl Inputs {
+    /// A join cannot drain these inboxes while its producers are running.
+    /// Keep the inputs pullable so that building the hash table does not
+    /// compete with a full probe inbox. Unary pipelines are chosen separately.
+    fn blocks_short_push(&self, plan: &PhysicalPlan) -> bool {
+        if self.data.len() < 2 {
+            return false;
+        }
+        let mut join = false;
+        plan.visit(&mut |node| join |= matches!(node, PhysicalPlan::HashJoin { .. }));
+        join
+    }
+
     fn prepare(
         &self,
         plan: &mut PhysicalPlan,
@@ -768,12 +780,16 @@ impl StageDag {
             }
             if auto && read_only {
                 let mut uses = vec![0usize; graph.stages.len()];
-                for &source in inputs
-                    .data
-                    .iter()
-                    .chain(graph.stages.iter().flat_map(|s| &s.inputs.data))
+                for (consumer, plan) in std::iter::once((&inputs, &root))
+                    .chain(graph.stages.iter().map(|s| (&s.inputs, &s.plan)))
                 {
-                    uses[source] += 1;
+                    let blocked = consumer.blocks_short_push(plan);
+                    for &source in &consumer.data {
+                        uses[source] += 1;
+                        if blocked {
+                            available[source] = false;
+                        }
+                    }
                 }
                 for (i, stage) in graph.stages.iter().enumerate() {
                     if available[i]
@@ -1401,6 +1417,40 @@ mod tests {
             promote_from: None,
             on_decline: None,
         }
+    }
+
+    #[test]
+    fn only_multi_input_joins_block_short_push_under_a_projection() {
+        let source = |exchange_id| PhysicalPlan::ExchangeSource {
+            has_filter_or_reduction: false,
+            estimated_base_rows: None,
+            exchange_id,
+            schema: Default::default(),
+        };
+        let plan = PhysicalPlan::Project {
+            exprs: vec![],
+            schema: Default::default(),
+            input: Box::new(PhysicalPlan::HashJoin {
+                build_side: crate::planner::BuildSide::Right,
+                left: Box::new(source(1)),
+                right: Box::new(source(2)),
+                join_type: goose_ir::JoinType::Inner,
+                on: vec![],
+                null_equals_null: vec![],
+                filter: None,
+                schema: Default::default(),
+                output_projection: None,
+            }),
+        };
+        let mut inputs = Inputs::default();
+        inputs.data.push(0);
+        assert!(!inputs.blocks_short_push(&plan));
+        inputs.data.push(1);
+        assert!(inputs.blocks_short_push(&plan));
+        assert!(!inputs.blocks_short_push(&PhysicalPlan::Union {
+            inputs: vec![source(1), source(2)],
+            schema: Default::default(),
+        }));
     }
 
     #[test]

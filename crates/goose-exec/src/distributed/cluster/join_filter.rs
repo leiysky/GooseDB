@@ -556,11 +556,19 @@ fn pass_rate(set: &goose_ir::ScanKeySet, target_ndv: Option<u64>) -> (f64, bool)
     let p = ones as f64 / bits as f64;
     let false_positive = p.powi(3);
     let Some(ndv) = target_ndv.filter(|&n| n > 0) else {
-        return (false_positive, true);
+        // Without target statistics, keep the conservative density bound.
+        return (false_positive, p <= 0.75);
     };
     // Expected fill after n distinct inserts is 1 - exp(-k n / m); invert it.
     let keys = -(bits as f64 / BLOOM_PROBES) * (1.0 - p).max(1e-9).ln();
     let ndv = ndv as f64;
+    if p > 0.75 {
+        // A dense filter is worth probing only if the domain is selective.
+        // True members always pass. Only non-members pay the false-positive rate.
+        let hit = (keys / ndv).min(1.0);
+        let pass = hit + (1.0 - hit) * false_positive;
+        return (pass, pass <= 0.75);
+    }
     (
         (keys / ndv).min(1.0).max(false_positive),
         keys < USELESS_BLOOM_KEY_FRACTION * ndv,
@@ -1192,6 +1200,34 @@ mod tests {
             assert!(bits.might_contain_hash(goose_ir::hash::hash_u64(key as u64)));
         }
         assert!(!bits.might_contain_hash(goose_ir::hash::hash_u64(1)));
+    }
+
+    #[test]
+    fn dense_bloom_needs_selective_target_and_never_loses_members() {
+        let mut range = KeyRange {
+            words: vec![0; 1024],
+            ..Default::default()
+        };
+        let key = |i: i64| i.wrapping_mul(7919);
+        for i in 0..40000 {
+            range.insert(key(i), None);
+        }
+        let set = range
+            .clone()
+            .into_scan_set(0)
+            .expect("moderately dense Bloom");
+        assert!(set.is_bloom);
+        assert!(!pass_rate(&set, None).1);
+        assert!(!pass_rate(&set, Some(45000)).1);
+        assert!(pass_rate(&set, Some(1_000_000)).1);
+        let bloom = goose_vector::BloomFilter::from_blocks(set.words);
+        assert!(
+            (0..40000).all(|i| bloom.might_contain_hash(goose_ir::hash::hash_u64(key(i) as u64)))
+        );
+        for i in 40000..100000 {
+            range.insert(key(i), None);
+        }
+        assert!(range.into_scan_set(0).is_none());
     }
 
     #[test]

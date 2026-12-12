@@ -447,6 +447,19 @@ fn redistribute_inbox_buckets(
     Ok(())
 }
 
+// A mixed consumer can read adjacent ranges from packed objects without
+// moving TCP data only if every hash input supports replay by bucket.
+fn prefer_stored_ranges<'a>(inputs: impl IntoIterator<Item = &'a CompletedExchange>) -> bool {
+    let mut stored = false;
+    for input in inputs {
+        if !input.replayable {
+            return false;
+        }
+        stored |= input.object_store;
+    }
+    stored
+}
+
 fn try_plan_bucket_coalescing(
     source_eids: &[u64],
     env: &TcpExecEnv<'_>,
@@ -454,7 +467,7 @@ fn try_plan_bucket_coalescing(
     let mut hash_eids = Vec::new();
     let mut bcast_eids = Vec::new();
     let mut num_buckets: Option<u16> = None;
-    {
+    let prefer_contiguous = {
         let guard = env.stages.completed_exchanges.lock();
         for &eid in source_eids {
             let Some(ce) = guard.get(&eid) else {
@@ -473,7 +486,8 @@ fn try_plan_bucket_coalescing(
                 return Ok(None);
             }
         }
-    }
+        prefer_stored_ranges(hash_eids.iter().map(|eid| &guard[eid]))
+    };
     let Some(m_u16) = num_buckets else {
         return Ok(None);
     };
@@ -524,12 +538,12 @@ fn try_plan_bucket_coalescing(
     let w_eff = total_work
         .div_ceil(u128::from(byte_target))
         .clamp(1, env.worker_addrs.len() as u128) as usize;
-    if env.shuffle_spec.is_none() && w_eff == env.worker_addrs.len() {
+    if !prefer_contiguous && w_eff == env.worker_addrs.len() {
         return Ok(None);
     }
 
     let (buckets_for_worker, new_owners) =
-        assign_buckets_to_workers(&bucket_work, w_eff, env.shuffle_spec.is_some());
+        assign_buckets_to_workers(&bucket_work, w_eff, prefer_contiguous);
     if w_eff < env.worker_addrs.len() {
         let mut counters = env.stages.aqe.lock();
         counters.bucket_coalesces += 1;
@@ -1029,6 +1043,7 @@ mod tests {
     ) -> CompletedExchange {
         CompletedExchange {
             retain_next: false,
+            object_store: false,
             replayable: false,
             committed: Vec::new(),
             is_single,
@@ -1626,6 +1641,22 @@ mod tests {
     }
 
     #[test]
+    fn mixed_ranges_require_a_stored_input_and_no_pushed_inbox() {
+        let mut tcp = stub_exchange(false, false, 100, 800);
+        tcp.replayable = true;
+        let mut stored = stub_exchange(false, false, 100, 800);
+        stored.replayable = true;
+        stored.object_store = true;
+        assert!(!prefer_stored_ranges([&tcp]));
+        assert!(prefer_stored_ranges([&stored]));
+        assert!(prefer_stored_ranges([&tcp, &stored]));
+        assert!(prefer_stored_ranges([&stored, &tcp]));
+        tcp.replayable = false;
+        assert!(!prefer_stored_ranges([&stored, &tcp]));
+        assert!(!prefer_stored_ranges([&tcp, &stored]));
+    }
+
+    #[test]
     fn assign_buckets_preserves_contiguous_blocks_for_uniform_object_store_and_uses_lpt_on_skew() {
         // Uniform-ish 16 buckets across 4 workers -> contiguous [0..4], [4..8], [8..12], [12..16].
         let uniform = vec![
@@ -1673,6 +1704,7 @@ mod tests {
             .collect();
         CompletedExchange {
             retain_next: false,
+            object_store: false,
             replayable: true,
             committed,
             is_single: false,
