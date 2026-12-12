@@ -205,15 +205,15 @@ macro_rules! scalar_entry {
             },
         }
     };
-    (string $func:ident, $args:expr, $arity:tt, $fallible:expr) => {
+    (string $func:ident, $args:expr, $arity:tt, $fallible:expr $(, $range:ident)?) => {
         scalar_entry!($func, $args, $arity, $fallible, |args, active, out, len| {
             string::eval_generic_string_func(ScalarFunc::$func, args, active, out, len)
-        })
+        } $(, $range)?)
     };
-    (regex $func:ident, $args:expr, $arity:tt) => {
+    (regex $func:ident, $args:expr, $arity:tt $(, $range:ident)?) => {
         scalar_entry!($func, $args, $arity, true, |args, active, out, len| {
             regex::eval_regex(ScalarFunc::$func, args, active, out, len)
-        })
+        } $(, $range)?)
     };
     (numeric $func:ident, $args:expr, $arity:tt, $fallible:expr) => {
         scalar_entry!($func, $args, $arity, $fallible, |args, active, out, len| {
@@ -606,7 +606,7 @@ impl FuncRegistry {
             scalar_entry!(string Rtrim, Coerce(&[Text]), (1, Some(2)), false),
             scalar_entry!(string Replace, Coerce(&[Text]), (3, Some(3)), true),
             scalar_entry!(string SplitPart, Coerce(&[Text,Text,BigInt]), (3, Some(3)), false),
-            scalar_entry!(string StartsWith, Coerce(&[Text]), (2, Some(2)), false),
+            scalar_entry!(string StartsWith, Coerce(&[Text]), (2, Some(2)), false, range),
             scalar_entry!(string EndsWith, Coerce(&[Text]), (2, Some(2)), false),
             scalar_entry!(string Contains, Coerce(&[Text]), (2, Some(2)), false),
             scalar_entry!(string Strpos, Coerce(&[Text]), (2, Some(2)), false),
@@ -617,7 +617,7 @@ impl FuncRegistry {
             scalar_entry!(string Reverse, Coerce(&[Text]), (1, Some(1)), false),
             scalar_entry!(string Repeat, Coerce(&[Text,BigInt,Text]), (2, Some(2)), true),
             scalar_entry!(string ConcatWs, Coerce(&[Text]), (1, None), true),
-            scalar_entry!(regex RegexpMatches, Coerce(&[Text]), (2, Some(3))),
+            scalar_entry!(regex RegexpMatches, Coerce(&[Text]), (2, Some(3)), range),
             scalar_entry!(regex RegexpExtract, Coerce(&[Text,Text,BigInt,Text]), (2, Some(4))),
             scalar_entry!(regex RegexpReplace, Coerce(&[Text]), (3, Some(4))),
             scalar_entry!(numeric Floor, Numeric, (1, Some(1)), true),
@@ -641,7 +641,7 @@ impl FuncRegistry {
             scalar_entry!(string Substring, Coerce(&[NullableText,NullableBigInt]), (2, Some(3)), false),
             scalar_entry!(string Concat, Any, (0, None), true),
             scalar_entry!(string ConcatStrict, StringConcat, (2, Some(2)), true),
-            scalar_entry!(string Like, Coerce(&[NullableText]), (2, Some(3)), true),
+            scalar_entry!(string Like, Coerce(&[NullableText]), (2, Some(3)), true, range),
             scalar_entry!(NullIf, NullIf, (2, Some(2)), true, eval_nullif),
             scalar_entry!(
                 ParseJson,
