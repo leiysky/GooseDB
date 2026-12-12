@@ -198,8 +198,19 @@ jobs:
         if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: ${{ needs.changes.outputs.code == 'true' }}
-      - run: cargo x test
+      - name: Unit tests
+        id: unit
         if: ${{ needs.changes.outputs.code == 'true' }}
+        run: cargo x test --layer unit
+      - name: Behavior tests
+        if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
+        run: cargo x test --layer behavior
+      - name: Integration tests
+        if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
+        run: cargo x test --layer integration
+      - name: Documentation tests
+        if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
+        run: cargo test --workspace --doc
 
   allocator-arm64:
     needs: changes
