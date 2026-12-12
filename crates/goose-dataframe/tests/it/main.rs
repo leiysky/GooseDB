@@ -13,13 +13,10 @@
 // limitations under the License.
 
 mod arrow_c_ffi;
-mod comparison_semantics;
 mod cooperative_scan;
 mod distributed_exchange;
-mod dynamic_pivot;
 mod external_spill;
 mod format_spi;
-mod optimizer_plans;
 #[path = "../../../goose-test-utils/src/sql_fixture.rs"]
 pub mod sql_fixture;
 #[path = "../../../goose-test-utils/src/test_dir.rs"]

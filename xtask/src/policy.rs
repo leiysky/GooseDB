@@ -15,24 +15,7 @@
 use std::collections::BTreeSet;
 use std::process::Command;
 
-use serde::Deserialize;
-
-#[derive(Deserialize)]
-struct Metadata {
-    packages: Vec<Package>,
-}
-
-#[derive(Deserialize)]
-struct Package {
-    name: String,
-    dependencies: Vec<Dependency>,
-}
-
-#[derive(Deserialize)]
-struct Dependency {
-    name: String,
-    kind: Option<String>,
-}
+use crate::workspace::Package;
 
 const IO_ONLY: [&str; 11] = [
     "apache-avro",
@@ -217,20 +200,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
 }
 
 pub fn check() -> Result<(), String> {
-    let output = Command::new("cargo")
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--all-features",
-            "--no-deps",
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
-    }
-    let metadata: Metadata = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+    let metadata = crate::workspace::metadata()?;
     for pkg in &metadata.packages {
         dependencies(pkg)?;
     }

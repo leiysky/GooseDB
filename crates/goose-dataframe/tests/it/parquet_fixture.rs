@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "../common/rows.rs"]
+mod rows;
+
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,7 +31,9 @@ use goose_ir::VariantBuilder;
 use goose_ir::VariantValue;
 use goose_ir::variant::parse_json_into;
 use goose_vector::RowVector;
-use goose_vector::Vector;
+pub use rows::batch_from_columns;
+pub use rows::collect_rows;
+pub use rows::rows_from_columns;
 
 pub fn write_parquet_file(
     path: &Path,
@@ -39,36 +44,10 @@ pub fn write_parquet_file(
     goose_io::write_parquet_file(path, schema, batches, row_group_size).unwrap();
 }
 
-pub fn batch_from_columns(schema: &Schema, cols: &[&[ScalarValue]], rows: usize) -> RowVector {
-    assert_eq!(schema.fields.len(), cols.len());
-    let vectors = schema
-        .fields()
-        .iter()
-        .zip(cols)
-        .map(|(field, values)| Arc::new(Vector::from_scalars(&field.data_type, values).unwrap()))
-        .collect();
-    RowVector::new_with_rows(Arc::new(schema.clone()), vectors, rows).unwrap()
-}
-
-pub fn rows_from_columns(schema: &Schema, cols: &[&[ScalarValue]]) -> RowVector {
-    batch_from_columns(schema, cols, cols.first().map_or(0, |col| col.len()))
-}
-
 pub fn make_batch(schema: &Schema, cols: impl AsRef<[Vec<ScalarValue>]>) -> RowVector {
     let cols = cols.as_ref();
     let cols: Vec<_> = cols.iter().map(Vec::as_slice).collect();
     rows_from_columns(schema, &cols)
-}
-
-pub fn collect_rows(batches: &[RowVector]) -> Vec<Vec<ScalarValue>> {
-    let mut rows = Vec::new();
-    for b in batches {
-        let c = b.compact();
-        for r in 0..c.num_rows {
-            rows.push(c.get_row(r));
-        }
-    }
-    rows
 }
 
 pub fn canonical_row_key(row: &[ScalarValue]) -> String {

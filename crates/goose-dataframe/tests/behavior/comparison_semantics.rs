@@ -16,7 +16,7 @@ use goose_dataframe::SessionContext;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 
-use crate::parquet_fixture::collect_rows;
+use crate::rows::collect_rows;
 use crate::sql_fixture::SqlFixture;
 
 fn assert_scalar(sql: &str, expected: ScalarValue) {
