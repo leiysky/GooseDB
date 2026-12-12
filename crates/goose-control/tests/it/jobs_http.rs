@@ -419,6 +419,7 @@ async fn result_formats_and_workspace_bound_retries() {
     let base = http_server.url();
     for (body, key) in [
         (json!({"stage_execution_mod":"auto"}), "stage_execution_mod"),
+        (json!({"max_rows":10}), "max_rows"),
         (
             json!({"limits":{"memory_limit_bytes":123}}),
             "memory_limit_bytes",

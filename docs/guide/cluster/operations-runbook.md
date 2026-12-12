@@ -92,7 +92,7 @@ Draining stops new split/stage assignments immediately, waits for active fragmen
 jq -Rc 'fromjson? | select(.event != null)' coordinator.stderr > coordinator.jsonl
 ```
 
-Use `0` or `1` for the coordinator switches `GOOSE_AQE_DISABLE`, `GOOSE_AQE_SWAP_BUILD`, `GOOSE_SHUFFLE_PROFILE` and `GOOSE_PROFILE_TASK_DETAILS`. For object-store shuffle, supply a nonempty `--shuffle-uri` or a remote warehouse. Remove `GOOSE_SHUFFLE_INBOX_LIMIT` from worker environments. The worker sizes this pool automatically.
+Use `0` or `1` for the coordinator switches `GOOSE_AQE_DISABLE`, `GOOSE_AQE_SWAP_BUILD`, `GOOSE_SHUFFLE_PROFILE` and `GOOSE_PROFILE_TASK_DETAILS`. Task details require shuffle profiling. For object-store shuffle, supply a nonempty `--shuffle-uri` or a remote warehouse. Remove `GOOSE_SHUFFLE_INBOX_LIMIT` from worker environments. The worker sizes this pool automatically.
 
 At startup, check `slot_capacity`, the worker and shuffle pools, the per-stage budget, the descriptor limits and the free space on the scratch filesystem. The startup event reports `scratch_configured` without disclosing the path. A `null` budget indicates an unbounded or inapplicable limit.
 

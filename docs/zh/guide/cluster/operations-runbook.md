@@ -97,7 +97,7 @@ curl -X POST http://goose-coordinator:8080/api/v1/admin/workers/goose-worker-abc
 jq -Rc 'fromjson? | select(.event != null)' coordinator.stderr > coordinator.jsonl
 ```
 
-Coordinator 的 `GOOSE_AQE_DISABLE`、`GOOSE_AQE_SWAP_BUILD`、`GOOSE_SHUFFLE_PROFILE` 和 `GOOSE_PROFILE_TASK_DETAILS` 只接受 `0` 或 `1`。对象存储 Shuffle 需要非空的 `--shuffle-uri` 或远程仓库。Worker 自动计算收件箱容量，请移除不支持的 `GOOSE_SHUFFLE_INBOX_LIMIT`。
+Coordinator 的 `GOOSE_AQE_DISABLE`、`GOOSE_AQE_SWAP_BUILD`、`GOOSE_SHUFFLE_PROFILE` 和 `GOOSE_PROFILE_TASK_DETAILS` 只接受 `0` 或 `1`。记录任务明细时必须启用 Shuffle 统计。对象存储 Shuffle 需要非空的 `--shuffle-uri` 或远程仓库。Worker 自动计算收件箱容量，请移除不支持的 `GOOSE_SHUFFLE_INBOX_LIMIT`。
 
 启动事件包括 `slot_capacity`、Worker 共享池、Shuffle 收件箱、单阶段预算、文件描述符上限与临时盘可用空间。`scratch_configured` 只表示是否配置了临时目录，不输出路径。预算为 `null` 表示无上限或不适用。
 

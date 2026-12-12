@@ -157,6 +157,13 @@ pub(crate) fn resolve_serve_config(
             exn::bail!(CliError::invalid_arg(format!("{key} must be 0 or 1")));
         }
     }
+    if host.env_var("GOOSE_PROFILE_TASK_DETAILS").as_deref() == Some("1")
+        && host.env_var("GOOSE_SHUFFLE_PROFILE").as_deref() == Some("0")
+    {
+        exn::bail!(CliError::invalid_arg(
+            "GOOSE_PROFILE_TASK_DETAILS=1 requires shuffle profiling. Remove GOOSE_SHUFFLE_PROFILE=0.",
+        ));
+    }
     let allow_local_paths = config::resolve_allow_local_paths(
         args.allow_local_paths,
         file.server.allow_local_paths.unwrap_or(false),

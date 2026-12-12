@@ -488,6 +488,14 @@ fn coordinator_validates_execution_switches_and_shuffle_root() {
         let _scope = host.enter();
         assert!(resolve(&[]).err().unwrap().message.contains(key));
     }
+    for (profile, details, valid) in [("0", "1", false), ("1", "1", true), ("0", "0", true)] {
+        let host = goose_ir::GlobalContext::isolated()
+            .env("GOOSE_SHUFFLE_PROFILE", profile)
+            .env("GOOSE_PROFILE_TASK_DETAILS", details)
+            .build();
+        let _scope = host.enter();
+        assert_eq!(resolve(&[]).is_ok(), valid);
+    }
 }
 
 #[test]
