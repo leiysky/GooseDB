@@ -67,6 +67,11 @@ pub fn run_slt_str(
                     i += 1;
                 }
                 let sql = lines[begin..i].join("\n");
+                if sql.trim().is_empty() {
+                    exn::bail!(TestUtilError::internal(format!(
+                        "{label}:{start_line}: missing SQL for {directive}"
+                    )));
+                }
                 if directive == "query_oracle" {
                     crate::fixtures::compare_with_oracle(ctx, &[ctx], &sql).map_err(|err| {
                         err.raise(TestUtilError::internal(format!(
@@ -113,6 +118,13 @@ pub fn run_slt_str(
             | "plan_physical" | "plan_analyzed" => {
                 let types_str = parts.get(1).copied().unwrap_or("");
                 let sort_mode = parts.get(2).copied().unwrap_or("nosort");
+                if directive == "query"
+                    && (parts.len() > 3 || !matches!(sort_mode, "nosort" | "rowsort"))
+                {
+                    exn::bail!(TestUtilError::internal(format!(
+                        "{label}:{start_line}: invalid query sort mode in '{line}'"
+                    )));
+                }
                 let mut sql_lines = Vec::new();
                 while i < lines.len() && lines[i].trim() != "----" {
                     sql_lines.push(lines[i]);
@@ -136,6 +148,11 @@ pub fn run_slt_str(
                     e.raise(TestUtilError::invalid_sql(msg))
                 })?;
                 if !matches!(directive, "query" | "query_schema") {
+                    if expected_lines.is_empty() {
+                        exn::bail!(TestUtilError::internal(format!(
+                            "{label}:{start_line}: missing expectations for {directive}"
+                        )));
+                    }
                     let actual_text = match directive {
                         "plan_analyzed" => df
                             .explain_analyze()
@@ -199,6 +216,13 @@ pub fn run_slt_str(
                     }
                     continue;
                 }
+                if types_str.len() != schema.fields.len() {
+                    exn::bail!(TestUtilError::type_mismatch(format!(
+                        "{label}:{start_line}: query declares {} columns but returns {} for {sql}",
+                        types_str.len(),
+                        schema.fields.len()
+                    )));
+                }
                 for (index, kind) in types_str.bytes().enumerate() {
                     let expected = match kind {
                         b'B' => "Binary",
@@ -225,16 +249,23 @@ pub fn run_slt_str(
                 let combined =
                     RowVector::concat(schema, &batches).map_err(TestUtilError::from_vector)?;
 
-                let mut actual_lines: Vec<String> = Vec::with_capacity(combined.num_rows);
+                let mut actual_rows = Vec::with_capacity(combined.num_rows);
                 for r in 0..combined.num_rows {
                     let row = combined.get_row(r);
-                    actual_lines.push(format_slt_row(&row, types_str));
+                    actual_rows.push(format_slt_row(&row, types_str));
                 }
                 if sort_mode == "rowsort" {
-                    actual_lines.sort();
+                    actual_rows.sort_by_cached_key(|row| row.join(" "));
                     expected_lines.sort();
                 }
-                if !rows_match(&actual_lines, &expected_lines, types_str) {
+                if actual_rows.len() != expected_lines.len()
+                    || !actual_rows
+                        .iter()
+                        .zip(&expected_lines)
+                        .all(|(row, expected)| row_matches(row, expected, types_str))
+                {
+                    let actual_lines: Vec<_> =
+                        actual_rows.iter().map(|row| row.join(" ")).collect();
                     return Err(TestUtilError::internal(format!(
                         "{label}:{start_line}: query mismatch:\nSQL: {sql}\nExpected ({}):\n{}\nActual ({}):\n{}",
                         expected_lines.len(),
@@ -314,7 +345,7 @@ fn exec_slt_statement(ctx: &mut SessionContext, sql: &str) -> exn::Result<(), Te
     }
 }
 
-fn format_slt_row(row: &[ScalarValue], types_str: &str) -> String {
+fn format_slt_row(row: &[ScalarValue], types_str: &str) -> Vec<String> {
     row.iter()
         .enumerate()
         .map(|(idx, sv)| {
@@ -329,43 +360,76 @@ fn format_slt_row(row: &[ScalarValue], types_str: &str) -> String {
                 }
             }
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect()
 }
 
-fn rows_match(actual: &[String], expected: &[String], types_str: &str) -> bool {
-    if actual.len() != expected.len() {
-        return false;
-    }
-    for (a_line, e_line) in actual.iter().zip(expected.iter()) {
-        if a_line == e_line {
-            continue;
+// Keep the actual column boundaries. A text field can contain spaces and numeric-looking
+// words, so splitting the whole line could apply the next column's tolerance to text.
+fn row_matches(actual: &[String], mut expected: &str, types: &str) -> bool {
+    for (index, value) in actual.iter().enumerate() {
+        if index != 0 {
+            let Some(rest) = expected.strip_prefix(' ') else {
+                return false;
+            };
+            expected = rest;
         }
-        let a_toks: Vec<&str> = a_line.split_whitespace().collect();
-        let e_toks: Vec<&str> = e_line.split_whitespace().collect();
-        if a_toks.len() != e_toks.len() {
+        if types.as_bytes()[index] == b'R' {
+            let token = expected.split(' ').next().unwrap_or_default();
+            if token != value {
+                let (Ok(a), Ok(e)) = (value.parse::<f64>(), token.parse::<f64>()) else {
+                    return false;
+                };
+                if !a.is_finite() || !e.is_finite() || (a - e).abs() > 1e-3 * e.abs().max(1.0) {
+                    return false;
+                }
+            }
+            expected = &expected[token.len()..];
+        } else if let Some(rest) = expected.strip_prefix(value) {
+            expected = rest;
+        } else {
             return false;
         }
-        for (idx, (at, et)) in a_toks.iter().zip(e_toks.iter()).enumerate() {
-            if at == et {
-                continue;
-            }
-            let tc = types_str.as_bytes().get(idx).copied().unwrap_or(b'T');
-            if tc == b'R'
-                && let (Ok(af), Ok(ef)) = (at.parse::<f64>(), et.parse::<f64>())
-                && (af - ef).abs() <= 1e-3 * ef.abs().max(1.0)
-            {
-                continue;
-            }
-            return false;
-        }
     }
-    true
+    expected.is_empty()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_real_columns_allow_numeric_tolerance() {
+        let row = ["value 1.0001".to_owned(), "2.0001".to_owned()];
+        assert!(row_matches(&row, "value 1.0001 2", "TR"));
+        assert!(!row_matches(&row, "value 1.0001 2", "TT"));
+        assert!(!row_matches(&row, "value 1.0 2.0001", "TR"));
+        assert!(!row_matches(&row, "value  1.0001 2", "TR"));
+        assert!(!row_matches(&row, "value 1.0001 2 more", "TR"));
+    }
+
+    #[test]
+    fn nonfinite_reals_require_an_exact_match() {
+        assert!(!row_matches(&["1".into()], "inf", "R"));
+        assert!(!row_matches(&["-inf".into()], "inf", "R"));
+        assert!(row_matches(&["inf".into()], "inf", "R"));
+    }
+
+    #[test]
+    fn malformed_expectations_cannot_pass_on_empty_results() {
+        let mut ctx = SessionContext::new();
+        for (input, reason) in [
+            ("statement error\n", "missing SQL"),
+            ("plan_optimized\nSELECT 1\n----", "missing expectations"),
+            (
+                "query I sorted\nSELECT 1 WHERE false\n----",
+                "invalid query sort mode",
+            ),
+            ("query II\nSELECT 1 WHERE false\n----", "declares 2 columns"),
+        ] {
+            let err = run_slt_str(&mut ctx, input, "case").unwrap_err();
+            assert!(err.message.contains(reason), "{err}");
+        }
+    }
 
     #[test]
     fn statement_error_patterns_accept_codes_aliases_and_substrings() {

@@ -106,6 +106,7 @@ rand = { version = "0.10", default-features = false }
 rand_pcg = "0.10"
 s1 = { workspace = true }
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 tpchgen = "4"
 tpchgen-arrow = "4"
 

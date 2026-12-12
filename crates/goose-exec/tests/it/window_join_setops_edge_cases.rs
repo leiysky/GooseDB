@@ -1521,26 +1521,59 @@ fn cross_join_pairs_every_row_including_nulls() {
     assert_rows(&plan, &catalog, &case.expected(JoinType::Cross));
 }
 
-/// Duplicate-heavy keys with specials on both sides. The bounded pool forces the
-/// build side to spill; every join type must match the unbounded result.
 #[test]
 fn spilled_joins_agree_with_the_reference_on_duplicate_and_special_keys() {
-    const ROWS: usize = 60_000;
-    let mut rng = Lcg(17);
-    let key = |rng: &mut Lcg| -> Option<f64> {
-        match rng.below(40) {
+    // Keep both inputs large enough to spill. A small, fixed set of special keys exercises
+    // NaN, signed zero and NULL without multiplying the output of every matrix entry.
+    check_spilled_joins(
+        |n, rng| match n % 997 {
             0 => None,
             1 => Some(f64::NAN),
             2 => Some(-0.0),
             3 => Some(0.0),
-            _ => Some((rng.below(6_000) as f64) * 0.5),
-        }
-    };
+            _ => Some((rng.below(6_000) + 1) as f64 * 0.5),
+        },
+        &[
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+        ],
+        &[Mode::Serial, Mode::Parallel, Mode::Tight(768 << 10)],
+    );
+}
+
+#[test]
+fn spilled_full_join_handles_many_to_many_hot_keys_with_and_without_a_residual() {
+    // Concentrate 5% of each input on zero and 2.5% on NaN. A full join also checks
+    // that both sides keep their unmatched rows after the large duplicate runs.
+    check_spilled_joins(
+        |_, rng| match rng.below(40) {
+            0 => None,
+            1 => Some(f64::NAN),
+            2 => Some(-0.0),
+            3 => Some(0.0),
+            _ => Some(rng.below(6_000) as f64 * 0.5),
+        },
+        &[JoinType::Full],
+        &[Mode::Tight(768 << 10)],
+    );
+}
+
+fn check_spilled_joins(
+    key: impl Fn(usize, &mut Lcg) -> Option<f64>,
+    join_types: &[JoinType],
+    modes: &[Mode],
+) {
+    const ROWS: usize = 60_000;
+    let mut rng = Lcg(17);
     let left: Vec<Row> = (0..ROWS)
-        .map(|n| vec![key(&mut rng).map_or(nf(), f), i(n as i64 % 1_000)])
+        .map(|n| vec![key(n, &mut rng).map_or(nf(), f), i(n as i64 % 1_000)])
         .collect();
     let right: Vec<Row> = (0..ROWS)
-        .map(|n| vec![key(&mut rng).map_or(nf(), f), i((n as i64 * 7) % 1_000)])
+        .map(|n| vec![key(n, &mut rng).map_or(nf(), f), i((n as i64 * 7) % 1_000)])
         .collect();
     let catalog = join_tables(&left, &right, 4_096);
     let (ls, rs) = join_schemas();
@@ -1552,21 +1585,8 @@ fn spilled_joins_agree_with_the_reference_on_duplicate_and_special_keys() {
             index.entry(render(&r[0])).or_default().push(n);
         }
     }
-    let summary_schema = Schema::new(vec![
-        Field::new("rows", DataType::Int64, false),
-        Field::new("lv", DataType::Int64, true),
-        Field::new("rw", DataType::Int64, true),
-    ]);
-    let mut spilled = 0;
     for residual in [false, true] {
-        for join_type in [
-            JoinType::Inner,
-            JoinType::Left,
-            JoinType::Right,
-            JoinType::Full,
-            JoinType::LeftSemi,
-            JoinType::LeftAnti,
-        ] {
+        for &join_type in join_types {
             let left_only = matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti);
             let (mut rows, mut lv, mut rw, mut rw_rows) = (0i64, 0i64, 0i64, 0i64);
             let mut right_hit = vec![false; right.len()];
@@ -1616,51 +1636,46 @@ fn spilled_joins_agree_with_the_reference_on_duplicate_and_special_keys() {
                 }
             }
             let join = join_plan(&ls, &rs, join_type, false, residual);
+            let mut fields = vec![
+                Field::new("rows", DataType::Int64, false),
+                Field::new("lv", DataType::Int64, true),
+            ];
+            let mut aggr_exprs = vec![
+                goose_ir::count_star().alias("rows"),
+                goose_ir::sum(c(&ls, "lv")).alias("lv"),
+            ];
+            let mut expected = vec![i(rows), if rows == 0 { ni() } else { i(lv) }];
+            if !left_only {
+                fields.push(Field::new("rw", DataType::Int64, true));
+                aggr_exprs.push(goose_ir::sum(c(&rs, "rw")).alias("rw"));
+                expected.push(if rw_rows == 0 { ni() } else { i(rw) });
+            }
             let plan = LogicalPlan::Aggregate {
                 default_groups: vec![],
                 input: Box::new(join),
                 group_exprs: vec![],
-                aggr_exprs: if left_only {
-                    vec![
-                        goose_ir::count_star().alias("rows"),
-                        goose_ir::sum(c(&ls, "lv")).alias("lv"),
-                        goose_ir::count_star().alias("rw"),
-                    ]
-                } else {
-                    vec![
-                        goose_ir::count_star().alias("rows"),
-                        goose_ir::sum(c(&ls, "lv")).alias("lv"),
-                        goose_ir::sum(c(&rs, "rw")).alias("rw"),
-                    ]
-                },
-                schema: summary_schema.clone(),
+                aggr_exprs,
+                schema: Schema::new(fields),
             };
-            let expected = vec![vec![
-                i(rows),
-                if rows == 0 { ni() } else { i(lv) },
-                if left_only {
-                    i(rows)
-                } else if rw_rows == 0 {
-                    ni()
-                } else {
-                    i(rw)
-                },
-            ]];
-            for mode in [Mode::Serial, Mode::Parallel, Mode::Tight(768 << 10)] {
+            for &mode in modes {
                 let outcome = execute(&plan, &catalog, mode);
-                let got = outcome
-                    .rows
-                    .unwrap_or_else(|e| panic!("{join_type:?} {mode:?} failed: {e:?}"));
+                let got = outcome.rows.unwrap_or_else(|e| {
+                    panic!("{join_type:?} residual={residual} {mode:?} failed: {e:?}")
+                });
                 assert_eq!(
-                    multiset(&got),
-                    multiset(&expected),
+                    got,
+                    std::slice::from_ref(&expected),
                     "{join_type:?} residual={residual} {mode:?}"
                 );
-                spilled += outcome.spilled;
+                if matches!(mode, Mode::Tight(_)) {
+                    assert!(
+                        outcome.spilled > 0,
+                        "{join_type:?} residual={residual} never spilled"
+                    );
+                }
             }
         }
     }
-    assert!(spilled > 0, "the bounded pool must force a join to spill");
 }
 
 // ---------------------------------------------------------------------------

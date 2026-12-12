@@ -1,5 +1,5 @@
 ---
-source: crates/goose-dataframe/tests/it/optimizer_plans.rs
+source: crates/goose-dataframe/tests/behavior/optimizer_plans.rs
 ---
 == Optimized Logical Plan ==
 Sort: [total DESC NULLS LAST]

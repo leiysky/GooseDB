@@ -13,7 +13,9 @@
 // limitations under the License.
 
 mod policy;
+mod workspace;
 
+use std::collections::BTreeSet;
 use std::env;
 use std::process::Command;
 use std::process::ExitCode;
@@ -68,6 +70,61 @@ fn lint(fix: bool) -> Result<(), String> {
     policy::check()
 }
 
+// Cargo calls every external harness a test target. The it suites and the
+// standalone storage, protocol and execution matrices exercise integration.
+fn external_test_layer(name: &str) -> &'static str {
+    match name {
+        "it"
+        | "asof_join"
+        | "bench_suite_tests"
+        | "distributed_parity_tests"
+        | "goose_db_corrupt_adversarial"
+        | "goose_scan_ceiling"
+        | "o2_pruning_matrix"
+        | "opendal_client"
+        | "optimization_toggle_differential"
+        | "optimizer_and_cte_tests"
+        | "scale_longtail_invariants"
+        | "sql_differential_correctness" => "integration",
+        _ => "behavior",
+    }
+}
+
+fn test_layer(layer: &str, args: &[&str]) -> Result<(), String> {
+    let mut cmd = vec!["test", "--workspace"];
+    match layer {
+        "unit" => cmd.extend(["--lib", "--bins"]),
+        "behavior" | "integration" => {}
+        _ => {
+            return Err(format!(
+                "Unknown test layer {layer:?}. Expected unit, behavior or integration."
+            ));
+        }
+    }
+    let workspace = workspace::metadata()?;
+    let mut targets = BTreeSet::new();
+    for target in workspace.packages.iter().flat_map(|pkg| &pkg.targets) {
+        if !target.test {
+            continue;
+        }
+        match target.kind.first().map(String::as_str) {
+            Some("example") if layer == "unit" => {
+                targets.insert(["--example", target.name.as_str()]);
+            }
+            Some("test") if external_test_layer(&target.name) == layer => {
+                targets.insert(["--test", target.name.as_str()]);
+            }
+            _ => {}
+        }
+    }
+    if layer != "unit" && targets.is_empty() {
+        return Err(format!("No {layer} test targets found"));
+    }
+    cmd.extend(targets.into_iter().flatten());
+    cmd.extend_from_slice(args);
+    run("cargo", &cmd)
+}
+
 fn execute() -> Result<(), String> {
     env::set_current_dir(env!("CARGO_WORKSPACE_DIR")).map_err(|e| e.to_string())?;
     let args: Vec<String> = env::args().skip(1).collect();
@@ -78,6 +135,8 @@ fn execute() -> Result<(), String> {
             cmd.extend_from_slice(rest);
             run("cargo", &cmd)
         }
+        ["test", "--layer"] => Err(USAGE.into()),
+        ["test", "--layer", layer, rest @ ..] => test_layer(layer, rest),
         ["test", rest @ ..] => {
             let mut cmd = vec!["test", "--workspace"];
             cmd.extend_from_slice(rest);
@@ -120,7 +179,7 @@ fn execute() -> Result<(), String> {
     }
 }
 
-const USAGE: &str = "Usage: cargo x check [args...] | test [args...] | lint [--fix] | policy | bench [args...] | tpchgen [args...]";
+const USAGE: &str = "Usage: cargo x check [args...] | test [--layer unit|behavior|integration] [args...] | lint [--fix] | policy | bench [args...] | tpchgen [args...]";
 
 fn main() -> ExitCode {
     match execute() {

@@ -19,7 +19,7 @@ use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 
-use crate::parquet_fixture::rows_from_columns;
+use crate::rows::rows_from_columns;
 use crate::sql_fixture::SqlFixture;
 #[path = "../../../goose-control/tests/it/common/counting_source.rs"]
 mod counting_source;

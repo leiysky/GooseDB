@@ -232,7 +232,21 @@ Review the design before interpreting benchmark results.
 
 Name types for their role. Use `Options` for unvalidated caller input and `Config` for resolved settings. Logical and physical query plans have distinct engine contracts. Keep module interfaces small, put imports at the top, and let [rustfmt.toml](rustfmt.toml) determine import grouping. Use the narrowest visibility that serves a production caller.
 
-Exercise the public entry point for observable behavior. Put a private invariant's regression next to the implementation. For a scheduling or clock boundary, use a barrier, notification, or controlled clock so the result is reproducible. For execution changes, cover single-thread, parallel, distributed, and spill paths where the behavior applies.
+### Test layers
+
+Choose the smallest layer that can expose the regression. Give each test one reason to fail. Keep checks at a second layer when they establish a separate contract, such as cancellation releasing an active storage request after a query stops consuming rows.
+
+| Command | Scope | Where to add a case |
+| --- | --- | --- |
+| `cargo x test --layer unit` | Private invariants, state transitions and algorithms | Beside the implementation under `#[cfg(test)]`. This also runs binary and test-enabled example harnesses. |
+| `cargo x test --layer behavior` | Public API results, error codes, SQL semantics and plans | `tests/behavior.rs`, `tests/behavior/main.rs`, a focused contract suite, or `tests/sqllogictest/*.slt` |
+| `cargo x test --layer integration` | Storage, worker coordination, spill, protocol and cross-mode interactions | `tests/it/main.rs` or a dedicated integration matrix |
+
+Put `--layer` first after `test`. Append a name filter or `-- --list` to narrow or inspect a run. The runner discovers targets from Cargo metadata. External suites named `it` and the standalone matrices in [external_test_layer](xtask/src/main.rs) run in integration. Other external suites run in behavior. Keep the full `cargo x test` gate for all three layers and doctests.
+
+Use a barrier, notification, or controlled clock for scheduling and latency. Set timeouts to bound waits for progress. Verify cache hits, admission, cleanup and work saved with returned data, counters or observed state. Use benchmarks for throughput comparisons.
+
+The SQL runner discovers top-level `.slt` files and gives each file its own session and scratch directory. Keep related setup and queries in one file. Behavior tests run standard suites with one and four local drivers. Integration tests repeat them under memory pressure and on TCP workers. The plan expectations in `rbo.slt` run with one driver. Each `query` declares one type character per output column, including for empty results. Use `rowsort` when order is unspecified and `nosort` to check an explicit order.
 
 ### Distributed layout property tests
 

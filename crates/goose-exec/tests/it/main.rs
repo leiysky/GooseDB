@@ -17,9 +17,10 @@ mod distributed_and_exchange;
 mod hash_agg_edge_cases;
 mod heterogeneous_workers;
 mod memory_pool;
-mod narrow_types;
 mod operators_and_rf;
 mod parallel_sink;
+#[path = "../common/rows.rs"]
+mod rows;
 mod scale_components;
 mod tests_wire_codec;
 mod window_join_setops_edge_cases;

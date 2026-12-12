@@ -24,21 +24,9 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::RowVector;
-use goose_vector::Vector;
 pub use test_dir::TestDir;
 
-pub fn make_batch(schema: &Schema, cols: Vec<Vec<ScalarValue>>) -> RowVector {
-    assert_eq!(cols.len(), schema.fields().len());
-    let n = cols.first().map_or(0, Vec::len);
-    let vecs: Vec<Arc<Vector>> = schema
-        .fields()
-        .iter()
-        .zip(cols)
-        .map(|(f, vals)| Arc::new(Vector::from_scalars(&f.data_type, &vals).unwrap()))
-        .collect();
-    RowVector::new_with_rows(Arc::new(schema.clone()), vecs, n).unwrap()
-}
+pub use crate::rows::make_batch;
 
 pub fn make_test_catalog() -> HashMap<String, Arc<dyn TableSource>> {
     let mut cat: HashMap<String, Arc<dyn TableSource>> = HashMap::new();

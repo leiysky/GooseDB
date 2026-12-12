@@ -1,5 +1,5 @@
 ---
-source: crates/goose-dataframe/tests/it/optimizer_plans.rs
+source: crates/goose-dataframe/tests/behavior/optimizer_plans.rs
 ---
 Execution Profile   elapsed <time> ms   peak reserved 744 B   spilled 0 B
 Timing is summed per operator across threads. A dash marks an unmeasured field.

@@ -360,6 +360,40 @@ fn kinds_order_by_rank_and_containers_compare_lexicographically() {
 }
 
 #[test]
+fn object_equality_and_hash_ignore_key_order_and_numeric_width() {
+    let a = parse_json(r#"{"b":1,"a":2}"#).unwrap();
+    let b = parse_json(r#"{"a":2.0,"b":1.00}"#).unwrap();
+    assert_eq!(a.to_json_string(), r#"{"a":2,"b":1}"#);
+    assert_eq!(a, b);
+    assert_eq!(a.cmp(&b), Ordering::Equal);
+    assert_eq!(hash_of(&a), hash_of(&b));
+}
+
+#[test]
+fn array_indices_count_from_either_end_and_reject_out_of_bounds() {
+    let value = parse_json(r#"{"arr":[10,20,30]}"#).unwrap();
+    let arr = value.as_ref().get_field("arr").unwrap();
+    assert_eq!(arr.get_index(0), Some(VariantRef::Int(10)));
+    assert_eq!(arr.get_index(-3), arr.get_index(0));
+    assert_eq!(arr.get_index(-1), Some(VariantRef::Int(30)));
+    assert_eq!(arr.get_index(3), None);
+    assert_eq!(arr.get_index(-4), None);
+}
+
+#[test]
+fn deep_json_round_trip_and_comparison_reach_the_leaf() {
+    let nested = |leaf: &str| format!("{}{leaf}{}", "[".repeat(2000), "]".repeat(2000));
+    let json = nested("7");
+    let integer = parse_json(&json).unwrap();
+    let float = parse_json(&nested("7.0")).unwrap();
+    let larger = parse_json(&nested("8")).unwrap();
+    assert_eq!(integer.to_json_string(), json);
+    assert_eq!(integer, float);
+    assert_eq!(hash_of(&integer), hash_of(&float));
+    assert!(integer < larger);
+}
+
+#[test]
 fn duplicate_object_keys_keep_the_last_value_and_compact_the_payload() {
     let mut dup = VariantBuilder::new();
     dup.begin_object();

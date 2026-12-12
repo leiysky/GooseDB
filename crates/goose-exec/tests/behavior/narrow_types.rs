@@ -51,7 +51,7 @@ use goose_ir::sum;
 use goose_ir::try_cast;
 use goose_vector::RowVector;
 
-use crate::common::make_batch;
+use crate::rows::make_batch;
 
 type Catalog = HashMap<String, Arc<dyn TableSource>>;
 type Row = Vec<ScalarValue>;

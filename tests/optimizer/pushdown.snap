@@ -1,5 +1,5 @@
 ---
-source: crates/goose-dataframe/tests/it/optimizer_plans.rs
+source: crates/goose-dataframe/tests/behavior/optimizer_plans.rs
 ---
 == Optimized Logical Plan ==
 TopN: fetch=1, sort=[amount DESC NULLS LAST]

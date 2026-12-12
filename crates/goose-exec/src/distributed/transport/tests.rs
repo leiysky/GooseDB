@@ -944,15 +944,18 @@ fn pull_committed_chunks_set_nodelay_and_complete_without_nagle_stalls() {
     handle.join().unwrap();
 }
 
-#[test]
-fn timeout_cache_elides_redundant_setsockopt_and_preserves_deadlines_and_stalls() {
-    // 1. 64 consecutive framed write + poll-read cycles on one TCP pair must set SO_SNDTIMEO once
-    //    on the writer and SO_RCVTIMEO once on the reader.
+fn tcp_pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_nodelay(true).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    (client, server)
+}
+
+#[test]
+fn timeout_cache_reuses_socket_settings_across_frames() {
+    let (mut client, mut server) = tcp_pair();
     let writer_handle = thread::spawn(move || {
-        let mut client = TcpStream::connect(addr).unwrap();
-        let _ = client.set_nodelay(true);
         let mut tx = TimeoutCache::default();
         for i in 0..64u64 {
             tx.write_frame(
@@ -972,11 +975,10 @@ fn timeout_cache_elides_redundant_setsockopt_and_preserves_deadlines_and_stalls(
         tx.write_sets
     });
 
-    let (mut server, _) = listener.accept().unwrap();
     let mut rx = TimeoutCache::default();
     for i in 0..64u64 {
         let header = match rx
-            .read_header_with_poll(&mut server, Duration::from_millis(250), 256, FRAME_TIMEOUT)
+            .read_header_with_poll(&mut server, Duration::from_secs(5), 256, FRAME_TIMEOUT)
             .unwrap()
         {
             PollHeader::Frame(h) => h,
@@ -994,68 +996,70 @@ fn timeout_cache_elides_redundant_setsockopt_and_preserves_deadlines_and_stalls(
         rx.read_sets, 1,
         "expected 1 SO_RCVTIMEO across 64 poll+reads"
     );
+}
 
-    // 2. Mid-frame stall longer than poll_timeout (15ms poll, 60ms pause, 2s frame timeout) must
-    //    widen the cached socket timeout cleanly and deliver the full frame.
-    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr2 = listener2.local_addr().unwrap();
-    let stall_writer = thread::spawn(move || {
-        let mut client = TcpStream::connect(addr2).unwrap();
-        let _ = client.set_nodelay(true);
-        let payload = WireMessage::MuxPing.encode();
-        let len = (payload.len() as u32).to_le_bytes();
-        // Send only 2 bytes of the length header, pause past poll_timeout, then send the rest.
-        client.write_all(&len[..2]).unwrap();
-        thread::sleep(Duration::from_millis(60));
+#[test]
+fn timeout_cache_extends_poll_timeout_for_an_incomplete_header() {
+    let (mut client, mut server) = tcp_pair();
+    let payload = WireMessage::MuxPing.encode();
+    let len = (payload.len() as u32).to_le_bytes();
+    client.write_all(&len[..2]).unwrap();
+
+    // Wait for the reader to switch from the short poll to the frame deadline.
+    // A fixed pause could let the writer finish before the reader even started.
+    let socket = server.try_clone().unwrap();
+    let writer = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !socket
+            .read_timeout()
+            .unwrap()
+            .is_some_and(|t| t > Duration::from_secs(1))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "frame timeout was never installed"
+            );
+            thread::park_timeout(Duration::from_millis(1));
+        }
         client.write_all(&len[2..]).unwrap();
         client.write_all(&payload).unwrap();
     });
-    let (mut server2, _) = listener2.accept().unwrap();
-    let mut rx2 = TimeoutCache::default();
-    let header = match rx2
-        .read_header_with_poll(
-            &mut server2,
-            Duration::from_millis(15),
-            256,
-            Duration::from_secs(2),
-        )
+    let mut rx = TimeoutCache::default();
+    let PollHeader::Frame(header) = rx
+        .read_header_with_poll(&mut server, Duration::from_millis(15), 256, FRAME_TIMEOUT)
         .unwrap()
-    {
-        PollHeader::Frame(h) => h,
-        _ => panic!("expected frame after mid-frame stall"),
+    else {
+        panic!("expected a complete frame");
     };
     assert!(matches!(
-        rx2.read_body(&mut server2, header).unwrap(),
+        rx.read_body(&mut server, header).unwrap(),
         WireMessage::MuxPing
     ));
-    stall_writer.join().unwrap();
+    writer.join().unwrap();
+}
 
-    // 3. Short deadline (< cached poll timeout) must still time out promptly without blocking for
-    //    the cached longer timeout, and a truncated 4-byte zero-length header must still report
-    //    DataCorruption rather than UnexpectedEof.
-    let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr3 = listener3.local_addr().unwrap();
-    let mut client3 = TcpStream::connect(addr3).unwrap();
-    let (mut server3, _) = listener3.accept().unwrap();
-    let mut rx3 = TimeoutCache::default();
-    rx3.ensure_read_timeout(&server3, Duration::from_secs(5))
+#[test]
+fn timeout_cache_shortens_a_long_socket_timeout_for_a_nearer_deadline() {
+    let (_client, mut server) = tcp_pair();
+    let mut rx = TimeoutCache::default();
+    rx.ensure_read_timeout(&server, Duration::from_secs(5))
         .unwrap();
-    let t0 = Instant::now();
-    let err = rx3
-        .read_header(&mut server3, 256, Duration::from_millis(30))
+    let err = rx
+        .read_header(&mut server, 256, Duration::from_millis(30))
         .err()
         .expect("short deadline must time out");
-    assert!(
-        t0.elapsed() < Duration::from_millis(500),
-        "short deadline blocked too long: {:?}",
-        t0.elapsed()
-    );
     assert_eq!(err.code, goose_ir::ErrorCode::Transport);
+    // The OS rounds socket timeouts to its timer resolution.
+    assert!(server.read_timeout().unwrap().unwrap() < Duration::from_secs(1));
+}
 
-    client3.write_all(&0u32.to_le_bytes()).unwrap();
-    drop(client3);
-    let corrupt = rx3
-        .read_header(&mut server3, 256, Duration::from_secs(1))
+#[test]
+fn zero_frame_length_is_corruption_even_when_the_peer_closes_before_the_tag() {
+    let (mut client, mut server) = tcp_pair();
+    client.write_all(&0u32.to_le_bytes()).unwrap();
+    drop(client);
+    let corrupt = TimeoutCache::default()
+        .read_header(&mut server, 256, Duration::from_secs(5))
         .err()
         .expect("zero-length frame must fail");
     assert_eq!(corrupt.code, goose_ir::ErrorCode::DataCorruption);
