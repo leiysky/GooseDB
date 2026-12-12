@@ -22,7 +22,7 @@ Configuration and authentication flags apply across `goose sql`, `goose config s
 | --- | --- | --- | --- |
 | `--config <FILE>` | `GOOSE_CONFIG` (`GOOSE_SERVER_CONFIG` on `serve`/`worker`) | Implicit layers | Explicit TOML configuration file path. |
 | `--no-config` | `GOOSE_NO_CONFIG=1` | `false` | Skip implicit `/etc/goose/config.toml`, XDG user config, and `./goose.toml` files. |
-| `--connection <NAME>` | `GOOSE_CONNECTION` | `[client].connection` | Named coordinator entry from `[connection.<NAME>]` (conflicts with `--endpoint` and `--warehouse`). |
+| `--connection <NAME>` or `--flock <NAME>` | `GOOSE_CONNECTION` | `[client].connection` | Named coordinator entry from `[connection.<NAME>]` (conflicts with `--endpoint` and `--warehouse`). |
 | `--endpoint <URL>` | `GOOSE_ENDPOINT` | none | Remote coordinator HTTP(S) base URL. |
 | `--token <TOKEN>` | `GOOSE_TOKEN` | none | Bearer token for coordinator authentication (conflicts with `--token-file`). |
 | `--token-file <PATH>` | `GOOSE_TOKEN_FILE` | none | File containing the Bearer token (conflicts with `--token`; keep mode `0600` on Unix). |
@@ -38,6 +38,8 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 
 | Flag | Short / Alias | Env Var | Default | Description |
 | --- | --- | --- | --- | --- |
+| `--size <SIZE>` | — | — | none | Run a temporary read-only local Flock. Use a preset or a custom size such as `2:4GiB`. |
+| `--max-nodes <N>` | — | — | 1 | Set the total node cap including the coordinator. Requires a size. |
 | `--warehouse <DIR_OR_URI>` | `--database`, `<WAREHOUSE>` | `GOOSE_WAREHOUSE` | `:memory:` | `.goose` file, local directory, object-store URI, or `sample://...` URI. |
 | `--workspace <FILE>` | `-w` | `GOOSE_WORKSPACE` | Auto-discovered locally | `Goosefile` path or URI (`./Goosefile` then `~/.config/goose/workspace.goose` locally; never auto-discovered with `--endpoint`). |
 | `--no-workspace` | — | — | `false` | Disable automatic local `Goosefile` discovery. |
@@ -56,6 +58,18 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | `--cache-dir <DIR>` | — | `GOOSE_CACHE_DIR` | `<scratch-dir>/cache` | L2 disk object cache directory. |
 | `--cache-disk <SIZE>` | — | `GOOSE_CACHE_DISK` | `1GiB` (`min(1GiB, L / 8)`) | L2 disk object cache capacity (`256 KiB` blocks). |
 | `--cache-memory <SIZE>` | — | `GOOSE_CACHE_MEMORY` | `256MiB` (`min(256MiB, L / 4)`) | In-RAM object cache capacity. |
+
+### `goose config sizes`
+
+List the per-node execution limits and the maximum number of nodes that fit on this host. The presets XS, S, M, L, XL, 2XL and 4XL double in size from 4 threads and 16 GiB to 256 threads and 1 TiB. A zero in the last column means the preset is unavailable. Memory checks apply when the host reports capacity. The JSON list includes only available sizes.
+
+```sh
+goose config sizes
+goose config sizes --size XS --max-nodes 2 --json
+goose --size 1:1GiB "SELECT 42"
+```
+
+An invocation owns the temporary group. It cannot detach jobs or combine sizing with a warehouse, coordinator connection, credentials, or explicit execution and cache flags. Use `--flock analytics` to select an existing named CLI connection. Python context names stay inside Python.
 
 ### `goose serve`
 
@@ -80,8 +94,10 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | `--drain-timeout-secs <N>` | `GOOSE_DRAIN_TIMEOUT_SECS` | `[server].drain_timeout_secs` | `25` | Grace window for in-flight jobs on `SIGTERM`. |
 | `--idle-exit-secs <N>` | `GOOSE_IDLE_EXIT_SECS` | `[server].idle_exit_secs` | none | Exit cleanly after `N` idle seconds with zero active jobs. |
 | `--provisioner <KIND>` | `GOOSE_PROVISIONER` | `[pool].provisioner` | `manual` | Worker scaling backend (`manual` or `webhook`). |
+| `--no-prewarm` | — | — | `false` | Suppress speculative worker starts for cold queries that execute on the coordinator. Sized local Flocks enable this flag. |
 | `--min-workers <N>` / `--max-workers <N>` | `GOOSE_MIN_WORKERS` / `GOOSE_MAX_WORKERS` | `[pool].min_workers` / `max_workers` | `0` / `16` | Desired worker pool bounds for autoscaling. |
 | `--idle-ttl-secs <N>` | `GOOSE_IDLE_TTL_SECS` | `[pool].idle_ttl_secs` | `120` | Worker idle TTL before scale-in drain recommendation. |
+| `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | `[pool].max_local_scan` | Unset | Require a worker lease when the estimated scan exceeds this size, including on cold pools and after provisioning timeouts. |
 | `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `[pool].scale_out_threshold` | `64MiB` | Estimated scan bytes above which queries fan out across workers. |
 
 `goose serve` also accepts `--config` (`GOOSE_SERVER_CONFIG`), `--threads`, `--memory-limit`, `--scratch-dir`, and `--cache-*`.
@@ -158,7 +174,7 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 | `[repl]` | `format`, `history_hints`, `edit_mode` (`"emacs"` \| `"vi"`), `history_file`, `history_size`, `color` |
 | `[server]` | `http`, `workspace`, `warehouse`, `allow_local_paths`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `auto_compact`, `default_timeout_secs`, `default_max_scan`, `max_cell_input_rows`, `max_cell_input_bytes`, `notebooks_dir`, `drain_timeout_secs`, `idle_exit_secs` |
 | `[auth]` | `token_file`, `cluster_token_file`, `tokens`, `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim` |
-| `[pool]` | `provisioner`, `min_workers`, `max_workers`, `idle_ttl_secs`, `scale_out_threshold`, `provisioner_webhook`, `provisioner_webhook_token` |
+| `[pool]` | `provisioner`, `min_workers`, `max_workers`, `idle_ttl_secs`, `scale_out_threshold`, `max_local_scan`, `provisioner_webhook`, `provisioner_webhook_token` |
 
 ## Output Formats & Exit Codes
 

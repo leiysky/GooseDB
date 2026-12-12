@@ -113,7 +113,10 @@ fn resolve_pool_config(
     args: &ServeArgs,
     file: &ServerConfigFile,
 ) -> exn::Result<goose_control::PoolConfig, CliError> {
-    let mut pool = goose_control::PoolConfig::default();
+    let mut pool = goose_control::PoolConfig {
+        prewarm_enabled: !args.no_prewarm,
+        ..Default::default()
+    };
     if let Some(v) = resolve_usize(args.min_workers, "GOOSE_MIN_WORKERS", file.pool.min_workers)? {
         pool.min_workers = v;
     }
@@ -134,6 +137,12 @@ fn resolve_pool_config(
     )? {
         pool.scale_out_threshold_bytes = sz.as_u64();
     }
+    pool.max_local_scan_bytes = resolve_size(
+        args.max_local_scan,
+        "GOOSE_MAX_LOCAL_SCAN",
+        file.pool.max_local_scan,
+    )?
+    .map(|size| size.as_u64());
     pool.validate().map_err(CliError::from_control)?;
     Ok(pool)
 }
@@ -321,7 +330,7 @@ async fn wait_for_coordinator_idle(idle_exit_secs: Option<u64>, control: Control
     }
 }
 
-async fn reload_workspace_blocking(
+pub(crate) async fn reload_workspace_blocking(
     control: ControlPlane,
     warehouse: Option<String>,
     spec: WorkspaceSpec,

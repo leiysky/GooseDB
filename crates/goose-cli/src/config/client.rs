@@ -43,7 +43,10 @@ enum Credential {
     File(PathBuf),
 }
 
+pub(crate) type ComputeConnections = std::collections::BTreeMap<String, super::NamedConnection>;
+
 pub(crate) struct ClientSettings {
+    pub compute: ComputeConnections,
     pub warehouse: Option<String>,
     pub workspace: Option<String>,
     pub format: OutputFormat,
@@ -414,7 +417,21 @@ impl ClientSettings {
         } else {
             "local".into()
         };
+        // An auto-discovered project cannot redirect SQL to a connection or
+        // activate that connection's credential. Opt in with an explicit workspace.
+        let mut compute = ComputeConnections::new();
+        if opts.workspace.is_some()
+            || non_empty_env("GOOSE_WORKSPACE").is_some()
+            || file.client.workspace.is_some()
+        {
+            for (key, connection) in &file.connection {
+                if settings.source("connection", key) != Some(Layer::Project) {
+                    compute.insert(key.clone(), connection.clone());
+                }
+            }
+        }
         Ok(Self {
+            compute,
             warehouse,
             workspace,
             format,
@@ -429,6 +446,30 @@ impl ClientSettings {
             credential: credential.map(|v| v.value),
             rows,
         })
+    }
+
+    pub fn validate_flock(&self, opts: &SqlOptions) -> exn::Result<(), CliError> {
+        if self.endpoint.is_some()
+            || self.warehouse.is_some()
+            || opts.remote.token.is_some()
+            || opts.remote.token_file.is_some()
+        {
+            exn::bail!(CliError::invalid_arg(
+                "--size starts a temporary Flock with its own credentials. Remove the configured endpoint, connection, warehouse or token."
+            ));
+        }
+        if opts.common.threads.is_some()
+            || opts.common.memory_limit.is_some()
+            || opts.common.scratch_dir.is_some()
+            || opts.cache.cache_dir.is_some()
+            || opts.cache.cache_disk.is_some()
+            || opts.cache.cache_memory.is_some()
+        {
+            exn::bail!(CliError::invalid_arg(
+                "--size sets per-node execution limits. Remove explicit thread, memory, scratch and cache options."
+            ));
+        }
+        Ok(())
     }
 
     pub fn target(&self) -> exn::Result<Option<CoordinatorTarget>, CliError> {

@@ -485,3 +485,71 @@ fn header_and_body_share_the_shortest_request_timeout() {
     assert_eq!(request_timeout_ms(&req, Some(2500)), Some(7));
     assert_eq!(request_timeout_ms(&req, Some(2)), Some(2));
 }
+
+#[tokio::test]
+async fn provisioning_plan_requires_an_active_pool_and_its_original_coordinator() {
+    let control = ControlPlane::new(Default::default());
+    let request = |id: Option<&str>| ParsedHttpRequest {
+        method: "GET".into(),
+        path: "/api/v1/autoscaler/plan".into(),
+        query: Default::default(),
+        headers: id
+            .into_iter()
+            .map(|value| ("x-goose-coordinator-id".into(), value.into()))
+            .collect(),
+        body: vec![],
+        keep_alive: false,
+        http_11: true,
+    };
+    assert_eq!(test_request(request(None), &control).await.status, 409);
+    let pool = control
+        .cluster
+        .start_pool(
+            crate::PoolConfig {
+                min_workers: 1,
+                max_workers: 2,
+                ..Default::default()
+            },
+            "local".into(),
+            Box::new(crate::ManualProvisioner),
+        )
+        .unwrap();
+    assert_eq!(
+        test_request(request(Some("other")), &control).await.status,
+        409
+    );
+    let id = &control.jobs.coordinator_id;
+    let response = test_request(request(Some(id)), &control).await;
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
+        json!({"coordinator_id": id, "min_workers":1, "max_workers":2, "desired_workers":1, "workers":[]})
+    );
+    drop(pool);
+    assert_eq!(test_request(request(Some(id)), &control).await.status, 409);
+}
+
+#[tokio::test]
+async fn coordinator_affinity_is_checked_before_accessing_job_ids() {
+    let control = ControlPlane::new(Default::default());
+    for (method, path, body) in [
+        ("GET", "/api/v1/jobs/1/results", vec![]),
+        ("DELETE", "/api/v1/jobs/1", vec![]),
+        (
+            "POST",
+            "/api/v1/jobs",
+            br#"{"sql":"select * from prior","inputs":{"prior":1}}"#.to_vec(),
+        ),
+    ] {
+        let req = ParsedHttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: Default::default(),
+            headers: HashMap::from([("x-goose-coordinator-id".into(), "other".into())]),
+            body,
+            keep_alive: false,
+            http_11: true,
+        };
+        assert_eq!(test_request(req, &control).await.status, 409);
+    }
+}

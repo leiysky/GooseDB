@@ -33,6 +33,7 @@ use crate::error::CliError;
     after_help = r#"Examples:
   goose sql
   goose "SELECT 1"
+  goose --size XS "SELECT 1"
   goose sql data.goose
   goose serve --http 127.0.0.1:8080"#
 )]
@@ -82,7 +83,14 @@ where
             index += 1;
         } else if matches!(
             arg,
-            "--endpoint" | "--token" | "--token-file" | "--config" | "--connection"
+            "--endpoint"
+                | "--token"
+                | "--token-file"
+                | "--config"
+                | "--connection"
+                | "--flock"
+                | "--size"
+                | "--max-nodes"
         ) {
             index += 2;
         } else if [
@@ -91,6 +99,9 @@ where
             "--token-file=",
             "--config=",
             "--connection=",
+            "--flock=",
+            "--size=",
+            "--max-nodes=",
         ]
         .iter()
         .any(|flag| arg.starts_with(flag))
@@ -135,6 +146,9 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
         "--endpoint",
         "--config",
         "--connection",
+        "--flock",
+        "--size",
+        "--max-nodes",
         "--token",
         "--token-file",
         "--format",
@@ -269,6 +283,13 @@ pub enum ConfigCommand {
     /// Show the effective SQL client settings and where they came from
     #[command(after_help = CONFIG_ORDER)]
     Show(Box<SqlOptions>),
+    /// List local Flock sizes or validate one request without starting compute
+    Sizes {
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        sizing: FlockArgs,
+    },
 }
 
 #[derive(Debug, Default, Args)]
@@ -410,6 +431,7 @@ pub struct ConnectionArgs {
     pub files: ConfigFiles,
     /// Select a named coordinator connection (env: GOOSE_CONNECTION).
     #[arg(
+        visible_alias = "flock",
         long,
         global = true,
         value_name = "NAME",
@@ -522,15 +544,27 @@ pub struct SqlOptions {
     pub no_timing: bool,
 }
 
+#[derive(Debug, Default, Args)]
+pub struct FlockArgs {
+    /// Temporary local Flock. Per-node XS, S, M, L, XL, 2XL, 4XL or CPU:MEMORY
+    #[arg(long, help_heading = "Compute")]
+    pub size: Option<String>,
+    /// Maximum nodes including the coordinator (default 1)
+    #[arg(long, requires = "size", help_heading = "Compute")]
+    pub max_nodes: Option<std::num::NonZeroUsize>,
+}
+
 #[derive(Args)]
 pub struct SqlArgs {
+    #[command(flatten)]
+    pub sizing: FlockArgs,
     /// Submit one SQL statement to the coordinator, print its job ID, and exit.
-    #[arg(long, conflicts_with_all=["init_workspace", "explain", "profile", "export", "timing"])]
+    #[arg(long, conflicts_with_all=["size", "init_workspace", "explain", "profile", "export", "timing"])]
     pub detach: bool,
     #[arg(skip)]
     pub shorthand_directory: bool,
     /// Write a starter workspace (default: ./Goosefile), then exit.
-    #[arg(help_heading = "Workspace & Data", long, num_args=0..=1, value_name="PATH", default_missing_value="Goosefile", conflicts_with_all=["file", "command", "sql", "warehouse", "workspace", "endpoint", "no_workspace"])]
+    #[arg(help_heading = "Workspace & Data", long, num_args=0..=1, value_name="PATH", default_missing_value="Goosefile", conflicts_with_all=["size", "file", "command", "sql", "warehouse", "workspace", "endpoint", "no_workspace"])]
     pub init_workspace: Option<PathBuf>,
     #[command(flatten)]
     pub options: SqlOptions,
@@ -655,6 +689,9 @@ pub struct ServeArgs {
     /// GOOSE_SCALE_OUT_THRESHOLD)
     #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
     pub scale_out_threshold: Option<ByteSize>,
+    /// Require workers above this estimated scan size (env: GOOSE_MAX_LOCAL_SCAN)
+    #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
+    pub max_local_scan: Option<ByteSize>,
     /// Distributed shuffle transfer strategy (default: auto)
     #[arg(help_heading = "Execution & Output", long, value_enum)]
     pub shuffle_mode: Option<ShuffleModeArg>,
@@ -673,6 +710,9 @@ pub struct ServeArgs {
     /// seconds (env: GOOSE_IDLE_EXIT_SECS)
     #[arg(help_heading = "Execution & Output", long, value_name = "SECONDS")]
     pub idle_exit_secs: Option<u64>,
+    /// Skip speculative worker starts for queries that run locally on a cold pool
+    #[arg(help_heading = "Worker Pool", long)]
+    pub no_prewarm: bool,
     /// Minimum warm workers in the pool (env: GOOSE_MIN_WORKERS)
     #[arg(help_heading = "Worker Pool", long, value_name = "N")]
     pub min_workers: Option<usize>,

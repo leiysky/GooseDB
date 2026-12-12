@@ -156,6 +156,17 @@ impl Document {
         }
         let mut mounts = Vec::new();
         for (name, mount) in &spec.mounts {
+            if mount.compute().is_some() {
+                mounts.push(PlannedMount {
+                    name: name.clone(),
+                    kind: mount.kind.clone(),
+                    uri: mount.uri.clone(),
+                    auth: "connection".into(),
+                    tables: None,
+                    deferred_fields: Vec::new(),
+                });
+                continue;
+            }
             let auth = match &mount.auth {
                 Some(AuthMode::SecretRef { name }) => format!("secret.{name}"),
                 Some(AuthMode::Passthrough) => "auth.passthrough".into(),
@@ -349,5 +360,27 @@ mount second iceberg_rest "https://b.example" {auth=secret.b}"#;
         );
         assert!(Document::inspect(input, RemoteUntrusted).is_err());
         assert!(Document::inspect(&input.replace("s3.oss-", "oss-"), TrustedHost).is_err());
+    }
+
+    #[test]
+    fn remote_catalog_binding_is_an_offline_client_declaration() {
+        let dsl = r#"mount prod remote "sg""#;
+        let plan = Document::inspect(dsl, WorkspacePosture::TrustedHost)
+            .unwrap()
+            .plan;
+        assert_eq!(plan.mounts[0].uri, "sg");
+        assert_eq!(plan.mounts[0].auth, "connection");
+        assert!(Document::inspect(dsl, WorkspacePosture::RemoteUntrusted).is_err());
+        for invalid in [
+            r#"mount prod remote "https://example.com""#,
+            r#"mount prod remote "sg" { token = "credential" }"#,
+            r#"mount prod remote "sg" { auth = secret.lake }"#,
+            r#"mount sample remote "sg""#,
+        ] {
+            assert!(
+                Document::inspect(invalid, WorkspacePosture::TrustedHost).is_err(),
+                "{invalid}"
+            );
+        }
     }
 }

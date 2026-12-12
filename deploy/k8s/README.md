@@ -52,9 +52,11 @@ goose worker --join http://127.0.0.1:8080 --direct-bind 0.0.0.0:9001 --cluster-t
 goose --endpoint http://127.0.0.1:8080 --token-file /etc/goose-auth/token -c "SHOW DATABASES" --format jsonl
 ```
 
-Built-in pool provisioners (`--provisioner`) are `manual` (default) and `webhook`.
+The default `manual` provisioner publishes desired capacity. The `webhook` provisioner posts changes to an external controller. You or the controller start and stop worker processes. To keep a fixed pool, set `--min-workers` to the number you start and omit `--idle-exit-secs` on workers.
 
 ## Docker & Kubernetes
+
+To test scaling from zero on a local cluster, follow the [Kubernetes provisioning test](../../docs/guide/cluster/provisioning.md#test-on-local-kubernetes). It runs two cold and warm query pairs in a temporary namespace. A local Python controller manages individual worker Pods without installing KEDA.
 
 For a 1-coordinator + 2-worker local cluster with the embedded Web Console (`http://127.0.0.1:8080`, default dev token `goose-dev-token`), run Docker Compose:
 
@@ -62,13 +64,17 @@ For a 1-coordinator + 2-worker local cluster with the embedded Web Console (`htt
 docker compose -f deploy/compose.yaml up --build
 ```
 
+**Choose a capacity policy before applying the manifests.** Workers start at zero replicas. For a fixed pool, remove the worker idle exit arguments, set the coordinator's warm minimum and scale the worker Deployment. For on-demand capacity, configure KEDA or another controller. Follow the [rollout commands](../../docs/guide/cluster/operations-runbook.md) for your chosen policy. Both deployments need access to the built image.
+
+The worker checks the coordinator's `/readyz` endpoint from inside its Pod before registering. If the Service is still coming up, the startup command resolves its name again on each retry. It allows six retries one second apart, with a two-second timeout per request. Custom images need `/bin/sh` and `curl`, both included in the repository image.
+
 The Kubernetes manifests mount `ConfigMap/goose-workspace` (`Goosefile`) at `/etc/goose/Goosefile` passed via `--workspace /etc/goose/Goosefile`, mount `Secret/goose-auth` (`0400`) with isolated `token` and `cluster-token` keys, enforce Pod Security Standards (`restricted`: non-root UID `10001`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`, `RuntimeDefault` seccomp), configure `RollingUpdate` + `preStop` drains (`terminationGracePeriodSeconds: 40`), let workers inherit container cgroup CPU/memory limits automatically, and isolate worker RPC port `9001` via `networkpolicy.yaml`:
 
 ```sh
 docker build -t goose:local .
 
 # Quick local Docker run (default CMD fails closed without auth)
-docker run --rm -p 8080:8080 goose:local serve --http 0.0.0.0:8080 --dev-token
+docker run --rm -p 127.0.0.1:8080:8080 goose:local serve --http 0.0.0.0:8080 --dev-token
 
 # Kubernetes deployment with separated client and cluster credentials
 kubectl create secret generic goose-auth \
@@ -78,7 +84,7 @@ kubectl apply -f deploy/k8s/coordinator.yaml -f deploy/k8s/worker.yaml -f deploy
 kubectl port-forward svc/goose-coordinator 8080:8080
 ```
 
-Prometheus alerting rules (`deploy/observability/prometheus-alerts.yaml`), an importable Grafana dashboard (`deploy/observability/grafana-dashboard.json`), and Day-2 procedures live in [Operations Runbook](../../docs/cluster/operations-runbook.md).
+Prometheus alerting rules (`deploy/observability/prometheus-alerts.yaml`), an importable Grafana dashboard (`deploy/observability/grafana-dashboard.json`), and Day-2 procedures live in [Operations Runbook](../../docs/guide/cluster/operations-runbook.md).
 
 - **Workspace ConfigMap**: Edit `ConfigMap/goose-workspace` (`Goosefile`) to declare shared `secret` and `mount` blocks (for example, Iceberg REST catalogs using `env(...)` or `file(...)`) and send `SIGHUP` or roll the coordinator Deployment to apply changes.
 - **Separated Auth Secrets**: `coordinator.yaml` projects both `token` and `cluster-token` from `Secret/goose-auth` into `/etc/goose-auth` (`--token-file /etc/goose-auth/token` and `--cluster-token-file /etc/goose-auth/cluster-token`). `worker.yaml` projects **only** `cluster-token` (`--cluster-token-file /etc/goose-auth/cluster-token`) so worker pods never receive client credentials. To switch client auth from a single static token to scoped `[[auth.tokens]]`, `HS256` HMAC JWT, or `RS256`/`ES256` OIDC+JWKS, pass `--config /etc/goose/server.toml` or set `GOOSE_OIDC_*` / `GOOSE_HMAC_*` environment variables on `coordinator.yaml` while keeping `--cluster-token-file` unchanged.

@@ -304,6 +304,63 @@ export const ARCH_DIAGRAMS: readonly ArchDiagramDef[] = [
   },
 
   {
+    id: 'compute-control-plane',
+    layout: 'layers',
+    title: 'Local Flock',
+    subtitle: 'One Python context · zero or one coordinator · optional workers',
+    badge: 'LIFETIME',
+    description:
+      'The client runs local queries directly. A named Flock lazily starts a coordinator for explicit remote work. A separate worker controller reads the plan. Retained results expire with the coordinator.',
+    caption:
+      'The Flock name lives in the Python context. After idle exit a new query can start a new coordinator. An old job reference cannot.',
+    legend: [
+      { label: 'Query and result', kind: 'accent' },
+      { label: 'Task', kind: 'solid' },
+      { label: 'Capacity', kind: 'dashed' },
+    ],
+    layers: [
+      {
+        id: 'client',
+        label: 'Client',
+        tone: 'surface',
+        boxes: [
+          { id: 'embedded', title: 'Embedded session', detail: 'Local SQL · catalog routing' },
+          { id: 'direct', title: 'Flock session', detail: 'All SQL to one binding' },
+        ],
+      },
+      {
+        id: 'control',
+        label: 'Python',
+        tone: 'subtle',
+        boxes: [
+          { id: 'flock', title: 'LocalFlock', detail: 'Acquire or attach', tone: 'accent' },
+          { id: 'controller', title: 'WorkerController', detail: 'Plan · owned processes' },
+        ],
+      },
+      {
+        id: 'compute',
+        label: 'Compute',
+        tone: 'dashed',
+        boxes: [
+          { id: 'coordinator', title: 'Coordinator', detail: 'Jobs · retained results' },
+          { id: 'workers', title: 'Optional workers', detail: 'Tasks · shuffle' },
+        ],
+      },
+    ],
+    dividers: [
+      { afterLayer: 'control', label: 'PROCESS BOUNDARY · Loopback only', tone: 'accent' },
+    ],
+    edges: [
+      { from: 'embedded', to: 'flock', style: 'accent', bidirectional: true },
+      { from: 'direct', to: 'flock', style: 'accent', bidirectional: true },
+      { from: 'flock', to: 'coordinator', style: 'accent', bidirectional: true },
+      { from: 'controller', to: 'coordinator', style: 'dashed', bidirectional: true },
+      { from: 'controller', to: 'workers', style: 'dashed' },
+      { from: 'coordinator', to: 'workers', style: 'solid', bidirectional: true },
+    ],
+  },
+
+  {
     id: 'distributed-cluster',
     layout: 'topology',
     cols: 3,

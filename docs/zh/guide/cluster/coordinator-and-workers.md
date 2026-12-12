@@ -6,7 +6,9 @@ source: /guide/cluster/coordinator-and-workers
 
 # Coordinator 与无状态 Worker
 
-GooseDB 通过双活无状态 Coordinator（`goose serve`）与弹性直连 Worker（`goose worker`）水平扩展 SQL 执行能力。Coordinator 负责解析、优化与阶段编排，Worker 在查询之间不保留任何目录状态或宿主密钥，支持空闲时缩容至零。
+客户端选择把查询发给哪个 Coordinator。到达服务端后，Coordinator 负责规划，决定自己执行还是租用 Worker。先用[同一条 SQL 验证客户端选址](/zh/guide/local-to-cluster)，再用本页的步骤观察 Worker 分配和回收。
+
+Worker 通过 TCP 直接交换数据，查询之间不保留目录状态。Coordinator 在内存里跟踪作业，恢复作业需要回到原实例。
 
 <ArchDiagram id="distributed-cluster" />
 
@@ -20,13 +22,21 @@ Coordinator 与 Worker 拥有各自独立的内存池，使轻量网关节点也
 
 ## 启动集群与连接客户端
 
-使用单个 `goose` 二进制程序或容器编排即可在本地或服务器启动集群，并通过 CLI、REPL 或语言客户端提交远程查询。
+在本机试跑时，给 Coordinator 设置一个常驻名额，再手动启动一个 Worker。每条命令各用一个终端。用完后先在 Worker 终端按 Ctrl+C，再停止 Coordinator。
 
 ```sh
-# 一键启动本地集群（1 个 Coordinator + 2 个 Worker + :8080 内置 Web Console）
-docker compose -f deploy/compose.yaml up --build
+goose serve --http 127.0.0.1:8080 --min-workers 1
+```
 
-# 或直接运行二进制（回环地址默认免认证；非回环监听需配置客户端认证、--dev-token 或 --insecure-no-auth）
+```sh
+goose worker --join http://127.0.0.1:8080
+```
+
+`--min-workers` 指定池中至少保留多少个 Worker。默认 `manual` 模式下，进程启停由操作者或外部控制器负责。需要固定容量时，将最小值与实际启动的进程数设为一致，关闭 Worker 自身的空闲退出。
+
+也可以从仓库根目录用 [Docker Compose](/zh/guide/cluster/operations-runbook) 启动一个 Coordinator 和两个常驻 Worker。跨主机部署前，请配置[认证与共享存储](/zh/guide/cluster/security-and-deployment)。以下两条命令各用一个终端，要求两个令牌文件和服务端工作区已就绪。Worker 在空闲时自行退出，适合由控制器补充进程的环境。
+
+```sh
 goose serve -w /etc/goose/Goosefile --http 127.0.0.1:8080 \
   --cluster-token-file /etc/goose-auth/cluster-token \
   --token-file /etc/goose-auth/client-token
@@ -65,11 +75,16 @@ Worker 通过专用集群令牌与 Coordinator 建立控制通道与点对点数
 
 ## 多阶段执行、自适应扩缩容与双模 Shuffle
 
-GooseDB 将分布式物理计划切分为由数据交换（Exchange）连接的多个阶段（Stage），并根据扫描规模与集群热度自动选择执行拓扑：
+默认情况下，`--scale-out-threshold` 决定从多大规模开始考虑分布式执行。即使有可用 Worker，Coordinator 也可能根据核心数、数据交换开销和计划结构选择自己执行。估算扫描量超过 `--max-local-scan` 时，必须使用 Worker。
 
-1. **小规模扫描（`< --scale-out-threshold`，默认 `64MiB`）**：直接在 Coordinator 进程内执行，调度开销为 `0 ms`。
-2. **冷集群 + 中等扫描（`< max(1GiB, --scale-out-threshold)`）**：立即在本地执行，同时在后台异步预热 Worker。
-3. **分布式多阶段执行**：按 `ceil(scan_bytes / 256MiB)` 租用 Worker（范围 `1..=--max-workers`）；只读查询若遇到内存不足，会自动以 `2×` Worker 数量重试直至 `--max-workers`。
+| 作业的 `progress.routing_reason` | 发生了什么 |
+| --- | --- |
+| `below_threshold` | 估算扫描量低于通常的分布式候选阈值，默认 64 MiB。 |
+| `cold_prewarm` | 当前没有可用 Worker，扫描量仍低于冷启动阈值。Coordinator 执行本次查询，同时请求预热后续容量。 |
+| `local_cost` | 已有 Worker，成本估算仍倾向于在 Coordinator 执行。 |
+| `warm_lease` / `pool_lease` | 直接复用热池，或经资源池准入后取得租约。 |
+
+冷启动阈值默认取 1 GiB 与分布式候选阈值的较大值。初始需求按每个 Worker 约 256 MiB 估算，受池上限约束。分布式只读查询内存不足时，可在上限内按两倍 Worker 数重试一次。
 
 在 `Goosefile`、REPL（`set stage_execution_mode = "..."`）或作业请求中可选择多阶段执行策略：
 
@@ -95,6 +110,42 @@ GooseDB 将分布式物理计划切分为由数据交换（Exchange）连接的�
 - **对象存储 I/O**：全局限制 `128` 个并发远程范围读取许可，按租户字节虚拟时间排序分配，并在查询中止或命中 `LIMIT` 时立即释放许可。
 - **集群 Worker 槽位**：排队作业按最低租户虚拟运行时间调度（`>= 30 s` 防饥饿抢占，同租户内最短作业优先），并将租户权重下推至 Worker。
 
+## 保护小规格 Coordinator
+
+设置 `--max-local-scan 32MiB` 后，预计扫描超过 32 MiB 的计划必须拿到 Worker 才能执行。这条规则优先于冷热池阈值。计划只能在本机执行时，超限会返回 `quota_exceeded`。申请资源超时会返回传输错误。默认不设置这条限制。
+
+这个阈值依据规划时的估算值决定执行位置。实际扫描和内存用量仍由作业的 `max_scan_bytes` 和服务端的 `--memory-limit` 控制。
+
+复用上一次查询的内存结果时，如果编码大小上界在预算内，Worker 可以直接参与 Join。所有输入别名共享预算，计算时考虑最大 Worker 数、广播阈值和内存限制。已溢写为 Parquet 的结果和超过传输预算的输入仍留在 Coordinator。
+
+### 在本机验证冷启动和回收
+
+在仓库根目录中使用 Python 3.10 或更新版本运行以下命令。脚本在回环网络启动临时 Coordinator 和带认证的 webhook，按需创建两个 Worker 进程。
+
+```sh
+cargo build --bin goose
+python3 scripts/verify-provisioning.py
+```
+
+脚本设置 `--max-local-scan 4MiB`，确保第一次聚合必须等待 Worker。收到 webhook 请求后，脚本启动两个进程。第一次应看到 `pool_lease`，第二次复用热池时应看到 `warm_lease`。脚本根据排空通知停止进程，再执行小查询，确认 Coordinator 仍可用。
+
+### 对照作业与资源池
+
+在上面的本机免认证服务运行期间，用第三个终端查看一次作业和整个池。启用认证后，读取池指标需要 `cluster:admin` 权限。
+
+```sh
+export GOOSE_ENDPOINT=http://127.0.0.1:8080
+job_id=$(goose sql --detach "SELECT 42")
+goose job wait "$job_id"
+curl -fsS "$GOOSE_ENDPOINT/api/v1/autoscaler/metrics"
+```
+
+作业的 `needed_workers` 描述本次需求。池的 `desired_workers` 描述希望维持的总容量。预热时前者可以为零，后者可以大于零。申请资源的时间 `provisioning_ms` 已包含在 `pool_wait_ms` 中。详见[作业字段](/reference/api/protocols-and-console)。
+
+`manual` 模式发布容量需求，`webhook` 模式把它推给外部服务。控制器应对照已有实例和目标总数增减进程，并能重复处理相同的 `drain_worker_ids`。空闲超时只会把多余的 Worker 标记为排空。确认进程已退出，请检查进程管理器或容器状态。
+
+要在本机持续运行一个控制器，或为算力服务编写适配器，请看[接入弹性算力服务](/zh/guide/cluster/provisioning)。
+
 ## 弹性扩缩容至零与池参数
 
 通过 `--provisioner <KIND>`（`GOOSE_PROVISIONER`、`[pool].provisioner`）对接外部弹性伸缩器，支持无流量时将 Worker 缩容至 `0`：
@@ -107,8 +158,9 @@ GooseDB 将分布式物理计划切分为由数据交换（Exchange）连接的�
 | 启动参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--min-workers` / `--max-workers` | `0` / `16` | 期望 Worker 数量上下界（默认支持缩容至零） |
-| `--idle-ttl-secs` | `120` | 空闲热备 Worker 的排空回收等待秒数 |
-| `--scale-out-threshold` | `64MiB` | 存在热备 Worker 时触发分布式外扩的最小扫描阈值 |
+| `--idle-ttl-secs` | `120` | 标记多余的空闲 Worker 进入排空前等待的秒数 |
+| `--max-local-scan` | 无 | 预计扫描量超过此值时必须使用 Worker，可通过 `[pool].max_local_scan` 或 `GOOSE_MAX_LOCAL_SCAN` 配置 |
+| `--scale-out-threshold` | `64MiB` | 开始考虑使用热备 Worker 的扫描估算阈值 |
 | `--drain-timeout-secs` | `25` | 收到 `SIGTERM` / `SIGINT` 时的优雅排空超时秒数 |
 | `--idle-exit-secs` | 无 | `serve` 或 `worker` 空闲达到指定秒数后以状态码 `0` 自动退出 |
 

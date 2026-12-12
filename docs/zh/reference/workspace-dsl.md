@@ -33,6 +33,43 @@ goose workspace fmt --write
 
 在交互式 SQL REPL 中，可使用 `.settings` 或 `.settings stage_execution_mode` 查看当前生效的会话参数。输入 `set stage_execution_mode = "batch";` 会覆写当前会话后续查询的执行模式，输入 `unset stage_execution_mode;` 则恢复为已加载工作区的默认值（远程模式下 Coordinator 先校验通过后 REPL 才会记录；终端显示偏好仍由 `.set` 命令控制）。
 
+## 在一个会话中使用本地和远程目录
+
+用 `mount prod remote "sg"` 把只读查询交给数据所在区域的命名连接。Coordinator 必须已经挂载同名的 `prod` 目录。可以先在服务端工作区写入 `mount prod sample "tpch"` 试用。
+
+将下面两行保存到客户端的 `Goosefile`。
+
+```hcl
+mount prod remote "sg"
+mount files directory "./data" { read_only = true }
+```
+
+在受信任的 `client.toml` 中配置地址和令牌文件。连接名使用字母、数字和下划线，首字符不能是数字。
+
+```toml
+[connection.sg]
+endpoint = "https://sg.example.com"
+token_file = "./token"
+```
+
+```sh
+goose sql --config client.toml -w Goosefile
+```
+
+```sql
+SELECT 1;
+EXPLAIN PLACEMENT SELECT count(*) FROM prod.region;
+SELECT count(*) FROM prod.region;
+SELECT * FROM files.customers LIMIT 5;
+```
+
+第一条语句在本地执行。第二条显示 `{"compute":"sg","workspace":{}}`，无需连接网络或打开表。第三条由远程 Coordinator 执行，示例目录返回 5。最后一条读取本地的 `data/customers.csv`，可换成自己的表。
+
+- CLI 要求显式选择工作区（`-w`、`GOOSE_WORKSPACE` 或受信任配置中的 `client.workspace`）。连接来自用户、系统配置或 `--config`。自动发现的项目文件无法独立启用远程执行。
+- 同一条只读语句可以引用同一连接上的多个目录。`use prod` 也适用于未限定表名，已注册的会话表优先。混合本地和远程数据源、跨连接查询、向远端表写入都会报错。路径和表函数按本地数据源处理。
+- 客户端发送 SQL、绑定参数、适用的默认命名空间和内置设置。本地挂载声明、存储凭据和 `custom.*` 设置留在客户端。远程作业工作区拒绝 `remote` 声明。远端不可用时查询报错。
+- 使用 `goose sql --config client.toml -w Goosefile --detach -c 'SELECT * FROM prod.region'` 提交后台任务。CLI 只输出数字任务号，编号仅在原 Coordinator 的生命周期内有效。用 `goose job --config client.toml --connection sg result <id>` 向原 Coordinator 取回结果。参阅 [Python 示例](/zh/guide/embed/python)。
+
 ## `Goosefile` 完整示例
 
 ```hcl
@@ -163,6 +200,7 @@ secret analytics s3 {
 | `directory` | 本地或对象存储目录（自动识别 `.parquet`、`.csv`、`.tsv`、`.jsonl`、`.ndjson`、`.goose` 及自定义格式插件） | 可选（`read_only = true`） | `read_only`、`auth`、`max_inflight_reads` |
 | `iceberg` | 本地或对象存储数仓目录下的已注册 Iceberg 表 | 可选（`read_only = true`） | `read_only`、`auth` |
 | `iceberg_rest` | Apache Iceberg REST Catalog（支持免认证、`Bearer`、`OAuth2` 与表级 `vended-credentials`） | 可选（`read_only = true`） | `read_only`、`warehouse`、`prefix`、`endpoint`、`auth`（`secret.<id>` 或 `auth.passthrough`） |
+| `remote` | 客户端绑定同名的服务端目录 | 只读 | 无 |
 | `sample` | 内置确定性示例数据集（`tpch`、`telemetry`、`market`） | **恒为 `true`** | `read_only`、`sf`（`scale_factor`）、`seed` |
 
 可写的 `iceberg` 挂载允许将其数仓路径下的已有 Iceberg 表注册进目录。声明 `mount lake iceberg "s3://analytics/warehouse"` 后可执行：

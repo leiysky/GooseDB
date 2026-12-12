@@ -50,7 +50,7 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
                 .call(Method::GET, &format!("/api/v1/jobs/{id}"), None)
                 .await?
         }
-        JobCommand::Wait { id } => remote.wait(id, client.editor.color).await?,
+        JobCommand::Wait { id } => remote.wait(&id.into(), client.editor.color).await?,
         JobCommand::Cancel { id } => {
             remote
                 .call(Method::DELETE, &format!("/api/v1/jobs/{id}"), None)
@@ -62,7 +62,7 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
             settings.timer = client.timing;
             let mut out = io::BufWriter::new(io::stdout());
             let elapsed = remote
-                .render_waited_job(id, None, &settings, &mut out)
+                .render_waited_job(&id.into(), None, &settings, &mut out)
                 .await?;
             out.flush().map_err(CliError::from_output)?;
             return settings.report_time(elapsed);

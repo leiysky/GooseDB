@@ -486,6 +486,11 @@ impl ControlPlane {
         use goose_io::workspace::WorkspaceMount;
         use goose_io::workspace::WorkspacePosture;
         let mut full = spec.cloned().unwrap_or_default();
+        if full.mounts.values().any(|m| m.compute().is_some()) {
+            exn::bail!(ControlError::invalid_sql(
+                "Remote catalog bindings are client-only. Configure the storage mount on the coordinator"
+            ));
+        }
         if let Some(location) = warehouse {
             let inferred = goose_io::mounts::MountSpec::new(
                 location,
@@ -821,6 +826,18 @@ mod shuffle_tests {
     use goose_io::workspace::WorkspaceSpec;
 
     use super::*;
+
+    #[test]
+    fn coordinator_rejects_client_compute_bindings() {
+        let spec = WorkspaceSpec::parse(
+            r#"mount prod remote "sg""#,
+            WorkspaceParseMode::File,
+            WorkspacePosture::TrustedHost,
+        )
+        .unwrap();
+        let control = ControlPlane::new(ControlPlaneConfig::default());
+        assert!(control.reload_workspace(None, Some(&spec)).is_err());
+    }
 
     #[test]
     fn shuffle_uses_the_operator_snapshot_with_a_prefix_limited_grant() {

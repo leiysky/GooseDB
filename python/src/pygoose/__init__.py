@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ctypes as _C
+import json as _json
 import operator as _operator
 import os as _os
 import re as _re
@@ -25,19 +26,22 @@ from contextlib import contextmanager as _contextmanager
 from threading import Condition as _Condition, RLock as _RLock
 
 from . import _ffi
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable as _Callable
 
 from ._cursor import Cursor
 from ._ffi import GooseError
+from ._params import referenced_params as _referenced_params
 from ._params import Parameters as _Parameters, prepare as _prepare, statements as _statements, read_sources as _read_sources
 from ._frames import Arguments as _Arguments, TableBinding as _TableBinding, ArrayReader as _ArrayReader
 from ._stream import QueryResult, SchemaField, capsule_pointer as _capsule_pointer
 from ._workspace import embedded_workspace as _workspace
 
 if TYPE_CHECKING:  # resolved lazily at runtime, but visible to type checkers
+    from .compute import FlockSession
+    from .flock import Flock, Provisioner, Size
     from ._remote import Job, RemoteSession
 
-__all__ = ["GooseError", "Database", "Job", "QueryResult", "RemoteSession", "SchemaField", "Session", "connect", "sql", "version"]
+__all__ = ["Flock", "Size", "GooseError", "Database", "Job", "QueryResult", "RemoteSession", "SchemaField", "Session", "connect", "sql", "version"]
 
 
 def __dir__() -> list[str]:
@@ -47,6 +51,9 @@ def __dir__() -> list[str]:
 def __getattr__(name: str):
     # The remote client pulls in http.client, ssl and email; embedded sessions
     # never need it, so it is imported on first use.
+    if name in ("Flock", "Size"):
+        from . import flock
+        return getattr(flock, name)
     if name in ("Job", "RemoteSession"):
         from . import _remote
 
@@ -175,6 +182,8 @@ class Session(_Handle):
         if not isinstance(database, Database):
             raise TypeError("Session requires a Database")
         self._read_only = read_only or database._read_only
+        self._compute = database._compute
+        self._last_remote = None
         self._job_gate = _RLock()
         self._active_job = None
         self._tenant_id = "default" if tenant_id is None else tenant_id
@@ -214,7 +223,49 @@ class Session(_Handle):
                 raise GooseError("Another job is active in this session")
             return self._query(sql, params)
 
+    def _connection(self, name, *, coordinator_id=None):
+        from .compute import _connection
+        return _connection(self._compute.get(name), name, coordinator_id=coordinator_id)
+
+    def _submit_remote(self, statement, params, *, stream):
+        self._last_remote = None
+        if not self._compute:
+            return None
+        # The engine resolves CTEs, namespaces and session tables. This
+        # introspection query does not open data or disturb an active stream.
+        query = _encode("EXPLAIN PLACEMENT " + statement, "SQL")
+        placement = _json.loads(self._execute_query(query, None).fetchone()[0])
+        if placement["compute"] is None:
+            return None
+        # Reject invalid bindings before a cold start can allocate resources.
+        sql, values = _prepare(statement, _referenced_params(statement, params), remote=True)
+        remote = self._connection(placement["compute"])
+        remote.apply_workspace(placement["workspace"])
+        self._last_remote = remote
+        return remote._submit_prepared(sql, values, stream=stream)
+
+    def resume(self, compute, job_id, *, coordinator_id):
+        """Reopen a materialized job on its original connection and coordinator."""
+        from ._remote import _validate_job_reference
+        with self._borrow():
+            # An invalid reference must never reach the provider's cold-start path.
+            _validate_job_reference(job_id, coordinator_id)
+            remote = self._connection(compute, coordinator_id=coordinator_id)
+            return remote.resume(job_id, coordinator_id=coordinator_id)
+
     def _query(self, sql, params=None, *, scope=None) -> QueryResult:
+        if self._compute and self._active_job is None:
+            statements = _statements(sql)
+            if len(statements) > 1:
+                if params is not None:
+                    raise ValueError("Pass parameters to one statement at a time with remote catalogs")
+                for statement in statements[:-1]:
+                    for _ in self._query(statement, scope=scope):
+                        pass
+            sql = statements[-1]
+            job = self._submit_remote(sql, params, stream=True)
+            if job is not None:
+                return job.result()
         sql, params = _prepare(sql, params)
         args = _Parameters(params) if params is not None else None
         if ";" not in sql:
@@ -284,8 +335,15 @@ class Session(_Handle):
     def submit(self, sql, params=None):
         from ._local_job import LocalJob
         with self._job_gate:
-            if self._active_job is not None or self.progress()["phase"] in ("planning", "running"):
+            if self._active_job is not None or self._local_progress()["phase"] in ("planning", "running"):
                 raise GooseError("Another job is active in this session")
+            if self._compute:
+                statements = _statements(sql)
+                if len(statements) != 1:
+                    raise ValueError("submit expects one statement with remote catalogs")
+                remote_job = self._submit_remote(statements[0], params, stream=False)
+                if remote_job is not None:
+                    return remote_job
             job = LocalJob(self)
             self._active_job = job
             try:
@@ -300,7 +358,9 @@ class Session(_Handle):
 
     def apply_workspace(self, workspace):
         text = _encode(_workspace(workspace), "workspace")
-        with self._borrow() as handle:
+        with self._job_gate, self._borrow() as handle:
+            if self._active_job is not None:
+                raise GooseError("Another job is active in this session")
             self._check(self._lib.goose_session_apply_workspace(handle, text), handle)
 
     def import_arrow_stream(self, name, obj):
@@ -322,10 +382,19 @@ class Session(_Handle):
         self._cancel_query()
 
     def _cancel_query(self):
+        remote = self._last_remote
+        if remote is not None:
+            return remote.cancel()
         with self._borrow() as handle:
             self._check(self._lib.goose_session_cancel(handle), handle)
 
     def progress(self):
+        remote = self._last_remote
+        if remote is not None:
+            return remote.progress()
+        return self._local_progress()
+
+    def _local_progress(self):
         with self._borrow() as handle:
             data = _ffi.Progress(struct_size=_C.sizeof(_ffi.Progress))
             self._check(self._lib.goose_session_progress(handle, _C.byref(data)), handle)
@@ -338,8 +407,10 @@ class Database(_Handle):
     """An embedded database with a default session and independently openable sessions."""
 
     def __init__(self, uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None,
-                 scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None):
+                 scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None,
+                 compute=None):
         self._default = None
+        self._compute = dict(compute or {})
         self._read_only = read_only
         self._memory_limit_bytes = memory_limit_bytes
         self._num_threads = num_threads
@@ -397,6 +468,9 @@ class Database(_Handle):
     def submit(self, sql, params=None):
         return self._default.submit(sql, params)
 
+    def resume(self, compute, job_id, *, coordinator_id):
+        return self._default.resume(compute, job_id, coordinator_id=coordinator_id)
+
     def import_arrow_stream(self, name, obj):
         self._default.import_arrow_stream(name, obj)
 
@@ -410,10 +484,27 @@ class Database(_Handle):
 
 
 def connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None,
-            allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None, token=None,
-            timeout=30, tls_ca_file=None, ssl_context=None) -> Database | RemoteSession:
+            allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None,
+            token: str | _Callable[[], str] | None = None,
+            timeout=30, tls_ca_file=None, ssl_context=None, compute=None, flock: str | Flock | None = None,
+            size: str | Size | None = None, max_nodes: int | None = None,
+            provider: Provisioner | None = None) -> Database | RemoteSession | FlockSession:
+    if size is None and (max_nodes is not None or provider is not None):
+        raise ValueError("max_nodes and provider require size")
+    if size is not None and (flock is not None or compute is not None):
+        raise ValueError("Choose size or an existing compute binding")
+    if flock is not None or size is not None:
+        if (uri != ":memory:" or read_only or not allow_local_paths or timeout != 30 or
+                any(v is not None for v in (workspace, memory_limit_bytes, num_threads, scratch_dir,
+                                            tenant_id, tenant_weight, token, tls_ca_file, ssl_context))):
+            raise ValueError("A Flock uses the workspace and credentials of its compute binding")
+        from .compute import FlockSession
+
+        if size is not None:
+            return FlockSession._temporary(size, max_nodes, provider)
+        return FlockSession(flock, compute)
     if isinstance(uri, str) and uri.startswith(("http://", "https://")):
-        if any(v is not None for v in (memory_limit_bytes, num_threads, scratch_dir, tenant_weight)) or read_only or not allow_local_paths:
+        if any(v is not None for v in (memory_limit_bytes, num_threads, scratch_dir, tenant_weight, compute)) or read_only or not allow_local_paths:
             raise ValueError("Embedded session options cannot be applied to a remote coordinator")
         from ._remote import RemoteSession
 
@@ -423,7 +514,7 @@ def connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_thre
         raise ValueError("HTTP credentials and TLS configuration require a remote endpoint")
     return Database(uri, workspace=workspace, memory_limit_bytes=memory_limit_bytes, num_threads=num_threads,
                     scratch_dir=scratch_dir, allow_local_paths=allow_local_paths, read_only=read_only,
-                    tenant_id=tenant_id, tenant_weight=tenant_weight)
+                    tenant_id=tenant_id, tenant_weight=tenant_weight, compute=compute)
 
 
 def sql(sql, params=None) -> QueryResult:

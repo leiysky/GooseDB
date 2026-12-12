@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod placement;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -552,6 +554,14 @@ impl Session {
         let Some(last) = prior.next_back() else {
             exn::bail!(DataFrameError::invalid_sql(empty_error));
         };
+        if let Some(target) = placement::explain_target(&sql[last.clone()]) {
+            if prior.len() > 0 || !tables.is_empty() {
+                exn::bail!(DataFrameError::invalid_sql(
+                    "EXPLAIN PLACEMENT requires one statement"
+                ));
+            }
+            return self.explain_placement(target);
+        }
         if !tables.is_empty() && prior.len() > 0 {
             exn::bail!(DataFrameError::invalid_sql(
                 "Table bindings apply to a single read query"
@@ -679,6 +689,12 @@ impl Session {
             ctx.refresh_shared_catalog(&shared);
         }
         ctx.clear_adhoc_sources();
+        if let Some(route) = placement::resolve(ctx, sql)? {
+            exn::bail!(DataFrameError::invalid_sql(format!(
+                "Remote query requires compute '{}'. Configure the connection in the client",
+                route.compute
+            )));
+        }
         let statement = ctx.bound_sql(sql)?;
         if scoped
             && !matches!(&statement, SqlStatement::Query(plan) if !matches!(plan, LogicalPlan::Sink { .. }))

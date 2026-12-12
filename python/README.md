@@ -1,18 +1,61 @@
 # pygoose Python Bindings
 
-Zero-dependency Python 3.10+ client (`dependencies = []`) for local goose databases and remote HTTP coordinators.
+Run SQL in Python 3.10+ or send it to a GooseDB coordinator. `pygoose` has no third-party Python runtime dependencies.
 
 ## Installation
 
-Platform wheels (`py3-none-manylinux_2_28_*`, `py3-none-macosx_14_0_arm64`) bundle `libgoose_dataframe`; for source builds, compile `libgoose_dataframe` (or pass `GOOSE_NO_BUNDLE_LIB=1` for remote-only installs):
+Install the platform wheel and query the built-in sample. Linux `manylinux_2_28` and macOS 14+ Apple silicon wheels bundle the native library.
+
+If you already have a virtual environment active, skip the first two lines.
 
 ```sh
-uv pip install pygoose                                 # from PyPI (equivalent: pip install pygoose)
-uv pip install ./pygoose-<version>-py3-none-<platform>.whl   # prebuilt wheel
-cargo build --release --locked -p goose-dataframe && uv pip install -e ./python   # from source
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install pygoose
 ```
 
-Lookup order: `GOOSE_LIB_PATH` → bundled `pygoose/_lib/libgoose_dataframe.{dylib,so,dll}` → `target/release/` → `target/debug/`.
+```python
+import pygoose
+
+query = "SELECT r_name FROM sample.tpch.region ORDER BY r_name"
+pygoose.sql(query).show()
+```
+
+You should see five regions. No server, data files or optional packages are needed.
+
+### Build from a checkout
+
+Use a virtual environment and run these commands from the repository root. For a downloaded wheel, pass its path to `python3 -m pip install`.
+
+```sh
+cargo build --release --locked -p goose-dataframe
+python3 -m pip install -e ./python
+```
+
+For a remote-only installation from source, run `GOOSE_NO_BUNDLE_LIB=1 python3 -m pip install ./python`. Direct HTTP connections use the Python standard library. Embedded connections need the native library.
+
+The library lookup order is `GOOSE_LIB_PATH` → bundled `pygoose/_lib/libgoose_dataframe.{dylib,so,dll}` → `target/release/` → `target/debug/`.
+
+## Run queries on a local Flock
+
+With a matching `goose` CLI on your path or specified by `GOOSE_BIN`, start a read-only coordinator on the first query. Closing the Flock stops its processes. Keep the original coordinator alive while reading results.
+
+```python
+import pygoose
+from pygoose import compute
+
+print(compute.sizes())  # Sizes that fit on this host
+with pygoose.connect(size=pygoose.Size(cpu=1, memory="1GiB")) as db:
+    print(db.sql("SELECT 42").fetchone())  # (42,)
+
+# On a host with at least 4 logical CPUs and 16 GiB of memory
+with pygoose.Flock("analytics", size="XS") as pool:
+    print(pool.describe())
+    with pygoose.connect(flock="analytics") as db:
+        print(db.sql("SELECT sum(x) FROM range(0, 10) t(x)").fetchone())  # (45,)
+```
+
+Size sets execution threads and the memory limit per node. The default is one node. Increase the size to run on a larger node, or set `max_nodes` to allow more nodes of the same size. The cap includes the coordinator. All local nodes share the host. Closing the owner connection releases an anonymous Flock. A named Flock lasts until its context exits and can suspend while idle.
 
 ## Local Database, `Goosefile` & Sessions
 
@@ -41,7 +84,9 @@ with pygoose.connect("./demo.goose", workspace='set timezone = "UTC"', memory_li
 `show(max_rows=20, *, file=None)`, `format_table(max_rows=20)`, and `_repr_html_()` retain their displayed preview batches so `.fetchone()`, `.fetchmany(n)`, `.fetchall()`, `.to_arrow()` (`.arrow()`), `.to_polars()` (`.pl()`), `.to_pandas()` (`.df()`), `.to_pylist()`, and `.to_pydict()` still read the complete stream; `db.cursor()` provides PEP 249 `execute()` / `executemany()` / `fetchone()` / `fetchmany()` / `fetchall()` compatibility. Local reads can also resolve a Python dataframe variable by name for a single query.
 
 ```python
-import pyarrow as pa, polars as pl, goose
+import polars as pl
+import pyarrow as pa
+import pygoose
 
 with pygoose.connect(read_only=True) as db:
     db.import_arrow_stream("events", pa.table({"id": pa.array([1, 2, 3], type=pa.uint64()), "raw": [b"\x01\x02", b"\xff", None]}))
@@ -50,27 +95,29 @@ with pygoose.connect(read_only=True) as db:
     polars_df = pl.DataFrame(db.sql("SELECT k, v * 2 AS doubled FROM metrics ORDER BY k"))
 ```
 
-Pass a Polars frame directly to `register()`. goose accepts Arrow `Utf8View` columns and copies the imported data into session-owned vectors. For several queries over the same frame, register it once and reuse the table name. If only a few columns are needed, select those columns before registration to reduce the amount copied.
+Pass a Polars frame directly to `register()`. GooseDB accepts Arrow `Utf8View` columns and copies the imported data into session-owned vectors. For several queries over the same frame, register it once and reuse the table name. If only a few columns are needed, select those columns before registration to reduce the amount copied.
 
 Inputs support Arrow streams (`__arrow_c_stream__`), Arrow arrays (`__arrow_c_array__`, including `pyarrow.RecordBatch`), `__dataframe__` interchange objects and `polars.LazyFrame`. Dictionary values, nested `Variant` values and UTC microsecond timestamps are supported. `QueryResult` exports an Arrow C stream.
 
 ## Remote Coordinator & Async Jobs
 
-Pass an HTTP(S) URL to stream Arrow IPC via Python stdlib without loading `libgoose_dataframe`:
+To start your own coordinator, [build the CLI](../README.md#build-from-source) separately and run `goose serve --http 127.0.0.1:8080` in another terminal. The following query runs on that coordinator and prints a count of five. Stop the server with Ctrl+C when finished.
 
 ```python
-import os, goose
+import pygoose
 
-with pygoose.connect("https://goose.example.com", token=os.environ["GOOSE_TOKEN"]) as db:
+with pygoose.connect("http://127.0.0.1:8080") as db:
     job = db.submit("SELECT COUNT(*) AS regions FROM sample.tpch.region")
     print(job.wait(timeout=10).result().to_pydict())
 ```
 
-Both local and remote sessions support `submit()` (`Job`: `job_id`, `state`, `progress()`, `wait()`, `result()`, `cancel()`), `cursor()`, `workspace` dicts/DSL/files (`RemoteSession.mount()` / `.unmount()`), `tenant_id`, `timeout`, `tls_ca_file`, and `ssl_context`. [Python guide](../docs/embed/python.md)
+Both embedded and remote sessions support background jobs, cursors and workspaces. Remote connections also accept `token`, `timeout`, `tls_ca_file` and `ssl_context`. For a shared coordinator, use HTTPS and supply credentials separately.
+
+To keep local tables in Python and send reads of one catalog to a remote service, follow [From local to cluster](../docs/guide/local-to-cluster.md). The walkthrough uses the current checkout for named compute connections and shows how to save a job reference, resume it and fetch a page. See the [Python guide](../docs/guide/embed/python.md) for the full connection options.
 
 ## API Reference
 
-Exports (`dir(goose) == sorted(goose.__all__)`): `GooseError`, `Database`, `Job`, `QueryResult`, `RemoteSession`, `SchemaField`, `Session`, `connect`, `sql`, `version`.
+Exports (`dir(pygoose) == sorted(pygoose.__all__)`): `GooseError`, `Database`, `Job`, `QueryResult`, `RemoteSession`, `SchemaField`, `Session`, `connect`, `sql`, `version`.
 
 | Symbol | Contract |
 | --- | --- |

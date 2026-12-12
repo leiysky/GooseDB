@@ -1080,13 +1080,16 @@ impl ResultData {
         }
     }
 
-    pub(super) fn into_table_source(self, alias: String) -> Arc<dyn TableSource> {
+    pub(super) fn into_table_source(
+        self,
+        alias: String,
+        stage_budget: &mut usize,
+    ) -> Arc<dyn TableSource> {
         match self.storage {
-            Storage::Inline(batches) => Arc::new(goose_io::MemoryTableSource::new(
-                alias,
-                (*self.schema).clone(),
-                (*batches).clone(),
-            )),
+            Storage::Inline(batches) => Arc::new(
+                goose_io::MemoryTableSource::new(alias, (*self.schema).clone(), (*batches).clone())
+                    .with_stage_budget(stage_budget),
+            ),
             Storage::Parquet(src, guard) => Arc::new(MaterializedParquetTableSource {
                 alias,
                 schema: self.schema,

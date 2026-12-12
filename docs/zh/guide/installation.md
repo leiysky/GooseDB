@@ -1,19 +1,21 @@
 ---
 title: 安装与构建
-description: GooseDB 0.1 预览阶段的安装与源码构建指南，涵盖 pygoose Python 包、goose CLI、C11 动态/静态库、Docker Compose 集群与远程客户端。
+description: GooseDB 安装与源码构建指南，涵盖 pygoose Python 包、goose CLI、C11 动态/静态库、Docker Compose 集群与远程客户端。
 ---
 
 # 安装与构建
 
-GooseDB 目前处于 `0.1` 正式版发布前的预览阶段，尚未在 GitHub Releases 发布带版本号的预编译二进制压缩包。下面汇总当前可直接使用的安装、源码构建与容器运行方式。
+安装 `pygoose` 后就能在 Python 进程内查询文件或连接远端服务。要启动 Coordinator 或从终端执行 SQL，请单独构建 `goose` 命令行工具或使用 Docker Compose。
 
 | 目标组件 | 获取方式 | 环境要求 |
 | --- | --- | --- |
 | **Python（`pygoose`）** | `pip install pygoose`（PyPI 预编译 Wheel） | `Python 3.10+`，零第三方 Python 依赖 |
 | **`goose` CLI** | 从源码 `cargo build --locked --release -p goose-cli` | `Rust 1.98.0+` |
 | **C11 库与头文件（`goose.h`）** | 从源码 `cargo build --locked --release -p goose-dataframe` 或 Docker `cabi` 目标 | `Rust 1.98.0+` 或 Docker |
-| **本地无状态集群** | `docker compose -f deploy/compose.yaml up --build` | Docker 与 Docker Compose |
+| **本地集群** | `docker compose -f deploy/compose.yaml up --build` | Docker 与 Docker Compose |
 | **TypeScript 与 Go 远程客户端** | 从源码仓库 `sdks/typescript` 与 `sdks/go` 引用 | `Node.js 24+` 或 `Go 1.22+` |
+
+开发版的目录路由和作业恢复需要[用同一份源码构建命令行和 Python 客户端](/zh/guide/local-to-cluster)。
 
 ## Python 包（`pygoose`）
 
@@ -25,7 +27,9 @@ GooseDB 目前处于 `0.1` 正式版发布前的预览阶段，尚未在 GitHub 
 使用 `pip` 或 `uv` 安装并验证内置引擎版本：
 
 ```sh
-pip install pygoose
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install pygoose
 python3 -c 'import pygoose; print(pygoose.version()); pygoose.sql("CALL tpch(6)").show()'
 ```
 
@@ -59,9 +63,9 @@ docker build --target cabi --output dist .
 
 完整的 12 个导出符号与内存所有权约定请参阅 [C ABI 与 Rust 嵌入](/zh/guide/embed/c-abi-and-rust)。
 
-## 本地无状态集群（Docker Compose）
+## 本地集群（Docker Compose）
 
-仓库内置的 `deploy/compose.yaml` 会从本地源码构建单镜像并启动 1 个无状态 Coordinator 与 2 个直连 TCP Worker，同时自动挂载 `http://127.0.0.1:8080/` 上的离线 Web Console：
+仓库内置的 `deploy/compose.yaml` 会从本地源码构建单镜像并启动 1 个 Coordinator 与 2 个直连 TCP Worker，同时自动挂载 `http://127.0.0.1:8080/` 上的离线 Web Console：
 
 ```sh
 git clone https://github.com/GeeseLabs/GooseDB.git
@@ -69,7 +73,7 @@ cd GooseDB
 docker compose -f deploy/compose.yaml up --build
 ```
 
-默认客户端开发令牌为 `goose-dev-token`，集群内部 Worker 注册令牌为 `goose-dev-cluster-token`，均可在启动前通过环境变量 `GOOSE_CLIENT_TOKEN` 与 `GOOSE_CLUSTER_TOKEN` 覆盖。生产部署与多节点拓扑请参阅 [Coordinator 与 Worker 集群](/zh/guide/cluster/coordinator-and-workers)。
+默认只在本机回环地址发布服务。可以用 `GOOSE_HTTP_PORT=127.0.0.1:9090` 更改宿主机端口。默认客户端开发令牌为 `goose-dev-token`，集群内部 Worker 注册令牌为 `goose-dev-cluster-token`，均可在启动前通过环境变量 `GOOSE_CLIENT_TOKEN` 与 `GOOSE_CLUSTER_TOKEN` 覆盖。生产部署与多节点拓扑请参阅 [Coordinator 与 Worker 集群](/zh/guide/cluster/coordinator-and-workers)。
 
 ## TypeScript 与 Go 远程客户端
 

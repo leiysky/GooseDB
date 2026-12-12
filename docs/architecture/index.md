@@ -64,6 +64,10 @@ Full dependency matrix and host-access rules: [Crate boundaries](/architecture/c
 | Observability | `EXPLAIN ANALYZE`, `goose profile`, `goose-flow-v0` live trace sampling, and Prometheus `/metrics`. | [Observability](/architecture/observability) |
 | Verification | Differential row-wise oracle, four-mode `.slt` suites, adversarial fuzzing, and release gates. | [Testing](/architecture/testing) |
 
+## On-demand compute
+
+[Flock compute control plane](/architecture/compute-control-plane) describes lazy coordinator startup, worker scaling and the lifetime of job references.
+
 ## Repository summary and verification
 
 A compact single-file summary lives in [ARCHITECTURE.md](https://github.com/GeeseLabs/GooseDB/blob/main/ARCHITECTURE.md) at the repository root. Every engine and documentation change is checked against the verification gates in the [Contributing guide](/contributing/) and [CONTRIBUTING.md](https://github.com/GeeseLabs/GooseDB/blob/main/CONTRIBUTING.md#verification-gates).

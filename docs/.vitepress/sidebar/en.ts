@@ -51,6 +51,7 @@ export const sidebarEn: DefaultTheme.Sidebar = {
       items: [
         { text: 'What is GooseDB?', link: '/guide/' },
         { text: 'Quickstart', link: '/guide/quickstart' },
+        { text: 'From local to cluster', link: '/guide/local-to-cluster' },
         { text: 'Installation & platforms', link: '/guide/installation' },
       ],
     },
@@ -73,9 +74,10 @@ export const sidebarEn: DefaultTheme.Sidebar = {
       ],
     },
     {
-      text: 'Stateless cluster',
+      text: 'Cluster operations',
       items: [
         { text: 'Coordinator & workers', link: '/guide/cluster/coordinator-and-workers' },
+        { text: 'Connect a compute provider', link: '/guide/cluster/provisioning' },
         { text: 'Security & deployment', link: '/guide/cluster/security-and-deployment' },
         { text: 'Operations runbook', link: '/guide/cluster/operations-runbook' },
       ],
@@ -144,6 +146,7 @@ export const sidebarEn: DefaultTheme.Sidebar = {
       items: [
         { text: 'Distributed execution', link: '/architecture/distributed' },
         { text: 'Coordinator service and CLI', link: '/architecture/coordinator' },
+        { text: 'Flock control plane', link: '/architecture/compute-control-plane' },
       ],
     },
     {

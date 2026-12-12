@@ -30,6 +30,43 @@ goose workspace fmt --write
 In the SQL REPL, inspect session values with `.settings` or `.settings stage_execution_mode`. Enter `set stage_execution_mode = "batch";` to override the value for future queries and `unset stage_execution_mode;` to restore the loaded workspace value. Each submitted remote job retains its own settings. The coordinator validates edits before the REPL records them. The existing `.set` command controls terminal display settings.
 
 
+## Read local and remote catalogs in one session
+
+Bind a catalog to a named connection in the region where the data lives. The coordinator must already expose a catalog with the same name. To try this example, add `mount prod sample "tpch"` to its server workspace.
+
+Save these two lines in the client Goosefile.
+
+```hcl
+mount prod remote "sg"
+mount files directory "./data" { read_only = true }
+```
+
+Define the destination and token file in a trusted `client.toml`. Use letters, digits and underscores for the connection name, starting with a letter or underscore.
+
+```toml
+[connection.sg]
+endpoint = "https://sg.example.com"
+token_file = "./token"
+```
+
+```sh
+goose sql --config client.toml -w Goosefile
+```
+
+```sql
+SELECT 1;
+EXPLAIN PLACEMENT SELECT count(*) FROM prod.region;
+SELECT count(*) FROM prod.region;
+SELECT * FROM files.customers LIMIT 5;
+```
+
+The first query runs locally. The second returns `{"compute":"sg","workspace":{}}` without contacting the coordinator or opening tables. The third returns 5 from the remote sample catalog. The last reads a local file such as `data/customers.csv`. Substitute your own table name.
+
+- Select the workspace explicitly with `-w`, `GOOSE_WORKSPACE` or a trusted `client.workspace` setting. The CLI accepts connections from user, system or explicit `--config` files. Automatic project discovery alone cannot enable offload.
+- A read can reference several catalogs on the same connection. With `use prod`, unqualified names resolve there after registered session tables. Paths and table functions count as local sources. Mixed sources, multiple connections and remote writes fail before submission.
+- The client sends SQL, bound parameters, the applicable default namespace and native settings. Local mounts, storage secrets and `custom.*` settings stay on the client. Remote job workspaces reject `remote` declarations. Connection errors propagate to the caller.
+- Submit a background job with `goose sql --config client.toml -w Goosefile --detach -c 'SELECT * FROM prod.region'`. The CLI prints a numeric ID scoped to the lifetime of the original coordinator. Fetch the result from that coordinator with `goose job --config client.toml --connection sg result <id>`. See the [Python example](/guide/embed/python).
+
 ## Example `Goosefile`
 
 ```hcl
@@ -71,7 +108,7 @@ mount demo sample "tpch" { sf = 0.1 }
 | `use <catalog>[.<namespace>]` | File & REPL | Set default catalog (and optional namespace) for unqualified table names |
 | `set <key> = <scalar>` | File & REPL | Set a session variable |
 | `secret <id> <kind> { ... }` | File & REPL | Declare a scoped credential (`s3`, `aws`, `r2`, `gcs`, `azure`, `bearer`, `oauth2`, `iceberg`) |
-| `mount <alias> <kind> "<uri>" [{ ... }]` | File & REPL | Register a lazy catalog mount (`goose`, `directory`, `iceberg`, `iceberg_rest`, `sample`) |
+| `mount <alias> <kind> "<uri>" [{ ... }]` | File & REPL | Register a lazy catalog mount (`goose`, `directory`, `iceberg`, `iceberg_rest`, `sample`, `remote`) |
 | `unmount <alias>` | REPL only | Remove a mount (restores built-in `sample` if shadowed) |
 | `unset <key>` | REPL only | Clear a session setting |
 
@@ -150,6 +187,7 @@ Longest path-component `scope` prefix wins (unscoped object secrets narrow to th
 | `directory` | Local or object-store directory (`.parquet`, `.csv`, `.tsv`, `.jsonl`, `.ndjson`, `.goose`, custom plugins) | Optional (`read_only = true`) | `read_only`, `auth` |
 | `iceberg` | Registered Iceberg tables in a local or object-store warehouse | Optional (`read_only = true`) | `read_only`, `auth` |
 | `iceberg_rest` | Apache Iceberg REST catalog (`None`, `Bearer`, `OAuth2`, `vended-credentials`) | Optional (`read_only = true`) | `read_only`, `warehouse`, `prefix`, `endpoint`, `auth` (`secret.<id>` or `auth.passthrough`) |
+| `remote` | Client binding to a same-named coordinator catalog | Read-only | None |
 | `sample` | Built-in sample dataset (`tpch`, `telemetry`, `market`) | **Always `true`** | `read_only`, `sf` (`scale_factor`), `seed` |
 
 A writable `iceberg` mount can register existing tables anywhere under its warehouse. After `mount lake iceberg "s3://analytics/warehouse"`, run:

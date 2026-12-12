@@ -248,6 +248,11 @@ impl WorkspaceSecret {
     }
 }
 impl WorkspaceMount {
+    /// Client-side catalog binding. The physical mount lives on the coordinator.
+    pub fn compute(&self) -> Option<&str> {
+        (self.kind == "remote").then_some(&self.uri)
+    }
+
     pub fn compile(
         &self,
         name: &str,
@@ -329,7 +334,45 @@ pub struct SessionSettings {
     pub overrides: std::collections::BTreeSet<String>,
 }
 
+/// A client resolves the connection locally and forwards just the projected workspace.
+/// Storage mounts and host credentials remain in the original workspace.
+#[derive(Debug, Serialize)]
+pub struct RemoteRoute {
+    pub compute: String,
+    pub workspace: WorkspaceSpec,
+}
+
 impl WorkspaceSpec {
+    pub fn remote_route(&self, compute: &str) -> RemoteRoute {
+        let mut workspace = WorkspaceSpec::default();
+        if let Some(db) = &self.database
+            && self
+                .mounts
+                .get(db.split('.').next().unwrap_or_default())
+                .and_then(WorkspaceMount::compute)
+                == Some(compute)
+        {
+            workspace.database = Some(db.clone());
+        }
+        for (key, value) in &self.settings {
+            if SETTINGS.contains(&key.as_str()) {
+                workspace.settings.insert(key.clone(), value.clone());
+            }
+        }
+        RemoteRoute {
+            compute: compute.to_owned(),
+            workspace,
+        }
+    }
+
+    /// Machine-readable EXPLAIN PLACEMENT output, also available through Arrow.
+    pub fn placement_json(route: Option<&RemoteRoute>) -> String {
+        route.map_or_else(
+            || r#"{"compute":null}"#.to_owned(),
+            |r| serde_json::to_string(r).expect("route fields are JSON values"),
+        )
+    }
+
     /// Decode an untrusted envelope directly under remote policy.
     pub fn from_remote_json(value: Value) -> exn::Result<Self, IoError> {
         let fields: WorkspaceFields = serde_json::from_value(value)
@@ -582,6 +625,24 @@ impl WorkspaceSpec {
                 || mount.kind != mount.kind.to_ascii_lowercase()
             {
                 exn::bail!(IoError::invalid_sql("Invalid mount identifier"));
+            }
+            if let Some(compute) = mount.compute() {
+                if posture != WorkspacePosture::TrustedHost {
+                    exn::bail!(IoError::invalid_sql(
+                        "Remote catalog bindings are client-only"
+                    ));
+                }
+                if !ident(compute) || mount.auth.is_some() || !mount.options.is_empty() {
+                    exn::bail!(IoError::invalid_sql(format!(
+                        "Remote mount '{name}' expects a named connection without credentials or options"
+                    )));
+                }
+                if matches!(name.as_str(), "information_schema" | "sample") {
+                    exn::bail!(IoError::invalid_sql(format!(
+                        "Reserved remote mount '{name}'"
+                    )));
+                }
+                continue;
             }
             let compiled = mount.compile(name, posture, &LocationPolicy::default())?;
             if let Some(secret_name) = &compiled.secret_name {

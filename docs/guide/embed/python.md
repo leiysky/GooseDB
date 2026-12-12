@@ -1,25 +1,27 @@
 ---
 title: Python (pygoose)
-description: Embed GooseDB in Python 3.10+ with zero dependencies, exchange Apache Arrow streams zero-copy with pyarrow, Polars, and pandas, and run remote coordinator jobs.
+description: Query local data in Python, use Arrow streams with dataframes and submit jobs to a remote coordinator.
 ---
 
 # Python (`pygoose`)
 
-`pygoose` is a zero-dependency Python (`3.10+`) client that embeds GooseDB in-process over the Arrow C Stream ABI and connects to remote `goose serve` coordinators over Python's standard HTTP stack.
+Use `pygoose` with Python 3.10+ to query files in your process or connect to a coordinator over HTTP. The client requires no third-party Python packages.
 
 ## Installation
 
 Install the prebuilt wheel from PyPI (bundles `libgoose_dataframe` on Linux `x86_64`/`aarch64` with `glibc >= 2.28` and macOS `14+` Apple silicon):
 
 ```sh
-pip install pygoose
+python3 -m pip install pygoose
 ```
 
 For source builds, custom `GOOSE_LIB_PATH` overrides, or remote-only environments (`GOOSE_NO_BUNDLE_LIB=1`), see [Installation & Platforms](/guide/installation).
 
+For named compute connections and job recovery, [build from the same checkout as the coordinator](/guide/local-to-cluster).
+
 ## In-Process Queries, `Goosefile` & Concurrent Sessions
 
-Open an in-memory engine (or pass a `Goosefile` mounting local and cloud Parquet/Iceberg catalogs), bind typed `$name` or `?` parameters, and spawn isolated Copy-on-Write sessions sharing the same object cache and fair scheduler:
+Open an in-memory database with an inline workspace or pass a `Goosefile` path to mount local and cloud data. Child sessions share the object cache and scheduler while keeping their own settings.
 
 Passing a file path to `connect` or `apply_workspace` resolves local mounts and credential files relative to the Goosefile directory. Inline DSL uses the working directory. A file follows the [workspace declaration rules](/reference/workspace-dsl) even when applied to an open session.
 
@@ -30,14 +32,14 @@ import pygoose
 pygoose.sql("CALL tpch(6)").show()
 
 with pygoose.connect(
-    workspace="./Goosefile",
+    workspace='set timezone = "UTC"',
     memory_limit_bytes=512 * 1024 * 1024,
     num_threads=4,
-    scratch_dir="/var/tmp/goose-py",
+    scratch_dir="./goose-py",
     tenant_id="analytics",
     tenant_weight=200,
 ) as db:
-    db.apply_workspace('set timezone = "UTC"')
+    db.apply_workspace('set timezone = "Asia/Shanghai"')
 
     res = db.sql(
         """
@@ -61,9 +63,37 @@ with pygoose.connect(
 - **Parameter & cursor support**: Parameter mappings and positional sequences accept numbers, strings, `bytes`, `Decimal`, `date`, `datetime`, `UUID`, and lists. Call `db.cursor()` for DB-API 2.0 methods (`execute`, `executemany`, `fetchone`, `fetchall`).
 - **Thread-safe control**: Another thread can poll `db.progress()` or call `db.cancel()` while a query is running.
 
-## Zero-Copy Arrow, Polars & pandas Interop
+## Run local and remote queries in one connection
 
-`QueryResult` implements `__arrow_c_stream__` and built-in `.to_arrow()`, `.to_polars()`, and `.to_pandas()` exporters. Conversely, `db.register(name, obj)` (alias `import_arrow_stream`) imports Arrow tables, RecordBatch readers, Polars DataFrames/LazyFrames, and pandas DataFrames without intermediate serialization:
+For a complete example with two local processes, follow [From local to cluster](/guide/local-to-cluster). These features use the current checkout of the bindings, native library and coordinator.
+
+For a shared cluster, replace the example URL with your own HTTPS endpoint and set `SG_TOKEN`. The coordinator needs a `prod` catalog. Use `mount prod sample "tpch"` on the server for the example counts. The inline client workspace below can also live in a [Goosefile](/reference/workspace-dsl).
+
+```python
+import os
+import pygoose
+
+def connect():
+    sg = pygoose.connect("https://sg.example.com", token=os.environ["SG_TOKEN"])
+    return pygoose.connect(workspace='mount prod remote "sg"', compute={"sg": sg})
+
+with connect() as db:
+    print(db.sql("SELECT 1").fetchone())
+    job = db.submit("SELECT r_regionkey AS k FROM prod.region ORDER BY k")
+    reference = job.reference
+
+with connect() as db:
+    job = db.resume("sg", **reference)
+    db.register("page", job.preview(2, offset=1))
+    print(db.sql("SELECT sum(k) FROM page").fetchone())     # (3,)
+    print(job.sql("SELECT count(*) FROM prior").fetchone())  # (5,)
+```
+
+Use `sql()` for streaming and `submit()` for retained results. A reference contains only the job and coordinator IDs. Resuming requires access to the original coordinator and an unexpired result. Follow-up queries read the result as `prior` and obey the server's input row and byte limits.
+
+## Arrow, Polars and pandas interoperability
+
+Install `pyarrow` and `polars` to run this example. `QueryResult` implements `__arrow_c_stream__` and built-in `.to_arrow()`, `.to_polars()`, and `.to_pandas()` exporters. Conversely, `db.register(name, obj)` (alias `import_arrow_stream`) imports Arrow tables, RecordBatch readers, Polars DataFrames/LazyFrames, and pandas DataFrames without intermediate serialization:
 
 ```python
 import polars as pl

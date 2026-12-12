@@ -1,6 +1,11 @@
 # Multi-stage build for Linux amd64 and arm64. The default target runs Goose.
 FROM rust:1-slim-bookworm AS builder
 
+# The Linux allocator builds jemalloc from source.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends make \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /src
 COPY Cargo.toml Cargo.lock README.md ./
 COPY .cargo ./.cargo
@@ -26,7 +31,8 @@ FROM debian:bookworm-slim AS base
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --create-home goose
+    && useradd --system --uid 10001 --create-home goose \
+    && install -d -o goose -g goose -m 0700 /scratch
 
 USER goose
 WORKDIR /home/goose

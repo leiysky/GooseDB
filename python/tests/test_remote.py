@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import io
+import json
 import os
 import queue
 import re
@@ -21,6 +22,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -32,6 +34,7 @@ if os.environ.get("GOOSE_TEST_INSTALLED") != "1":
 import pygoose as goose
 from pygoose._ipc import Reader
 from pygoose._remote import _HttpError, _ResultBody
+from pygoose.compute import OnDemandCompute
 
 
 class RemoteStreamTest(unittest.TestCase):
@@ -100,13 +103,23 @@ def _goose_binary():
     return default if default.is_file() else None
 
 
-def _start_coordinator(binary, token, timeout=15):
+def _start_coordinator(binary, token=None, timeout=15, *, workspace=None, config=None):
     """Serve an authenticated loopback coordinator; return its endpoint and a stop function."""
     scratch = tempfile.TemporaryDirectory()
-    token_file = Path(scratch.name, "token")
-    token_file.write_text(token, encoding="utf-8")
+    if config is None:
+        token_file = Path(scratch.name, "token")
+        token_file.write_text(token, encoding="utf-8")
+        flags = ["--token-file", str(token_file)]
+    else:
+        config_file = Path(scratch.name, "server.toml")
+        config_file.write_text(config, encoding="utf-8")
+        flags = ["--config", str(config_file)]
     env = {k: v for k, v in os.environ.items() if not k.startswith("GOOSE_")}
-    proc = subprocess.Popen([str(binary), "serve", "--http", "127.0.0.1:0", "--token-file", str(token_file),
+    if workspace:
+        path = Path(scratch.name, "Goosefile")
+        path.write_text(workspace, encoding="utf-8")
+        flags.extend(["-w", str(path)])
+    proc = subprocess.Popen([str(binary), "serve", *flags, "--http", "127.0.0.1:0",
                              "--threads", "2"], cwd=scratch.name, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     ready = queue.Queue()
@@ -197,6 +210,10 @@ class RemoteTest(unittest.TestCase):
                 self.assertEqual(job.wait(5).state, "SUCCEEDED")
                 self.assertIsInstance(job.progress(), dict)
                 self.assertEqual(job.stage_execution_mode, "batch")
+                self.assertEqual(job.routing_mode, "LocalScaleUp")
+                self.assertEqual(job.routing_reason, "below_threshold")
+                self.assertEqual((job.needed_workers, job.pool_wait_ms, job.provisioning_ms), (0, 0, 0))
+                self.assertIn("LocalScaleUp", job._repr_html_())
                 self.assertGreaterEqual(job.wall_ms, 0)
                 self.assertGreaterEqual(job.queue_ms, 0)
                 self.assertGreaterEqual(job.elapsed_ms, job.queue_ms)
@@ -308,3 +325,136 @@ class RemoteTest(unittest.TestCase):
         ):
             with self.assertRaises(goose.GooseError):
                 Reader(io.BytesIO(empty_or_truncated), lambda: None)
+
+
+class PlacementTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.binary = _goose_binary()
+        if cls.binary is None:
+            raise unittest.SkipTest("build the goose CLI or set GOOSE_BIN for placement integration tests")
+        cls.token = "placement-test-fixture"
+        cls.endpoint, stop = _start_coordinator(cls.binary, cls.token, workspace='mount prod sample "tpch"')
+        cls.addClassCleanup(stop)
+
+    def connect(self):
+        remote = goose.connect(self.endpoint, token=self.token)
+        self.addCleanup(remote.close)
+        return goose.connect(workspace='mount prod remote "sg"', compute={"sg": remote})
+
+    def test_on_demand_coordinator_lifecycle_with_read_only_identity(self):
+        config = """
+            [[auth.tokens]]
+            subject = "reader"
+            tenant = "team"
+            token = "reader-first"
+            scopes = ["query:read"]
+            [[auth.tokens]]
+            subject = "reader"
+            tenant = "team"
+            token = "reader-rotated"
+            scopes = ["query:read"]
+            [[auth.tokens]]
+            subject = "colleague"
+            tenant = "team"
+            token = "other-reader"
+            scopes = ["query:read"]
+        """
+        token = "reader-first"
+        events = []
+
+        @contextmanager
+        def start():
+            endpoint, stop = _start_coordinator(self.binary, config=config, workspace='mount prod sample "tpch"')
+            events.append("start")
+            try:
+                with goose.connect(endpoint, token=lambda: token) as remote:
+                    yield remote
+            finally:
+                stop()
+                events.append("stop")
+
+        query = "SELECT count(*) FROM prod.region"
+        workspace = 'mount prod remote "lake"'
+        with OnDemandCompute(start) as pool:
+            with goose.connect(workspace=workspace, compute={"lake": pool}) as db:
+                self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
+                self.assertEqual(json.loads(db.sql("EXPLAIN PLACEMENT " + query).fetchone()[0])["compute"], "lake")
+                with self.assertRaisesRegex(goose.GooseError, "No running coordinator"):
+                    db.resume("lake", 1, coordinator_id="expired")
+                with self.assertRaisesRegex(goose.GooseError, "read-only"):
+                    db.submit("DROP TABLE prod.region")
+                with self.assertRaisesRegex(ValueError, "positional parameter count"):
+                    db.sql("SELECT ? FROM prod.region", [])
+                with self.assertRaisesRegex(ValueError, "Non-finite"):
+                    db.submit("SELECT $v FROM prod.region", {"v": float("nan")})
+                self.assertEqual(events, [])
+                self.assertEqual(db.sql(query).fetchone(), (5,))
+                job = db.submit(query)
+                reference = job.reference
+            self.assertEqual(events, ["start"])
+            token = "reader-rotated"
+            self.assertEqual(job.wait(5).result().fetchall(), [(5,)])
+            with goose.connect(workspace=workspace, compute={"lake": pool}) as db:
+                self.assertEqual(db.resume("lake", **reference).preview().fetchall(), [(5,)])
+                with self.assertRaisesRegex(goose.GooseError, "403"):
+                    pool.acquire().provisioning_plan()
+                token = "other-reader"
+                with self.assertRaisesRegex(goose.GooseError, "404"):
+                    db.resume("lake", **reference)
+                token = "expired-token"
+                with self.assertRaisesRegex(goose.GooseError, "401"):
+                    db.submit(query)
+                self.assertEqual(db.sql("SELECT 2").fetchone(), (2,))
+        self.assertEqual(events, ["start", "stop"])
+
+    def test_alternating_queries_and_resuming_without_resubmission(self):
+        with self.connect() as db:
+            db.sql("CREATE TEMP TABLE picks AS SELECT 42 AS k")
+            self.assertEqual(db.sql("SELECT count(*) FROM prod.region").fetchall(), [(5,)])
+            self.assertEqual(db.sql("SELECT * FROM picks").fetchall(), [(42,)])
+            self.assertEqual(db.sql("SELECT ? AS amount FROM prod.region LIMIT 1",
+                                    [Decimal("2.30")]).fetchone(), (Decimal("2.30"),))
+            with self.assertRaisesRegex(goose.GooseError, "mixes local"):
+                db.sql("SELECT * FROM prod.region, picks")
+            with db.session() as child:
+                child.apply_workspace("use prod")
+                job = child.submit("SELECT r_regionkey AS k FROM region WHERE r_regionkey < ? ORDER BY k", [4])
+                reference = json.loads(json.dumps(job.reference))
+            self.assertEqual(set(reference), {"job_id", "coordinator_id"})
+        with self.connect() as db:
+            job = db.resume("sg", **reference)
+            self.assertEqual(job.preview(2, offset=1).fetchall(), [(1,), (2,)])
+            db.register("page", job.preview(2, offset=1))
+            self.assertEqual(db.sql("SELECT sum(k) FROM page").fetchall(), [(3,)])
+            self.assertEqual(job.sql("SELECT count(*) FROM picked", alias="picked").fetchone(), (4,))
+            self.assertEqual(job.result().fetchall(), [(0,), (1,), (2,), (3,)])
+            with self.assertRaisesRegex(goose.GooseError, "coordinator|Coordinator"):
+                db.resume("sg", reference["job_id"], coordinator_id="another-coordinator")
+            self.assertEqual(db.submit("SELECT 123").result().fetchall(), [(123,)])
+
+    def test_cli_script_detach_and_trust_boundary(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "Goosefile").write_text('mount prod remote "sg"')
+            (root / "token").write_text(self.token)
+            (root / "client.toml").write_text(
+                f'[connection.sg]\nendpoint = "{self.endpoint}"\ntoken_file = "token"\n')
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GOOSE_")}
+
+            def cli(*args):
+                return subprocess.run([self.binary, "--no-config", "--config", "client.toml", *args],
+                                      env=env, cwd=root, text=True, capture_output=True, timeout=20)
+
+            query = "SELECT COUNT(*) AS n FROM prod.region"
+            result = cli("sql", "-w", "Goosefile", "--format", "csv", "-c", f"SELECT 21 AS a; {query}; SELECT 22 AS b")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.split(), ["a", "21", "n", "5", "b", "22"])
+            refused = cli("sql", "-c", query)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("explicit workspace", refused.stderr)
+            detached = cli("sql", "-w", "Goosefile", "--detach", "-c", query)
+            self.assertEqual(detached.returncode, 0, detached.stderr)
+            result = cli("job", "--connection", "sg", "result", detached.stdout.strip(), "--format", "csv")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.split(), ["n", "5"])

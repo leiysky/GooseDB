@@ -21,6 +21,7 @@ import re
 import ssl
 import time
 import uuid
+from typing import Callable
 from urllib.parse import urlsplit
 
 from ._cursor import Cursor
@@ -151,6 +152,13 @@ class Job:
     """A submitted SQL statement. Poll, wait for results, or request cancellation."""
 
 
+def _validate_job_reference(job_id, coordinator_id):
+    if type(job_id) is not int or not 0 < job_id < 1 << 64:
+        raise ValueError("Expected a positive job ID")
+    if not isinstance(coordinator_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]+", coordinator_id):
+        raise ValueError("Expected a coordinator ID")
+
+
 def _job_record(data):
     """Decode a Jobs API record, rejecting bodies that would otherwise fail later as KeyError."""
     try:
@@ -199,7 +207,7 @@ class _ResultBody:
 
 
 class RemoteSession:
-    def __init__(self, uri, *, token=None, workspace=None, tenant_id=None, timeout=30,
+    def __init__(self, uri, *, token: str | Callable[[], str] | None = None, workspace=None, tenant_id=None, timeout=30,
                  tls_ca_file=None, ssl_context=None):
         endpoint = urlsplit(uri)
         if (endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.username is not None
@@ -251,17 +259,32 @@ class RemoteSession:
         self.apply_workspace("unmount " + name)
 
     def _request(self, method, path, payload=None, *, arrow=False, coordinator=None, timeout=None):
+        return self._api_request(method, "/jobs" + path, _job_record, payload,
+                                 arrow=arrow, coordinator=coordinator, timeout=timeout)
+
+    def _authorization(self):
+        # A job can outlive its initial token. Resolve credentials before
+        # each request, without replaying submissions on a 401.
+        try:
+            token = self._token() if callable(self._token) else self._token
+        except Exception:
+            raise GooseError("Could not obtain a coordinator token") from None
+        if not isinstance(token, str) or not re.fullmatch(r"[!-~]+", token):
+            raise GooseError("Expected a non-empty printable ASCII coordinator token without spaces")
+        return "Bearer " + token
+
+    def _api_request(self, method, path, decode, payload=None, *, arrow=False, coordinator=None, timeout=None):
         ep = self._endpoint
+        headers = {"Accept": _ARROW if arrow else "application/json"}
+        if self._token is not None:
+            headers["Authorization"] = self._authorization()
         limit = self.timeout if timeout is None else min(timeout, self.timeout) if self.timeout is not None else timeout
         if ep.scheme == "https":
             conn = http.client.HTTPSConnection(ep.hostname, ep.port, timeout=limit, context=self._tls)
         else:
             conn = http.client.HTTPConnection(ep.hostname, ep.port, timeout=limit)
-        headers = {"Accept": _ARROW if arrow else "application/json"}
         if coordinator or self._coordinator:
             headers["X-Goose-Coordinator-Id"] = coordinator or self._coordinator
-        if self._token:
-            headers["Authorization"] = "Bearer " + self._token
         if self.tenant_id:
             headers["X-Goose-Tenant"] = self.tenant_id
         body = None
@@ -269,12 +292,12 @@ class RemoteSession:
             body = json.dumps(payload, allow_nan=False).encode()
             headers["Content-Type"] = "application/json"
         try:
-            conn.request(method, ep.path.rstrip("/") + "/api/v1/jobs" + path, body, headers)
+            conn.request(method, ep.path.rstrip("/") + "/api/v1" + path, body, headers)
             response = conn.getresponse()
             affinity = response.getheader("X-Goose-Coordinator-Id")
             if coordinator and affinity and affinity != coordinator:
                 response.close()
-                raise GooseError("Coordinator changed while accessing a job")
+                raise GooseError("Coordinator changed during the request")
             if affinity:
                 self._coordinator = affinity
             if not 200 <= response.status < 300:
@@ -295,20 +318,52 @@ class RemoteSession:
             with response:
                 data = response.read((8 << 20) + 1)
                 if len(data) > 8 << 20:
-                    raise GooseError("Job record exceeds the size limit")
-                return _job_record(data)
+                    raise GooseError("Coordinator response exceeds the size limit")
+                return decode(data)
         finally:
             if conn is not None:
                 conn.close()
 
+    def provisioning_plan(self, *, coordinator_id=None):
+        """Read the worker target and release decisions. Requires cluster:admin."""
+        from .provisioning import ProvisioningPlan
+
+        if self._closed:
+            raise GooseError("Remote session is closed")
+        if coordinator_id is not None and (not isinstance(coordinator_id, str)
+                                           or not re.fullmatch(r"[A-Za-z0-9_.:-]+", coordinator_id)):
+            raise ValueError("Expected a coordinator ID")
+        plan = self._api_request("GET", "/autoscaler/plan", ProvisioningPlan._decode, coordinator=coordinator_id)
+        if any(value and plan.coordinator_id != value for value in (coordinator_id, self._coordinator)):
+            raise GooseError("Worker pool belongs to another coordinator")
+        return plan
+
     def submit(self, sql, params=None, *, stage_execution_mode=None):
         return self._submit(sql, params, stage_execution_mode, stream=False)
 
-    def _submit(self, sql, params, stage_execution_mode, *, stream):
+    def resume(self, job_id, *, coordinator_id):
+        """Read the original job without resubmitting SQL or fetching rows."""
+        if self._closed:
+            raise GooseError("Remote session is closed")
+        _validate_job_reference(job_id, coordinator_id)
+        record = self._request("GET", f"/{job_id}", coordinator=coordinator_id)
+        if record["job_id"] != job_id or record.get("coordinator_id") != coordinator_id:
+            raise GooseError("Job reference does not match its coordinator")
+        self._last_job = RemoteJob(self, record)
+        return self._last_job
+
+    def _submit(self, sql, params, stage_execution_mode, *, stream, inputs=None):
         if self._closed:
             raise GooseError("Remote session is closed")
         sql, params = prepare(sql, params, remote=True)
+        return self._submit_prepared(sql, params, stage_execution_mode, stream=stream, inputs=inputs)
+
+    def _submit_prepared(self, sql, params, stage_execution_mode=None, *, stream, inputs=None):
         payload = {"sql": sql, "wait_ms": 0, "idempotency_key": str(uuid.uuid4())}
+        if inputs:
+            if not self._coordinator:
+                raise GooseError("Result reuse requires the original coordinator ID")
+            payload["inputs"] = inputs
         if stage_execution_mode is not None:
             payload["stage_execution_mode"] = stage_execution_mode
         if params is not None:
@@ -317,12 +372,13 @@ class RemoteSession:
             payload["workspace"] = self._workspace
         if stream:
             payload["result_mode"] = "stream_arrow"
+        affinity = {"coordinator": self._coordinator} if inputs else {}
         try:
             try:
-                record = self._request("POST", "", payload)
+                record = self._request("POST", "", payload, **affinity)
             except _HttpError as exc:
                 # These two preflight failures occur before a job can be enqueued.
-                if (not stream or exc.status != 400 or exc.code != "invalid_sql" or
+                if (inputs or not stream or exc.status != 400 or exc.code != "invalid_sql" or
                         exc.reason not in ("Invalid result_mode", "stream_arrow requires a single read-only statement")):
                     raise
                 del payload["result_mode"]
@@ -330,7 +386,7 @@ class RemoteSession:
         except KeyboardInterrupt:
             # Submission may already have reached the coordinator. Recover its ID.
             try:
-                RemoteJob(self, self._request("POST", "", payload)).cancel()
+                RemoteJob(self, self._request("POST", "", payload, **affinity)).cancel()
             except Exception:
                 pass
             raise
@@ -365,6 +421,37 @@ class RemoteJob(Job):
                                       coordinator=self._coordinator, **kwargs)
 
     @property
+    def reference(self):
+        """Persist these two identifiers for resume(). No credentials or SQL."""
+        return {"job_id": self.job_id, "coordinator_id": self._coordinator}
+
+    def _materialized(self):
+        if self._stream:
+            raise GooseError("Use submit() to retain a result for later queries")
+        self.wait()
+        if self.state != "SUCCEEDED":
+            raise GooseError(self._record.get("error") or self.state)
+
+    def preview(self, limit=10, *, offset=0):
+        """Fetch only the requested page of a materialized result."""
+        if any(type(n) is not int or not 0 <= n < 1 << 64 for n in (offset, limit)):
+            raise ValueError("Expected nonnegative integer offset and limit")
+        self._materialized()
+        source = self._request("GET", f"/results?offset={offset}&limit={limit}", arrow=True)
+        if isinstance(source, dict):
+            raise GooseError("Unexpected response while opening a result page")
+        return Reader(source, self._interrupt).result()
+
+    def sql(self, sql, params=None, *, alias="prior"):
+        """Query the retained result as a table on its original coordinator."""
+        if not isinstance(alias, str) or not _WORD.fullmatch(alias):
+            raise ValueError("Expected an SQL identifier as the result alias")
+        self._materialized()
+        remote = self._session.session()
+        remote._coordinator = self._coordinator
+        return remote._submit(sql, params, None, stream=True, inputs={alias: self.job_id}).result()
+
+    @property
     def state(self):
         return self._record["state"]
 
@@ -388,6 +475,26 @@ class RemoteJob(Job):
         return None if start is None or submitted is None else max(0, start - submitted)
 
     @property
+    def routing_mode(self):
+        return self._record.get("routing_mode")
+
+    @property
+    def routing_reason(self):
+        return self._record.get("progress", {}).get("routing_reason")
+
+    @property
+    def needed_workers(self):
+        return self._record.get("needed_workers")
+
+    @property
+    def pool_wait_ms(self):
+        return self._record.get("progress", {}).get("pool_wait_ms")
+
+    @property
+    def provisioning_ms(self):
+        return self._record.get("progress", {}).get("provisioning_ms")
+
+    @property
     def bytes_scanned(self):
         return max(self._record.get("bytes_scanned", 0),
                    self._record.get("progress", {}).get("bytes_scanned", 0))
@@ -403,7 +510,10 @@ class RemoteJob(Job):
     def _repr_html_(self):
         fields = (("Job", self.job_id), ("State", self.state), ("Mode", self.stage_execution_mode),
                   ("Elapsed (ms)", self.elapsed_ms), ("Queue (ms)", self.queue_ms),
-                  ("Execution (ms)", self.wall_ms if self.state in _DONE else None),
+                  ("Route", self.routing_mode), ("Reason", self.routing_reason),
+                  ("Workers", self.needed_workers), ("Pool wait (ms)", self.pool_wait_ms),
+                  ("Provisioning (ms)", self.provisioning_ms),
+                  ("Wall time (ms)", self.wall_ms if self.state in _DONE else None),
                   ("Scanned (bytes)", self.bytes_scanned))
         return "<table>" + "".join(
             f"<tr><th>{key}</th><td>{html.escape(str(value))}</td></tr>"

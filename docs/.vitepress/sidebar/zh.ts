@@ -51,6 +51,7 @@ export const sidebarZh: DefaultTheme.Sidebar = {
       items: [
         { text: '什么是 GooseDB', link: '/zh/guide/' },
         { text: '快速上手', link: '/zh/guide/quickstart' },
+        { text: '从本地到集群', link: '/zh/guide/local-to-cluster' },
         { text: '安装与平台支持', link: '/zh/guide/installation' },
       ],
     },
@@ -73,9 +74,10 @@ export const sidebarZh: DefaultTheme.Sidebar = {
       ],
     },
     {
-      text: '无状态集群',
+      text: '集群运维',
       items: [
         { text: 'Coordinator 与无状态 Worker', link: '/zh/guide/cluster/coordinator-and-workers' },
+        { text: '接入弹性算力服务', link: '/zh/guide/cluster/provisioning' },
         { text: '安全与多租户部署', link: '/zh/guide/cluster/security-and-deployment' },
         { text: '集群运维手册', link: '/zh/guide/cluster/operations-runbook' },
       ],
@@ -93,7 +95,10 @@ export const sidebarZh: DefaultTheme.Sidebar = {
   '/zh/architecture/': [
     {
       text: '系统架构',
-      items: [{ text: '系统架构总览', link: '/zh/architecture/' }],
+      items: [
+        { text: '系统架构总览', link: '/zh/architecture/' },
+        { text: 'Flock 算力控制面', link: '/zh/architecture/compute-control-plane' },
+      ],
     },
   ],
   '/zh/benchmarks/': [

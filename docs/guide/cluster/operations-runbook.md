@@ -5,23 +5,56 @@ description: Day-2 operations for GooseDB clusters — Docker Compose, Kubernete
 
 # Operations Runbook
 
-GooseDB is engineered for minimal operational overhead: one stateless binary (`goose`), zero external coordinator metadata store, automatic cgroup CPU/memory sizing, `readOnlyRootFilesystem: true`, and an embedded air-gapped Web Console.
+Use the same `goose` binary for coordinators and workers. Both support a read-only root filesystem and size CPU and memory from Linux cgroups. The coordinator includes an offline Web Console and needs no external job database.
 
-## 1. 60-Second Local Cluster (Docker Compose)
+## 1. Run a local cluster with Docker Compose
 
-Spin up a 1-coordinator + 2-worker elastic cluster with the embedded Web Console:
+From the repository root, start a coordinator with the Web Console and two warm workers. The default host binding is loopback.
 
 ```sh
-docker compose -f deploy/compose.yaml up --build
+docker compose -f deploy/compose.yaml up --build -d --wait
 ```
 
-Open `http://127.0.0.1:8080` and unlock the Web Console with the default local dev token (`goose-dev-token`), or override credentials via `GOOSE_CLIENT_TOKEN` and `GOOSE_CLUSTER_TOKEN`. Scale workers live:
+Open the Web Console at `http://127.0.0.1:8080` with the development token `goose-dev-token`. Set `GOOSE_CLIENT_TOKEN` and `GOOSE_CLUSTER_TOKEN` before startup to override the defaults. Only the coordinator receives the client token. Both roles read the cluster token from a private in-memory file.
+
+### Check that a query used workers
+
+Wait for two healthy workers on the **Cluster** page. Run the following command from the repository root with Python 3.10+. It uses the remote client from the checkout and generates integers on the server. No native client build or data files are needed.
+
+```sh
+PYTHONPATH="$PWD/python/src" python3 - <<'PY'
+import os
+import pygoose
+
+token = os.environ.get("GOOSE_CLIENT_TOKEN", "goose-dev-token")
+with pygoose.connect("http://127.0.0.1:8080", token=token) as db:
+    job = db.submit("SELECT SUM(x) FROM range(0, 34000000) t(x)")
+    job.wait(timeout=60)
+    print(job.routing_mode, job.routing_reason, job.needed_workers)
+    print(job.result().fetchone())
+PY
+```
+
+Expect the sum `(577999983000000,)`. A first line of `DistributedCluster warm_lease 2` means the query reused both workers. If you see `LocalScaleUp`, check the [routing reason](/guide/cluster/coordinator-and-workers) for prewarming or a local cost decision.
+
+### Resize or stop the cluster
+
+To add two workers for a burst, change the replica count. To keep all four warm, also change the coordinator's `--min-workers` to 4 in the Compose file.
 
 ```sh
 docker compose -f deploy/compose.yaml up -d --scale worker=4
 ```
 
+Run `docker compose -f deploy/compose.yaml down` when finished. This keeps the coordinator scratch volume. If startup fails with `Permission denied` on a root-owned volume from an earlier run, set `COMPOSE_PROJECT_NAME` to a fresh project name before starting to get a new volume.
+
 ## 2. Production Kubernetes Rollout
+
+Both Deployments use `goose:local`. Make that image available to the nodes or set both manifests to a matching image they can pull. The worker Deployment starts at zero replicas. Choose how to manage capacity.
+
+- **Two fixed workers**. Before applying `worker.yaml`, remove `--idle-exit-secs` and its value `120` from the arguments. This avoids repeated idle exits and pod restarts. Set the warm minimum and replica count after applying the manifests.
+- **On-demand workers**. Keep the initial zero replicas and prepare KEDA or another controller to read the target count.
+
+Create the client and cluster credentials, then apply the manifests.
 
 ```sh
 kubectl create secret generic goose-auth \
@@ -31,8 +64,20 @@ kubectl create secret generic goose-auth \
 kubectl apply -f deploy/k8s/coordinator.yaml \
               -f deploy/k8s/worker.yaml \
               -f deploy/k8s/networkpolicy.yaml
+```
 
-# Optional: KEDA scale-to-zero (0..16 workers)
+For fixed capacity, wait for the coordinator rollout before starting workers.
+
+```sh
+kubectl set env deployment/goose-coordinator GOOSE_MIN_WORKERS=2
+kubectl rollout status deployment/goose-coordinator
+kubectl scale deployment/goose-worker --replicas=2
+kubectl rollout status deployment/goose-worker
+```
+
+For KEDA, skip the fixed capacity commands. Apply this manifest on a cluster with KEDA installed to scale between 0 and 16 replicas.
+
+```sh
 kubectl apply -f deploy/k8s/keda-scaledobject.yaml
 ```
 
@@ -70,7 +115,7 @@ curl -X POST http://goose-coordinator:8080/api/v1/admin/workers/goose-worker-abc
   -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN"
 ```
 
-Draining stops new split/stage assignments immediately, waits for active fragments to finish, and lets the worker exit cleanly. For scheduled worker scale-down, KEDA or `--idle-exit-secs` drains idle pods automatically.
+Drain stops new assignments. Let the active fragments finish, then stop the process or have the controller remove it. The pool's `--idle-ttl-secs` marks excess idle workers for drain. A worker's own `--idle-exit-secs` controls process exit. The `scale_to_zero_ready` flag requires a zero pool target and no active or queued queries. Verify the replica count separately.
 
 ## 6. Credential Rotation Without Downtime
 

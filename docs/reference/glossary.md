@@ -12,6 +12,7 @@ Terms used across the GooseDB documentation, each linked to the architecture pag
 | Driver | One pipeline running on one thread. | [Execution engine](/architecture/execution#scheduler) |
 | Exchange | A plan node that moves rows between workers or threads. | [Physical planning](/architecture/physical-plan#physical-properties) |
 | Fixed point | Applying rules until a full round changes nothing. | [Optimizer](/architecture/optimizer) |
+| Flock | A temporary group of compute nodes. A name lets sessions share the group. | [Flock compute control plane](/architecture/compute-control-plane) |
 | Global context | The one place library code reads environment, clock and CPU count. | [Crate boundaries](/architecture/crates#host-access) |
 | GooseFrame | The binary batch format for shuffle and spill (`GSF1`). | [Types](/architecture/types#gooseframe) |
 | Grace hash join | A hash join that partitions both inputs and joins one partition at a time. | [Memory and spilling](/architecture/memory#grace-hash-join) |

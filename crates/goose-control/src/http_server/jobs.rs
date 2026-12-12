@@ -287,6 +287,12 @@ pub(super) async fn route(
             Err(e) => HttpOut::error(&e),
         };
     }
+    // IDs are local to a coordinator. A misrouted request must not read,
+    // cancel, or bind an unrelated job with the same numeric ID.
+    let wrong_coordinator = req
+        .headers
+        .get("x-goose-coordinator-id")
+        .is_some_and(|id| id != &control.jobs.coordinator_id);
     if path.is_empty() {
         match req.method.as_str() {
             "POST" => {
@@ -300,6 +306,9 @@ pub(super) async fn route(
                         return error(400, "Invalid job request");
                     }
                 };
+                if wrong_coordinator && !q.inputs.is_empty() {
+                    return error(409, "Job inputs belong to another coordinator");
+                }
                 q.timeout_ms = crate::http_server::request_timeout_ms(req, q.timeout_ms);
                 let wait = q
                     .wait_ms
@@ -372,6 +381,9 @@ pub(super) async fn route(
         let Some(id) = segments.next().and_then(|s| s.parse::<u64>().ok()) else {
             return error(404, "Unknown job");
         };
+        if wrong_coordinator {
+            return error(409, "Job belongs to another coordinator");
+        }
         let op = segments.next();
         if segments.next().is_some() {
             return error(404, "Unknown route");
