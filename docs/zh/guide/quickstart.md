@@ -17,7 +17,7 @@ pip install pygoose
 python3 -c 'import pygoose; pygoose.sql("CALL tpch(6)").show()'
 ```
 
-预编译的 `goose` 二进制文件没有外部运行时依赖。如需从源码构建 `goose` 命令行工具或 11 符号 Arrow C/Python 动态库（`goose.h`，需要 Rust 1.98+），请先克隆仓库并将 `target/release` 加入 `PATH`：
+预编译的 `goose` 二进制文件没有外部运行时依赖。如需从源码构建 `goose` 命令行工具或 Arrow C/Python 动态库（`goose.h`，需要 Rust 1.98+），请先克隆仓库并将 `target/release` 加入 `PATH`：
 
 ```sh
 git clone https://github.com/GeeseLabs/GooseDB.git

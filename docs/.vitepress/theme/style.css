@@ -932,6 +932,80 @@ body .VPLocalSearchBox .shell {
 .readout-metric strong.warn-num { color: var(--warn); }
 .readout-idle { color: var(--ink-2); }
 
+.bench-flow-callout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 11px 16px;
+  border-top: 1px solid var(--border-soft);
+  background: var(--bg);
+}
+
+.bench-flow-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.bench-flow-kicker {
+  color: var(--brand-text);
+  white-space: nowrap;
+}
+
+.bench-flow-desc {
+  color: var(--ink-2);
+  font: 500 12.5px/1.45 var(--font-sans);
+}
+
+.bench-flow-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.bench-flow-btn,
+.vp-doc .bench-widget .bench-flow-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font: 600 12px/1.3 var(--font-mono);
+  text-decoration: none;
+  white-space: nowrap;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.bench-flow-btn:hover,
+.vp-doc .bench-widget .bench-flow-btn:hover {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.bench-flow-btn-primary,
+.vp-doc .bench-widget .bench-flow-btn-primary {
+  border-color: rgba(255, 92, 0, 0.55);
+}
+
+.bench-flow-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
 .bench-foot {
   display: flex;
   flex-wrap: wrap;
@@ -1513,6 +1587,7 @@ html.dark {
 .is-blog-post .vp-doc ol,
 .is-blog-post .vp-doc blockquote,
 .is-blog-post .vp-doc hr,
+.is-blog-post .more-posts,
 .is-blog-post .VPDocFooter {
   max-width: var(--blog-prose-w);
   margin-left: auto;

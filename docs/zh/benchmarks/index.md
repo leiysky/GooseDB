@@ -57,7 +57,7 @@ import BenchmarkTable from '../../.vitepress/theme/components/BenchmarkTable.vue
 
 当前活跃的三次运行（`2928c9eb`、`3e6885b8` 与 `3ed2aecf`）使用完全一致的 `i8g.4xlarge` 硬件、资源上限与 `367/367` 配对协议。此前在 Intel Xeon Platinum 8369B 上测得的五次历史运行（`a80c653d` 至 `259eb758`）完整归档在 `docs/.vitepress/data/sf100-history/archive-ecs-xeon-8369b/`。
 
-如需使用完全一致的脚本复现，并把结果加入 `docs/.vitepress/data/sf100-history/`，请参阅 [复现指南](/zh/benchmarks/reproduce)。
+如需查看真实 20 ms SF100 采样下的算子吞吐率与逐线程 CPU 时间轴，请打开交互式 [执行数据流回放](/zh/benchmarks/flow)（[TPC-H Q9](/zh/benchmarks/flow?query=q9) · [TPC-H Q1](/zh/benchmarks/flow?query=q1)）。如需使用完全一致的脚本复现，并把结果加入 `docs/.vitepress/data/sf100-history/`，请参阅 [复现指南](/zh/benchmarks/reproduce)。
 
 ## 全部 121 条查询
 

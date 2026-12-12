@@ -11,7 +11,7 @@ pip install pygoose
 python3 -c 'import pygoose; pygoose.sql("CALL tpch(6)").show()'
 ```
 
-Prebuilt `goose` executables require zero runtime dependencies. To build the `goose` CLI or 11-symbol Arrow C/Python library (`goose.h`) from source, clone the repository (Rust 1.98+) and add `target/release` to your `PATH`:
+Prebuilt `goose` executables require zero runtime dependencies. To build the `goose` CLI or the Arrow C/Python library (`goose.h`) from source, clone the repository (Rust 1.98+) and add `target/release` to your `PATH`:
 
 ```sh
 git clone https://github.com/GeeseLabs/GooseDB.git

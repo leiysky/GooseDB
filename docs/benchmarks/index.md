@@ -56,7 +56,7 @@ Use the **Higher RSS** filter below to list them.
 
 All three active runs (`2928c9eb`, `3e6885b8`, and `3ed2aecf`) used the same `i8g.4xlarge` hardware, limits, and `367/367`-pair protocol. The five earlier Intel Xeon Platinum 8369B runs (`a80c653d` through `259eb758`) remain archived in `docs/.vitepress/data/sf100-history/archive-ecs-xeon-8369b/`.
 
-To run the exact paired harness and add a run to `docs/.vitepress/data/sf100-history/`, see the [Reproduce guide](/benchmarks/reproduce).
+To inspect operator throughput and per-thread CPU activity over time on real 20 ms SF100 traces, open the interactive [Execution flow replay](/benchmarks/flow) ([TPC-H Q9](/benchmarks/flow?query=q9) · [TPC-H Q1](/benchmarks/flow?query=q1)). To run the exact paired harness and add a run to `docs/.vitepress/data/sf100-history/`, see the [Reproduce guide](/benchmarks/reproduce).
 
 ## All 121 queries
 
