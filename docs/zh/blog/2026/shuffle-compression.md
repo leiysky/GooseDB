@@ -15,6 +15,9 @@ sidebar: false
 prev:
   text: "单机性能 Part 1：SF100 上的 121 道题 vs DuckDB"
   link: /zh/blog/2026/single-node-performance
+next:
+  text: "性能系列 Part 2：把 1 TB 从单机跑上多机对象存储"
+  link: /zh/blog/2026/scaling-to-one-terabyte
 ---
 
 在 AWS 同可用区的 4 节点 `i8g.xlarge` 集群（共 16 核、实测 9.93 Gbps）上跑完 TPC-H + TPC-DS SF100 全部 121 道题，全程开着 LZ4 压缩 shuffle 要 182.64 秒，彻底关掉只要 171.68 秒——压缩白白多花了 10.96 秒（+6.4%）。换成 2 节点 `c7gn.2xlarge`（实测 37.70 Gbps）跑热缓存的 8 道重 shuffle 题，常开 LZ4 更是 8 题全慢，从 50.26 秒拖到 61.00 秒（+21.4%）。网卡已经跑得比 LZ4 快了。

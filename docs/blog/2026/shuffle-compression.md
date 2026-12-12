@@ -15,6 +15,9 @@ sidebar: false
 prev:
   text: "Single-node performance, part 1: 121 queries vs DuckDB at SF100"
   link: /blog/2026/single-node-performance
+next:
+  text: "Performance, part 2: scaling 1 TB from one machine to an S3 cluster"
+  link: /blog/2026/scaling-to-one-terabyte
 ---
 
 On a four-node AWS `i8g.xlarge` cluster in one availability zone (16 physical cores total, measured at 9.93 Gbps), running all 121 TPC-H and TPC-DS SF100 queries with LZ4 shuffle compression turned on took 182.64 s. Turning it off took 171.68 s — compression cost us 10.96 s (+6.4%) for nothing. On a two-node `c7gn.2xlarge` cluster (37.70 Gbps) running eight shuffle-heavy queries from a warm page cache, always-on LZ4 slowed down every single one of them, stretching 50.26 s into 61.00 s (+21.4%). The NIC already outruns LZ4.
