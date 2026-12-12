@@ -22,11 +22,11 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
-use crate::credentials::StorageCredentials;
-use crate::run_io;
 use crate::IoError;
 use crate::LocalPathPolicy;
 use crate::OpenDalObjectStore;
+use crate::credentials::StorageCredentials;
+use crate::run_io;
 
 pub(super) struct CatalogStorage {
     root: String,
@@ -101,7 +101,9 @@ impl CatalogStorage {
             }
         };
         if occupied {
-            exn::bail!(IoError::cas_conflict("Table directory already contains files. Use REGISTER TABLE for an existing Iceberg table"));
+            exn::bail!(IoError::cas_conflict(
+                "Table directory already contains files. Use REGISTER TABLE for an existing Iceberg table"
+            ));
         }
         Ok(())
     }

@@ -20,9 +20,9 @@ use goose_ir::GlobalContext;
 use toml::Table;
 use toml::Value;
 
+use super::ServerConfigFile;
 use super::non_empty_env;
 use super::resolve_config_path;
-use super::ServerConfigFile;
 use crate::cli::ConfigFiles;
 use crate::error::CliError;
 
@@ -111,7 +111,7 @@ impl Settings {
             let text = match GlobalContext::current().read_host_to_string(&path) {
                 Ok(text) => text,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && layer != Layer::Explicit => {
-                    continue
+                    continue;
                 }
                 Err(e) => exn::bail!(CliError::invalid_arg(format!(
                     "Cannot read configuration {}: {e}",
@@ -130,7 +130,9 @@ impl Settings {
                     || parsed.cache.cache_dir.is_some()
                     || parsed.repl.history_file.is_some()
                 {
-                    exn::bail!(CliError::invalid_arg("Implicit project config permits client settings, anonymous connections, execution settings and cache limits. Use --config to trust other settings."));
+                    exn::bail!(CliError::invalid_arg(
+                        "Implicit project config permits client settings, anonymous connections, execution settings and cache limits. Use --config to trust other settings."
+                    ));
                 }
                 for name in parsed.connection.keys() {
                     if merged
@@ -170,15 +172,14 @@ impl Settings {
                         if let Some(file) = value.get_mut("token_file") {
                             qualify(file, base)?;
                         }
-                    } else if matches!(section.as_str(), "client" | "server") && name == "workspace"
-                    {
-                        if let Some(workspace) = value.as_str().filter(|s| {
+                    } else if matches!(section.as_str(), "client" | "server")
+                        && name == "workspace"
+                        && let Some(workspace) = value.as_str().filter(|s| {
                             !goose_io::is_remote_uri(s)
                                 && !s.to_ascii_lowercase().starts_with("file://")
-                        }) {
-                            *value =
-                                Value::String(base.join(workspace).to_string_lossy().into_owned());
-                        }
+                        })
+                    {
+                        *value = Value::String(base.join(workspace).to_string_lossy().into_owned());
                     }
                     // A named connection is a single value, including its credential path.
                     target.insert(name.clone(), value.clone());
@@ -202,7 +203,10 @@ impl Settings {
         if file.auth.token.is_some()
             && sources.get(&("auth".into(), "token".into())) != Some(&Layer::Explicit)
         {
-            exn::bail!(CliError::invalid_arg(format!("{}: auth.token requires an explicit server configuration; use token_file in implicit TOML files", auth_locations["token"])));
+            exn::bail!(CliError::invalid_arg(format!(
+                "{}: auth.token requires an explicit server configuration; use token_file in implicit TOML files",
+                auth_locations["token"]
+            )));
         }
         Ok(Self { file, sources })
     }
@@ -223,8 +227,8 @@ fn qualify(value: &mut Value, base: &Path) -> exn::Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::parse_cli_from;
     use crate::cli::Command;
+    use crate::cli::parse_cli_from;
     use crate::config::client::ClientSettings;
 
     #[test]
@@ -367,9 +371,11 @@ mod tests {
                 .unwrap()
                 .show(&mut output)
                 .unwrap();
-            assert!(String::from_utf8(output)
-                .unwrap()
-                .contains(&format!("threads = \"{expected}")));
+            assert!(
+                String::from_utf8(output)
+                    .unwrap()
+                    .contains(&format!("threads = \"{expected}"))
+            );
         }
     }
 }

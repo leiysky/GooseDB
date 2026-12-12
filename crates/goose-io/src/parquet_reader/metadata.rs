@@ -36,14 +36,14 @@ use parquet::schema::types::ColumnDescriptor;
 
 use super::CachedParquetFile;
 use crate::error::IoError;
+use crate::object_store::ObjectStore;
+use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
+use crate::object_store::PARQUET_TRAILER_BYTES;
 use crate::object_store::decode_parquet_footer_metadata;
 use crate::object_store::fetch_parquet_footer_bytes;
 use crate::object_store::load_parquet_metadata_and_tail_with_len;
 use crate::object_store::meta_pipeline::metadata_decode_threads;
 use crate::object_store::meta_pipeline::run_interleaved_fetch_decode;
-use crate::object_store::ObjectStore;
-use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
-use crate::object_store::PARQUET_TRAILER_BYTES;
 use crate::pread::PreadFile;
 use crate::stats::ColumnStats;
 

@@ -15,26 +15,28 @@
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_ir::hash::TableMap;
 use goose_ir::ErrorCode;
 use goose_ir::Schema;
+use goose_ir::hash::TableMap;
 use goose_vector::RowVector;
 use goose_vector::ScanMorsels;
 
-use super::dictionary::GroupDictionary;
 use super::GroupingOutput;
 use super::GroupingRequest;
+use super::dictionary::GroupDictionary;
+use crate::ProfileHashAggMode;
+use crate::ProfileOperatorKind;
 use crate::distributed::shuffle::DriverShuffleWriter;
 use crate::distributed::shuffle::StreamingShuffle;
+use crate::engine::ExecutionContext;
+use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::decompose_pipeline;
 use crate::engine::pipeline::run_decomposed_pipeline;
-use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pull::PhysicalPullSink;
-use crate::engine::steps::apply_steps_and_feed_with_bytes;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
-use crate::engine::ExecutionContext;
+use crate::engine::steps::apply_steps_and_feed_with_bytes;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
@@ -44,8 +46,6 @@ use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_join::JoinProbeScratch;
 use crate::planner::PhysicalPlan;
-use crate::ProfileHashAggMode;
-use crate::ProfileOperatorKind;
 
 #[derive(Clone, Copy)]
 pub(in crate::engine) enum PartialSink<'a> {

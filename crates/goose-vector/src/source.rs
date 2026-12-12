@@ -23,8 +23,8 @@ use std::any::Any;
 use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use exn::Exn;
 use goose_ir::ErrorCode;
@@ -1345,10 +1345,10 @@ pub trait ShuffleStore: Send + Sync {
         requests
             .iter()
             .map(|(id, prefix_bytes, observer)| {
-                if let Some(obs) = observer.clone() {
-                    if let Some(observed) = self.with_request_observer(obs) {
-                        return observed.segment_index_prefix(*id, *prefix_bytes);
-                    }
+                if let Some(obs) = observer.clone()
+                    && let Some(observed) = self.with_request_observer(obs)
+                {
+                    return observed.segment_index_prefix(*id, *prefix_bytes);
                 }
                 self.segment_index_prefix(*id, *prefix_bytes)
             })
@@ -1540,10 +1540,11 @@ pub trait SpillFileReader: Send + Sync {
     /// Reads an opaque record written by `write_wire_chunk`.
     fn read_wire_chunk(&self, idx: usize) -> exn::Result<Vec<u8>, IoError> {
         let batch = self.read_batch(idx)?;
-        if batch.num_rows == 1 && batch.columns.len() == 1 {
-            if let goose_ir::ScalarValue::Binary(bytes) = batch.column(0).get_scalar(0) {
-                return Ok(bytes);
-            }
+        if batch.num_rows == 1
+            && batch.columns.len() == 1
+            && let goose_ir::ScalarValue::Binary(bytes) = batch.column(0).get_scalar(0)
+        {
+            return Ok(bytes);
         }
         exn::bail!(IoError::data_corruption("Invalid spilled wire chunk"))
     }

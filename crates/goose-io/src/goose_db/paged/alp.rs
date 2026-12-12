@@ -265,11 +265,7 @@ fn bit_width(v: u64) -> u8 {
 
 #[inline]
 fn low_mask(bw: u8) -> u64 {
-    if bw >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << bw) - 1
-    }
+    if bw >= 64 { u64::MAX } else { (1u64 << bw) - 1 }
 }
 
 #[inline]

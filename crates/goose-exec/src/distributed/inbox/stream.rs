@@ -62,21 +62,20 @@ impl Drop for ConsumingInboxStream {
         if let Some(ex) = jobs
             .get_mut(&self.job_id)
             .and_then(|j| j.exchanges.get_mut(&self.exchange_id))
+            && ex.streaming_open
         {
-            if ex.streaming_open {
-                ex.available(None);
-                ex.consumer_closed = true;
-                for bid in ex.candidate_buckets(self.bucket_ids.as_deref()) {
-                    if let Some(queue) = ex.buckets.get_mut(&bid) {
-                        removed.extend(queue.entries.drain(..));
-                        // Keep the pending write's bucket until publication.
-                        if queue.pending_writes == 0 {
-                            buckets.push(ex.buckets.remove(&bid));
-                        }
+            ex.available(None);
+            ex.consumer_closed = true;
+            for bid in ex.candidate_buckets(self.bucket_ids.as_deref()) {
+                if let Some(queue) = ex.buckets.get_mut(&bid) {
+                    removed.extend(queue.entries.drain(..));
+                    // Keep the pending write's bucket until publication.
+                    if queue.pending_writes == 0 {
+                        buckets.push(ex.buckets.remove(&bid));
                     }
                 }
-                self.inbox.cv.notify_all();
             }
+            self.inbox.cv.notify_all();
         }
         drop(guard);
         drop(buckets);

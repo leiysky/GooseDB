@@ -781,15 +781,12 @@ impl AdaptiveParquetWriter {
                 path,
                 exclusive_create,
             } => {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            IoError::internal(format!(
-                                "Failed to create dir {}: {e}",
-                                parent.display()
-                            ))
-                        })?;
-                    }
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        IoError::internal(format!("Failed to create dir {}: {e}", parent.display()))
+                    })?;
                 }
                 let file = AdmittedFile::create_with(path, *exclusive_create)
                     .map_err(|e| crate::local_access_error(path, e))?;

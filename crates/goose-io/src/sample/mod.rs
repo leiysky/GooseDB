@@ -22,12 +22,12 @@ use std::any::Any;
 use std::sync::Arc;
 
 use exn::Result;
-use goose_ir::sample_bits;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::Schema;
+use goose_ir::sample_bits;
 use goose_vector::CustomMorsel;
 use goose_vector::FlatVector;
 use goose_vector::IoMorsel;
@@ -42,10 +42,10 @@ use goose_vector::Vector;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::stage_scan::encode_io_stage_scan;
-use crate::stage_scan::IoStageScanPayload;
 use crate::HttpUrlPolicy;
 use crate::IoError;
+use crate::stage_scan::IoStageScanPayload;
+use crate::stage_scan::encode_io_stage_scan;
 
 pub const DEFAULT_SAMPLE_SEED: u64 = 0x5450_4348_3230_3236;
 pub const MAX_SAMPLE_SCALE_FACTOR: f64 = 1_000.0;

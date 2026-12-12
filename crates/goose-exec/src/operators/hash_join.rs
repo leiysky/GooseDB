@@ -22,8 +22,8 @@ pub(crate) mod spill;
 mod tests;
 
 use std::mem::MaybeUninit;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 pub(crate) use assemble::take_with_null_sentinel;
 use goose_ir::DataType;

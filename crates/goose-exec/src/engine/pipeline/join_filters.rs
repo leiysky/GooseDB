@@ -35,10 +35,10 @@ use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::RF_DEFAULT_SELECTIVITY;
 use crate::operators::hash_join::RF_MAX_SELECTIVITY;
+use crate::planner::PhysicalPlan;
 use crate::planner::cardinality::plan_base_rows;
 use crate::planner::cardinality::plan_has_filter_or_reduction;
 use crate::planner::filter_lineage;
-use crate::planner::PhysicalPlan;
 
 fn estimate_build_selectivity(
     build_rows: usize,

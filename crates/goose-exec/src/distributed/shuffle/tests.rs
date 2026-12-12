@@ -18,8 +18,8 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::decode_row_vector_chunk;
 use goose_vector::Vector;
+use goose_vector::decode_row_vector_chunk;
 
 use super::super::protocol::WireMessage;
 use super::super::transport::start_listener;
@@ -76,8 +76,8 @@ impl goose_vector::TableSource for GatedSource {
 
 #[test]
 fn blocking_sort_preserves_profile_and_streams_its_ordered_output() {
-    use goose_ir::col;
     use goose_ir::SortExpr;
+    use goose_ir::col;
 
     use crate::ExecutionConfig;
     use crate::ExecutionContext;
@@ -231,9 +231,9 @@ fn a_scan_pushes_before_reading_its_next_morsel() {
 
 #[test]
 fn streaming_partial_hashagg_pushes_before_reading_the_next_morsel() {
+    use goose_ir::TableScanSpec;
     use goose_ir::col;
     use goose_ir::count_star;
-    use goose_ir::TableScanSpec;
     use goose_vector::MemoryTableSource;
     use goose_vector::TableSource;
 

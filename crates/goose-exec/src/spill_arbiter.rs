@@ -381,10 +381,11 @@ mod tests {
         for _ in 0..MAX_STALLED_SPILLS {
             assert!(zero.retry(denied, || Ok(())).is_err());
         }
-        assert!(zero
-            .retry(denied, || Ok(()))
-            .unwrap_err()
-            .to_string()
-            .contains("stalled attempts"));
+        assert!(
+            zero.retry(denied, || Ok(()))
+                .unwrap_err()
+                .to_string()
+                .contains("stalled attempts")
+        );
     }
 }

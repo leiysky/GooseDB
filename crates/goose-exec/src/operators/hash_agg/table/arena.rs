@@ -318,24 +318,22 @@ pub(in super::super) fn store_str_view_with_base(
     } else if let Some(base) = adopted_base {
         rebase(input, base)
     } else {
-        if let Some((active, base)) = &arena.active_batch {
-            if std::ptr::eq(active.as_slice(), buffers) {
-                return rebase(input, *base);
-            }
+        if let Some((active, base)) = &arena.active_batch
+            && std::ptr::eq(active.as_slice(), buffers)
+        {
+            return rebase(input, *base);
         }
         if arena
             .adopt_after
             .is_some_and(|min| arena.copied_input_bytes >= min)
+            && let Some(active) = arena.last_input_arc.as_ref().and_then(Weak::upgrade)
+            && std::ptr::eq(active.as_slice(), buffers)
         {
-            if let Some(active) = arena.last_input_arc.as_ref().and_then(Weak::upgrade) {
-                if std::ptr::eq(active.as_slice(), buffers) {
-                    let mut bytes = 0usize;
-                    for slab in active.iter() {
-                        slab.visit_allocation(&mut |_, n| bytes = bytes.saturating_add(n));
-                    }
-                    return rebase(input, arena.adopt_batch(&active, bytes));
-                }
+            let mut bytes = 0usize;
+            for slab in active.iter() {
+                slab.visit_allocation(&mut |_, n| bytes = bytes.saturating_add(n));
             }
+            return rebase(input, arena.adopt_batch(&active, bytes));
         }
         arena.copied_input_bytes = arena.copied_input_bytes.saturating_add(input.len as usize);
         store_str_bytes(input.as_bytes(buffers), arena)

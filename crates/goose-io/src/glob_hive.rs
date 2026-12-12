@@ -20,21 +20,21 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_ir::parse_date32;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::parse_date32;
 
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
+use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
 use crate::opendal_store::redact_uri;
-use crate::opendal_store::OpenDalObjectStore;
-use crate::stats::can_prune_with_filters;
 use crate::stats::ColumnStats;
+use crate::stats::can_prune_with_filters;
 
 const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 
@@ -129,14 +129,13 @@ fn hive_null_partition_prunes_expr(
         while let Expr::Cast { expr, .. } = e {
             e = expr;
         }
-        if let Expr::Column { name, .. } = e {
-            if let Some(idx) = full_schema.index_of(name) {
-                if idx >= physical_col_count {
-                    return hive_vals
-                        .get(idx - physical_col_count)
-                        .is_some_and(ScalarValue::is_null);
-                }
-            }
+        if let Expr::Column { name, .. } = e
+            && let Some(idx) = full_schema.index_of(name)
+            && idx >= physical_col_count
+        {
+            return hive_vals
+                .get(idx - physical_col_count)
+                .is_some_and(ScalarValue::is_null);
         }
         false
     };
@@ -374,10 +373,10 @@ where
                         continue;
                     }
                     if glob_matches(&rel_pat, rel) {
-                        if let Some(sizes) = &mut listed_sizes {
-                            if entry.content_length > 0 {
-                                sizes.insert(entry.uri.clone(), entry.content_length);
-                            }
+                        if let Some(sizes) = &mut listed_sizes
+                            && entry.content_length > 0
+                        {
+                            sizes.insert(entry.uri.clone(), entry.content_length);
                         }
                         matched.push(ExpandedFile {
                             uri: entry.uri,
@@ -421,20 +420,20 @@ where
                         if entry.is_dir {
                             continue;
                         }
-                        if let Some(rel) = entry.uri.strip_prefix(&prefix) {
-                            if rel.split('/').any(|seg| seg.starts_with('.')) {
-                                continue;
-                            }
+                        if let Some(rel) = entry.uri.strip_prefix(&prefix)
+                            && rel.split('/').any(|seg| seg.starts_with('.'))
+                        {
+                            continue;
                         }
                         let keep = match &ext_filter {
                             Some(pred) => pred(&entry.uri),
                             None => is_supported_data_extension(&entry.uri),
                         };
                         if keep {
-                            if let Some(sizes) = &mut listed_sizes {
-                                if entry.content_length > 0 {
-                                    sizes.insert(entry.uri.clone(), entry.content_length);
-                                }
+                            if let Some(sizes) = &mut listed_sizes
+                                && entry.content_length > 0
+                            {
+                                sizes.insert(entry.uri.clone(), entry.content_length);
                             }
                             listed.push(ExpandedFile {
                                 uri: entry.uri,
@@ -543,12 +542,12 @@ fn collect_local_glob_matches(
         }
         if ft.is_dir() {
             collect_local_glob_matches(root, &path, rel_pat, policy, out)?;
-        } else if ft.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if glob_matches(rel_pat, &rel_str) {
-                    out.push(path);
-                }
+        } else if ft.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if glob_matches(rel_pat, &rel_str) {
+                out.push(path);
             }
         }
     }
@@ -808,10 +807,12 @@ mod tests {
             )
             .unwrap();
             assert!(!files.is_empty());
-            assert!(files.iter().all(|f| Path::new(&f.uri).is_absolute()
-                && f.scan_root
-                    .as_deref()
-                    .is_none_or(|root| Path::new(root).is_absolute())));
+            assert!(files.iter().all(|f| {
+                Path::new(&f.uri).is_absolute()
+                    && f.scan_root
+                        .as_deref()
+                        .is_none_or(|root| Path::new(root).is_absolute())
+            }));
         }
     }
 

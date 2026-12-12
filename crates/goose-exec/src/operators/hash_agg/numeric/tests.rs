@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_ir::Expr;
+use goose_ir::Field;
+use goose_ir::Schema;
 use goose_ir::avg;
 use goose_ir::col;
 use goose_ir::max;
 use goose_ir::min;
 use goose_ir::sum;
-use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::Schema;
 use goose_vector::RowVector;
 
 use super::super::DriverAggState;
@@ -115,9 +115,10 @@ fn paired_decimal_prefix_overflow_leaves_both_prior_states_for_replay() {
         scale: 2,
         nulls: None,
     };
-    assert!(sum
-        .update_decimal_pair(&mut avg, &flat, &[0, 0], &[])
-        .is_none());
+    assert!(
+        sum.update_decimal_pair(&mut avg, &flat, &[0, 0], &[])
+            .is_none()
+    );
     assert!(
         matches!(&sum, NumericAcc::DecimalSum { sums, flags } if sums[0] == i128::MAX - 1 && flags[0] == SUM_VALID)
     );
@@ -234,9 +235,11 @@ fn wide_sum_checks_overflow_only_after_combining_all_selected_partials() {
     let max = 10i128.pow(38) - 1;
     let mut dst = NumericAcc::new(&spec).unwrap();
     dst.push();
-    assert!(dst.emit(0..1, &spec, HashAggMode::Final).unwrap()[0]
-        .get_scalar(0)
-        .is_null());
+    assert!(
+        dst.emit(0..1, &spec, HashAggMode::Final).unwrap()[0]
+            .get_scalar(0)
+            .is_null()
+    );
     for (i, coeff) in [max, -max, 1].into_iter().enumerate() {
         let mut src = NumericAcc::new(&spec).unwrap();
         src.push();
@@ -250,11 +253,12 @@ fn wide_sum_checks_overflow_only_after_combining_all_selected_partials() {
             3
         );
         if i == 0 {
-            assert!(dst
-                .emit(0..1, &spec, HashAggMode::Final)
-                .unwrap_err()
-                .message
-                .contains("overflow"));
+            assert!(
+                dst.emit(0..1, &spec, HashAggMode::Final)
+                    .unwrap_err()
+                    .message
+                    .contains("overflow")
+            );
         }
     }
     assert_eq!(
@@ -1086,9 +1090,10 @@ fn narrow_decimal_pair_matches_decimal128_and_leaves_state_on_wrap() {
         flags: vec![SUM_VALID],
     };
     let mut avg = decimal_accumulators(1).remove(2);
-    assert!(sum
-        .update_decimal_pair(&mut avg, &narrow, &[0, 0], &[])
-        .is_none());
+    assert!(
+        sum.update_decimal_pair(&mut avg, &narrow, &[0, 0], &[])
+            .is_none()
+    );
     assert_eq!(decimal_state(&sum), vec![(i128::MAX - 1, 0, 1)]);
     assert_eq!(decimal_state(&avg), vec![(0, 0, 0)]);
 }

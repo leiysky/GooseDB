@@ -15,11 +15,6 @@
 //! Positional column binding and expression identity for optimizer rewrites.
 use std::collections::HashMap;
 
-use goose_ir::col_with_id;
-use goose_ir::combine_conjunction;
-use goose_ir::transform_expr_up_infallible;
-use goose_ir::transform_expr_up_opt;
-use goose_ir::transform_plan_exprs_opt;
 use goose_ir::ColumnId;
 use goose_ir::ColumnKey;
 use goose_ir::Expr;
@@ -27,6 +22,11 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::Transformed;
+use goose_ir::col_with_id;
+use goose_ir::combine_conjunction;
+use goose_ir::transform_expr_up_infallible;
+use goose_ir::transform_expr_up_opt;
+use goose_ir::transform_plan_exprs_opt;
 
 pub(super) fn column_key(e: &Expr) -> Option<ColumnKey> {
     if let Expr::Column { id, name, .. } = e {

@@ -17,27 +17,27 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use goose_ir::col;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::col;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
 use super::build_sparse_int64_join;
+use crate::ProfileOperatorKind as Kind;
 use crate::config::ExecutionConfig;
+use crate::engine::ExecutionContext;
 use crate::engine::grouping::standard::certified_single_int_group_domain;
 use crate::engine::grouping::standard::configure_parallel_groups_with_domain;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
-use crate::engine::ExecutionContext;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
-use crate::ProfileOperatorKind as Kind;
 
 #[test]
 fn bounded_integer_domain_radix_gate_guards_and_spills() {
@@ -340,12 +340,12 @@ fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() 
     use std::collections::BTreeMap;
 
     use goose_io::TableSource;
-    use goose_ir::binary;
-    use goose_ir::lit;
     use goose_ir::AggFunc;
     use goose_ir::BinaryOp;
     use goose_ir::Expr;
     use goose_ir::Field;
+    use goose_ir::binary;
+    use goose_ir::lit;
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("g", DataType::Int32, true),

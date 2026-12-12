@@ -356,10 +356,10 @@ impl DriverShuffleWriter<'_> {
                         .is_some_and(|keys| keys.len() >= EXACT_REPLAY_KEYS)
                     {
                         *observed = None;
-                    } else if let Some(keys) = observed.as_mut() {
-                        if keys.last() != Some(&value) {
-                            keys.push(value);
-                        }
+                    } else if let Some(keys) = observed.as_mut()
+                        && keys.last() != Some(&value)
+                    {
+                        keys.push(value);
                     }
                 }
             };

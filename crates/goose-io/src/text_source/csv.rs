@@ -186,12 +186,12 @@ impl CsvStripeScanner {
     }
 
     fn feed_bytes(&mut self, bytes: &[u8]) {
-        if self.stripe_bytes == u64::MAX && !self.in_quotes {
-            if let Some(summary) = PlainChunk::inspect(bytes, self.quote) {
-                if self.feed_plain(bytes, &summary) {
-                    return;
-                }
-            }
+        if self.stripe_bytes == u64::MAX
+            && !self.in_quotes
+            && let Some(summary) = PlainChunk::inspect(bytes, self.quote)
+            && self.feed_plain(bytes, &summary)
+        {
+            return;
         }
         let record_limit_with_terminator =
             self.record_limit() + u64::from(self.record_window.is_none());

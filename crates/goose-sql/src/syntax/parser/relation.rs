@@ -191,7 +191,7 @@ fn relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
             _ => {
                 return Err(nom::Err::Failure(
                     sample_start.error("Expected a table or a subquery before TABLESAMPLE"),
-                ))
+                ));
             }
         };
         if alias.is_none() {
@@ -226,7 +226,7 @@ fn asof(i: Grammar<'_>) -> Parsed<'_, Join> {
                 _ => {
                     return Err(nom::Err::Failure(
                         rest.error("ASOF requires a match condition"),
-                    ))
+                    ));
                 }
             };
             (
@@ -352,15 +352,14 @@ fn group_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
         rest
     };
     let (rest, (_, alias)) = rule! {^")" ~ #opt_alias}.parse(rest)?;
-    if table.joins.is_empty() {
-        if let TableFactor::Derived { alias: inner, .. } = &mut table.relation {
-            if inner.is_none() || alias.is_none() {
-                if alias.is_some() {
-                    *inner = alias;
-                }
-                return Ok((rest, table.relation));
-            }
+    if table.joins.is_empty()
+        && let TableFactor::Derived { alias: inner, .. } = &mut table.relation
+        && (inner.is_none() || alias.is_none())
+    {
+        if alias.is_some() {
+            *inner = alias;
         }
+        return Ok((rest, table.relation));
     }
     Ok((
         rest,

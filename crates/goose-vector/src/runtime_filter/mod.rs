@@ -18,20 +18,20 @@ mod exact_bitset;
 
 use std::sync::Arc;
 
-pub use bloom::probe_mask_for_hash;
 pub use bloom::BloomFilter;
 pub use bloom::RangeBlock;
-pub use exact_bitset::exact_bitset_allowed_with_budget;
+pub use bloom::probe_mask_for_hash;
 pub use exact_bitset::CompressedBitsetPlan;
-pub use exact_bitset::ExactBitset;
 pub use exact_bitset::EXACT_BITSET_MAX_SPAN;
-use goose_ir::col;
-use goose_ir::hash::hash_bytes;
-use goose_ir::lit;
+pub use exact_bitset::ExactBitset;
+pub use exact_bitset::exact_bitset_allowed_with_budget;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::col;
+use goose_ir::hash::hash_bytes;
+use goose_ir::lit;
 
 use crate::Bitmap;
 use crate::FlatVector;
@@ -369,12 +369,11 @@ impl RuntimeFilter {
         };
         let mut rf = Self::from_int_domain(&field.name, ty, set.base, set.max, bitset, sel)
             .expect("exchange key bounds fit target width");
-        if is_bloom {
-            if let RuntimeFilterKind::Int32 { bloom, .. } | RuntimeFilterKind::Int64 { bloom, .. } =
+        if is_bloom
+            && let RuntimeFilterKind::Int32 { bloom, .. } | RuntimeFilterKind::Int64 { bloom, .. } =
                 &mut rf.kind
-            {
-                *bloom = Some(Arc::new(BloomFilter::from_blocks(set.words.clone())));
-            }
+        {
+            *bloom = Some(Arc::new(BloomFilter::from_blocks(set.words.clone())));
         }
         rf
     }
@@ -449,10 +448,10 @@ impl RuntimeFilter {
         let range = Self::from_int_domain(column_name, ty, min, max, None, sel)
             .expect("integer keys fit target width");
         let exact_cap = max_exact_bytes.min(((EXACT_BITSET_MAX_SPAN as usize) + 1).div_ceil(8));
-        if exact_bitset_allowed_with_budget(span, keys.len(), exact_cap) {
-            if let Some(exact) = range.clone().with_integer_bitset(values(), exact_cap) {
-                return exact;
-            }
+        if exact_bitset_allowed_with_budget(span, keys.len(), exact_cap)
+            && let Some(exact) = range.clone().with_integer_bitset(values(), exact_cap)
+        {
+            return exact;
         }
         range
             .with_integer_bloom_budget(
@@ -717,10 +716,10 @@ impl RuntimeFilter {
         if len == 0 {
             return SelectivityVector::all(0);
         }
-        if let Some(a) = active {
-            if a.active_count() == 0 {
-                return SelectivityVector::empty(len);
-            }
+        if let Some(a) = active
+            && a.active_count() == 0
+        {
+            return SelectivityVector::empty(len);
         }
         if matches!(self.kind, RuntimeFilterKind::Empty) {
             return SelectivityVector::empty(len);
@@ -1076,15 +1075,17 @@ mod domain_tests {
             RuntimeFilter::from_int_domain("dec", &dec, -100, 100, None, 0.2).expect("dec fits");
         assert_eq!(dec_rf.logical_type(), Some(&dec));
 
-        assert!(RuntimeFilter::from_int_domain(
-            "overflow",
-            &DataType::Int32,
-            0,
-            i64::from(i32::MAX) + 1,
-            None,
-            0.5
-        )
-        .is_none());
+        assert!(
+            RuntimeFilter::from_int_domain(
+                "overflow",
+                &DataType::Int32,
+                0,
+                i64::from(i32::MAX) + 1,
+                None,
+                0.5
+            )
+            .is_none()
+        );
         assert!(RuntimeFilter::from_int_domain("s", &DataType::Utf8, 0, 1, None, 0.5).is_none());
         assert_eq!(
             RuntimeFilter::empty_for_type("d", &DataType::Date32).logical_type(),

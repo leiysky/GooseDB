@@ -20,8 +20,8 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::common::start_server;
 use crate::common::CliFixture;
+use crate::common::start_server;
 
 #[test]
 fn cli_pipe_closure_is_success_without_stderr_in_every_output_format() {

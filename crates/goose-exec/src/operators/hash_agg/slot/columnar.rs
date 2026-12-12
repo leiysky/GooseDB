@@ -23,11 +23,11 @@ use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::Vector;
 
-use super::signed_sum_from_parts;
 use super::AggSlot;
 use super::AggSpec;
 use super::HashAggMode;
 use super::TypedAccCol;
+use super::signed_sum_from_parts;
 use crate::error::ExecError;
 use crate::operators::hash_agg::count_distinct::DistinctCounts;
 

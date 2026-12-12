@@ -16,9 +16,9 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::encode_row_vector_chunk;
 use goose_vector::IoError;
 use goose_vector::Vector;
+use goose_vector::encode_row_vector_chunk;
 
 use super::*;
 
@@ -258,9 +258,11 @@ fn clearing_waits_for_this_jobs_stages_to_release_their_resources() {
     });
     assert!(inbox.enter_stage(1, None).is_err());
     // A timed-out caller can leave before the stage finishes. The guard still reclaims the job.
-    assert!(inbox
-        .clear_with_timeout(2, std::time::Duration::ZERO)
-        .is_err());
+    assert!(
+        inbox
+            .clear_with_timeout(2, std::time::Duration::ZERO)
+            .is_err()
+    );
     drop(other);
     assert!(!inbox.inner.lock().jobs.contains_key(&2));
     inbox.open(2);

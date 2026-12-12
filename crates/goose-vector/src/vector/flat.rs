@@ -145,11 +145,7 @@ pub(crate) fn repack_sparse_utf8_opt(
     let total_slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
     let slice = views.as_slice();
     let live_ool_bytes = sparse_live_bytes(slice, total_slab_bytes, nulls, 4, |v| {
-        if v.is_inline() {
-            0
-        } else {
-            v.len as usize
-        }
+        if v.is_inline() { 0 } else { v.len as usize }
     })?;
     if live_ool_bytes == 0 {
         let clean_views = if let Some(n) = nulls {

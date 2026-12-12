@@ -30,10 +30,14 @@ use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 
+use super::PageEncoding;
+use super::V2_PAGE_ROWS;
 use super::alp::decode_alp_f32_selected;
 use super::alp::decode_alp_f32_to_buffer;
 use super::alp::decode_alp_f64_selected;
 use super::alp::decode_alp_f64_to_buffer;
+use super::bitpack::V2PageDecompressor;
+use super::bitpack::V2StripeDecomp;
 use super::bitpack::bitmap_from_le_bytes;
 use super::bitpack::decode_null_header;
 use super::bitpack::decode_null_header_selected;
@@ -44,8 +48,6 @@ use super::bitpack::unpack_bits_with;
 use super::bitpack::unpack_u64_lanes;
 use super::bitpack::unpack_u64_selected;
 use super::bitpack::zigzag_decode;
-use super::bitpack::V2PageDecompressor;
-use super::bitpack::V2StripeDecomp;
 use super::decode_bytes::decode_dict_codes;
 use super::decode_bytes::decode_dict_codes_selected;
 use super::decode_bytes::decode_plain_bytes_selected_to_vector;
@@ -61,18 +63,16 @@ use super::pfor::decode_pfor_selected;
 use super::pfor::decode_pfor_to_vector;
 use super::pfor::eval_pfor_predicates;
 use super::pfor::pfor_supports_predicate;
-use super::PageEncoding;
-use super::V2_PAGE_ROWS;
+use crate::IoError;
+use crate::goose_db::fsst::FsstTable;
 use crate::goose_db::fsst::decode_utf8_fsst_selected_to_vector;
 use crate::goose_db::fsst::decode_utf8_fsst_to_vector;
 use crate::goose_db::fsst::eval_fsst_eq_page;
 use crate::goose_db::fsst::eval_fsst_like_page;
 use crate::goose_db::fsst::eval_fsst_prefix_page;
 use crate::goose_db::fsst::literal_like_prefix;
-use crate::goose_db::fsst::FsstTable;
-use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_decoder::EarlyPredicate;
-use crate::IoError;
+use crate::parquet_decoder::eval_early_predicates;
 
 fn check_packed_bytes(
     body_len: usize,
@@ -1258,70 +1258,51 @@ pub(in crate::goose_db) fn eval_v2_page_predicates(
     let num_rows = entry.num_rows as usize;
 
     // Fast path 1: FSST encoded-domain Eq, prefix LIKE, and zero-StringView slab LIKE/NOT LIKE.
-    if entry.encoding == PageEncoding::Fsst && field.data_type == DataType::Utf8 {
-        if let Some(tbl) = fsst {
-            let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
-            if !all_null {
-                let body = &raw[body_start..];
-                let mut cur_sel: Option<SelectivityVector> = initial_active.cloned();
-                let mut residual: Vec<&EarlyPredicate> = Vec::new();
-                for pred in preds {
-                    match pred {
-                        EarlyPredicate::Cmp {
-                            op: BinaryOp::Eq,
-                            lit: ScalarValue::Utf8(target),
-                        } => {
-                            let next = eval_fsst_eq_page(
+    if entry.encoding == PageEncoding::Fsst
+        && field.data_type == DataType::Utf8
+        && let Some(tbl) = fsst
+    {
+        let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
+        if !all_null {
+            let body = &raw[body_start..];
+            let mut cur_sel: Option<SelectivityVector> = initial_active.cloned();
+            let mut residual: Vec<&EarlyPredicate> = Vec::new();
+            for pred in preds {
+                match pred {
+                    EarlyPredicate::Cmp {
+                        op: BinaryOp::Eq,
+                        lit: ScalarValue::Utf8(target),
+                    } => {
+                        let next = eval_fsst_eq_page(
+                            body,
+                            num_rows,
+                            nulls.as_ref(),
+                            cur_sel.as_ref(),
+                            tbl,
+                            target.as_bytes(),
+                            &mut scratch.tmp_u64,
+                        )?;
+                        if next.active_count() == 0 {
+                            return Ok((next, None));
+                        }
+                        cur_sel = Some(next);
+                    }
+                    EarlyPredicate::Like(pat) => {
+                        if let Some(prefix) = literal_like_prefix(pat) {
+                            let next = eval_fsst_prefix_page(
                                 body,
                                 num_rows,
                                 nulls.as_ref(),
                                 cur_sel.as_ref(),
                                 tbl,
-                                target.as_bytes(),
+                                prefix,
                                 &mut scratch.tmp_u64,
                             )?;
                             if next.active_count() == 0 {
                                 return Ok((next, None));
                             }
                             cur_sel = Some(next);
-                        }
-                        EarlyPredicate::Like(pat) => {
-                            if let Some(prefix) = literal_like_prefix(pat) {
-                                let next = eval_fsst_prefix_page(
-                                    body,
-                                    num_rows,
-                                    nulls.as_ref(),
-                                    cur_sel.as_ref(),
-                                    tbl,
-                                    prefix,
-                                    &mut scratch.tmp_u64,
-                                )?;
-                                if next.active_count() == 0 {
-                                    return Ok((next, None));
-                                }
-                                cur_sel = Some(next);
-                            } else if !need_output_vector {
-                                let next = eval_fsst_like_page(
-                                    body,
-                                    num_rows,
-                                    nulls.as_ref(),
-                                    cur_sel.as_ref(),
-                                    tbl,
-                                    pat,
-                                    false,
-                                    &mut scratch.tmp_u64,
-                                    &mut scratch.fsst_slab,
-                                    &mut scratch.fsst_spans,
-                                )?;
-                                if next.active_count() == 0 {
-                                    return Ok((next, None));
-                                }
-                                cur_sel = Some(next);
-                            } else {
-                                residual.push(pred);
-                            }
-                        }
-                        EarlyPredicate::NotLike(pat) if !need_output_vector => {
+                        } else if !need_output_vector {
                             let next = eval_fsst_like_page(
                                 body,
                                 num_rows,
@@ -1329,7 +1310,7 @@ pub(in crate::goose_db) fn eval_v2_page_predicates(
                                 cur_sel.as_ref(),
                                 tbl,
                                 pat,
-                                true,
+                                false,
                                 &mut scratch.tmp_u64,
                                 &mut scratch.fsst_slab,
                                 &mut scratch.fsst_spans,
@@ -1338,111 +1319,127 @@ pub(in crate::goose_db) fn eval_v2_page_predicates(
                                 return Ok((next, None));
                             }
                             cur_sel = Some(next);
+                        } else {
+                            residual.push(pred);
                         }
-                        _ => residual.push(pred),
                     }
-                }
-                if residual.is_empty() {
-                    let sel = cur_sel.unwrap_or_else(|| SelectivityVector::all(num_rows));
-                    let vec = if need_output_vector {
-                        Some(decode_utf8_fsst_to_vector(
+                    EarlyPredicate::NotLike(pat) if !need_output_vector => {
+                        let next = eval_fsst_like_page(
                             body,
                             num_rows,
-                            nulls,
+                            nulls.as_ref(),
+                            cur_sel.as_ref(),
                             tbl,
+                            pat,
+                            true,
                             &mut scratch.tmp_u64,
-                        )?)
-                    } else {
-                        None
-                    };
-                    return Ok((sel, vec));
+                            &mut scratch.fsst_slab,
+                            &mut scratch.fsst_spans,
+                        )?;
+                        if next.active_count() == 0 {
+                            return Ok((next, None));
+                        }
+                        cur_sel = Some(next);
+                    }
+                    _ => residual.push(pred),
                 }
-                let vec =
-                    decode_utf8_fsst_to_vector(body, num_rows, nulls, tbl, &mut scratch.tmp_u64)?;
-                let rem: Vec<EarlyPredicate> = residual.into_iter().cloned().collect();
-                let sel = eval_early_predicates(&rem, &vec, cur_sel.as_ref())?;
-                return Ok((sel, need_output_vector.then_some(vec)));
             }
-        }
-    }
-
-    // Fast path 2: DictBitPack pages select rows through the stripe dictionary's predicate mask,
-    // a 64-row word at a time, and decode codes only when an output vector is needed.
-    if entry.encoding == PageEncoding::DictBitPack {
-        if let (Some(dict_vec), Some(mask)) = (dict, dict_match_mask) {
-            let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
-            if !all_null {
-                let body = &raw[body_start..];
-                let sel = select_dict_codes(
-                    body,
-                    num_rows,
-                    dict_vec.len(),
-                    mask,
-                    nulls.as_ref(),
-                    initial_active,
-                    &mut scratch.tmp_u64,
-                )?;
-                let vec = if need_output_vector && sel.active_count() > 0 {
-                    let indices =
-                        decode_dict_codes(body, num_rows, dict_vec.len(), &mut scratch.tmp_u64)?;
-                    Some(materialize_dict_vector(dict_vec, indices, nulls))
+            if residual.is_empty() {
+                let sel = cur_sel.unwrap_or_else(|| SelectivityVector::all(num_rows));
+                let vec = if need_output_vector {
+                    Some(decode_utf8_fsst_to_vector(
+                        body,
+                        num_rows,
+                        nulls,
+                        tbl,
+                        &mut scratch.tmp_u64,
+                    )?)
                 } else {
                     None
                 };
                 return Ok((sel, vec));
             }
+            let vec = decode_utf8_fsst_to_vector(body, num_rows, nulls, tbl, &mut scratch.tmp_u64)?;
+            let rem: Vec<EarlyPredicate> = residual.into_iter().cloned().collect();
+            let sel = eval_early_predicates(&rem, &vec, cur_sel.as_ref())?;
+            return Ok((sel, need_output_vector.then_some(vec)));
+        }
+    }
+
+    // Fast path 2: DictBitPack pages select rows through the stripe dictionary's predicate mask,
+    // a 64-row word at a time, and decode codes only when an output vector is needed.
+    if entry.encoding == PageEncoding::DictBitPack
+        && let (Some(dict_vec), Some(mask)) = (dict, dict_match_mask)
+    {
+        let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
+        if !all_null {
+            let body = &raw[body_start..];
+            let sel = select_dict_codes(
+                body,
+                num_rows,
+                dict_vec.len(),
+                mask,
+                nulls.as_ref(),
+                initial_active,
+                &mut scratch.tmp_u64,
+            )?;
+            let vec = if need_output_vector && sel.active_count() > 0 {
+                let indices =
+                    decode_dict_codes(body, num_rows, dict_vec.len(), &mut scratch.tmp_u64)?;
+                Some(materialize_dict_vector(dict_vec, indices, nulls))
+            } else {
+                None
+            };
+            return Ok((sel, vec));
         }
     }
 
     // Fast path 3: PFOR pages answer integer comparisons, `BETWEEN`, `IN` lists and NULL tests
     // on the packed lanes, patching only exception rows.
-    if entry.encoding == PageEncoding::PforFastLanes1024 {
-        if let Some(kind) = int_like_kind(field, narrow_decimal_i64)
+    if entry.encoding == PageEncoding::PforFastLanes1024
+        && let Some(kind) = int_like_kind(field, narrow_decimal_i64)
             .filter(|&kind| preds.iter().any(|p| pfor_supports_predicate(kind, p)))
-        {
-            let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
-            if !all_null {
-                return eval_pfor_predicates(
-                    &raw[body_start..],
-                    num_rows,
-                    kind,
-                    nulls,
-                    preds,
-                    initial_active,
-                    need_output_vector,
-                );
-            }
+    {
+        let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
+        if !all_null {
+            return eval_pfor_predicates(
+                &raw[body_start..],
+                num_rows,
+                kind,
+                nulls,
+                preds,
+                initial_active,
+                need_output_vector,
+            );
         }
     }
 
     // Fast path 4: Unprojected sparse predicate evaluation — decode ONLY active rows.
-    if !need_output_vector {
-        if let Some(active) = initial_active {
-            let active_cnt = active.active_count();
-            if active_cnt == 0 {
-                return Ok((SelectivityVector::empty(num_rows), None));
-            }
-            if active_cnt.saturating_mul(4) < num_rows {
-                let active_rows = active.to_indices();
-                let dense_vec = decode_v2_page_selected(
-                    raw,
-                    entry,
-                    field,
-                    narrow_decimal_i64,
-                    dict,
-                    fsst,
-                    &active_rows,
-                    scratch,
-                )?;
-                let dense_sel = eval_early_predicates(preds, &dense_vec, None)?;
-                let mut bits = MutableBitmap::new_all_unset(num_rows);
-                for (slot, &row_idx) in active_rows.iter().enumerate() {
-                    if dense_sel.is_selected(slot) {
-                        bits.set(row_idx as usize);
-                    }
+    if !need_output_vector && let Some(active) = initial_active {
+        let active_cnt = active.active_count();
+        if active_cnt == 0 {
+            return Ok((SelectivityVector::empty(num_rows), None));
+        }
+        if active_cnt.saturating_mul(4) < num_rows {
+            let active_rows = active.to_indices();
+            let dense_vec = decode_v2_page_selected(
+                raw,
+                entry,
+                field,
+                narrow_decimal_i64,
+                dict,
+                fsst,
+                &active_rows,
+                scratch,
+            )?;
+            let dense_sel = eval_early_predicates(preds, &dense_vec, None)?;
+            let mut bits = MutableBitmap::new_all_unset(num_rows);
+            for (slot, &row_idx) in active_rows.iter().enumerate() {
+                if dense_sel.is_selected(slot) {
+                    bits.set(row_idx as usize);
                 }
-                return Ok((SelectivityVector::from_bitmap(bits.freeze()), None));
             }
+            return Ok((SelectivityVector::from_bitmap(bits.freeze()), None));
         }
     }
 

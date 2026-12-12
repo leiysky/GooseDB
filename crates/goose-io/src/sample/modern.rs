@@ -25,8 +25,8 @@ use goose_vector::StringViewBuilder;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
-use super::random;
 use super::SampleDataset;
+use super::random;
 use crate::IoError;
 
 pub(super) const TELEMETRY_TABLES: &[&str] = &["users", "sessions", "events"];
@@ -301,11 +301,7 @@ fn trade_price(seed: u64, row: u64, quotes: u64, trades: u64) -> i128 {
     let instrument = trade_instrument(seed, row, quotes);
     let distance = (last_quote + INSTRUMENT_COUNT - instrument) % INSTRUMENT_COUNT;
     let (bid, ask) = quote_prices(seed, last_quote - distance);
-    if trade_side(seed, row) == 0 {
-        ask
-    } else {
-        bid
-    }
+    if trade_side(seed, row) == 0 { ask } else { bid }
 }
 
 fn prices(rows: Range<u64>, value: impl Fn(u64) -> i128) -> FlatVector {
@@ -535,8 +531,8 @@ mod tests {
     use goose_vector::TableSource;
 
     use super::*;
-    use crate::sample::SampleTableSource;
     use crate::sample::DEFAULT_SAMPLE_SEED;
+    use crate::sample::SampleTableSource;
 
     fn morsel_rows(
         source: &dyn TableSource,
@@ -610,20 +606,34 @@ mod tests {
             assert_eq!(user_ids.len(), users.len());
             let mut spans = HashMap::new();
             for row in &sessions {
-                let [Binary(id), Int64(user), TimestampMicros(start), UInt32(duration), _] =
-                    row.as_slice()
+                let [
+                    Binary(id),
+                    Int64(user),
+                    TimestampMicros(start),
+                    UInt32(duration),
+                    _,
+                ] = row.as_slice()
                 else {
                     panic!("unexpected telemetry session schema");
                 };
                 assert_eq!(id.len(), 16);
                 assert!(user_ids.contains(user));
-                assert!(spans
-                    .insert(id, (*start, *start + i64::from(*duration) * 1_000))
-                    .is_none());
+                assert!(
+                    spans
+                        .insert(id, (*start, *start + i64::from(*duration) * 1_000))
+                        .is_none()
+                );
             }
             for row in &events {
-                let [Int64(_), Binary(id), TimestampMicros(ts), _, UInt16(status), UInt32(latency), Variant(payload)] =
-                    row.as_slice()
+                let [
+                    Int64(_),
+                    Binary(id),
+                    TimestampMicros(ts),
+                    _,
+                    UInt16(status),
+                    UInt32(latency),
+                    Variant(payload),
+                ] = row.as_slice()
                 else {
                     panic!("unexpected telemetry event schema");
                 };
@@ -697,8 +707,13 @@ mod tests {
             let mut prevailing = HashMap::new();
             let mut previous_trade = i64::MIN;
             for row in &trades {
-                let [TimestampMicros(ts), Int32(id), Decimal128(price, PRICE_PRECISION, PRICE_SCALE), UInt32(quantity), Utf8(side)] =
-                    row.as_slice()
+                let [
+                    TimestampMicros(ts),
+                    Int32(id),
+                    Decimal128(price, PRICE_PRECISION, PRICE_SCALE),
+                    UInt32(quantity),
+                    Utf8(side),
+                ] = row.as_slice()
                 else {
                     panic!("unexpected market trade schema");
                 };

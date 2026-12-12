@@ -324,8 +324,10 @@ mod tests {
             let DriverAggState::I64(AdaptiveState::Local { table, .. }) = state else {
                 unreachable!()
             };
-            let [TypedAccCol::SumI64 { sums, has_val }, TypedAccCol::Count(count)] =
-                &table.accs.cols[..]
+            let [
+                TypedAccCol::SumI64 { sums, has_val },
+                TypedAccCol::Count(count),
+            ] = &table.accs.cols[..]
             else {
                 unreachable!()
             };

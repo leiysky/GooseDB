@@ -42,12 +42,17 @@ use parquet::file::reader::ChunkReader;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
 
+use super::ParquetAlignment;
+use super::PlannedParquetMorsel;
 use super::align_parquet_batch;
+use super::filter::FilterStage;
 use super::filter::collect_early_stages;
 use super::filter::defer_sparse_stage;
 use super::filter::is_unprojected_advisory_stage;
 use super::filter::reorder_stages_with_feedback;
-use super::filter::FilterStage;
+use super::morsel::ColSlot;
+use super::morsel::DecodeScratch;
+use super::morsel::PayloadColumn;
 use super::morsel::build_delete_selectivity;
 use super::morsel::can_use_native_morsel;
 use super::morsel::decode_column_chunk;
@@ -62,25 +67,20 @@ use super::morsel::skip_column_records;
 use super::morsel::try_build_native_window_column;
 use super::morsel::validate_morsel_projection;
 use super::morsel::window_rows_for_budget;
-use super::morsel::ColSlot;
-use super::morsel::DecodeScratch;
-use super::morsel::PayloadColumn;
 use super::page_index::PageScanPlan;
-use super::ParquetAlignment;
-use super::PlannedParquetMorsel;
 use crate::error::IoError;
 use crate::io_channel::AsyncIoFutureSlot;
 use crate::io_channel::PollAsyncSlot;
-use crate::object_store::validate_range_batch;
-use crate::object_store::validate_range_len;
 use crate::object_store::ByteRange;
 use crate::object_store::CoalesceOptions;
+use crate::object_store::validate_range_batch;
+use crate::object_store::validate_range_len;
+use crate::parquet_decoder::CachedFilterCol;
 use crate::parquet_decoder::dictionary_may_match;
 use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_decoder::filter_column_morsel_with_loader;
 use crate::parquet_decoder::gather_payload_column_with_loader;
 use crate::parquet_decoder::supports_native_col;
-use crate::parquet_decoder::CachedFilterCol;
 use crate::pread::ColumnChunkSlice;
 use crate::pread::PreadFile;
 use crate::prefetch::ObjectStoreScanMode;
@@ -381,23 +381,24 @@ fn open_planned_parquet_cursor(
 
     let (pread, file_reader) = local_state.expect("local morsel state");
     let mut whole_fetched = HashMap::new();
-    if use_native && pages.is_none() {
-        if let Some(ring_arc) = &local_uring {
-            let mut reqs = select_local_prefetch_ranges(rg_meta, &proj_indices, &stages, &morsel)?;
-            if let Some(pf) = &local_prefetched {
-                reqs.retain(|r| !pf.contains_key(&r.col_idx));
-            }
-            let first_offset = reqs.iter().map(|r| r.start).min().unwrap_or(0);
-            if !reqs.is_empty() {
-                let mut ring = ring_arc.lock();
-                if ring.should_use_uring(&pread, first_offset) {
-                    let budget = if max_window_bytes == usize::MAX {
-                        0
-                    } else {
-                        max_window_bytes
-                    };
-                    whole_fetched = ring.read_ranges_blocking(&pread, reqs, budget, false)?;
-                }
+    if use_native
+        && pages.is_none()
+        && let Some(ring_arc) = &local_uring
+    {
+        let mut reqs = select_local_prefetch_ranges(rg_meta, &proj_indices, &stages, &morsel)?;
+        if let Some(pf) = &local_prefetched {
+            reqs.retain(|r| !pf.contains_key(&r.col_idx));
+        }
+        let first_offset = reqs.iter().map(|r| r.start).min().unwrap_or(0);
+        if !reqs.is_empty() {
+            let mut ring = ring_arc.lock();
+            if ring.should_use_uring(&pread, first_offset) {
+                let budget = if max_window_bytes == usize::MAX {
+                    0
+                } else {
+                    max_window_bytes
+                };
+                whole_fetched = ring.read_ranges_blocking(&pread, reqs, budget, false)?;
             }
         }
     }
@@ -1209,63 +1210,64 @@ impl MorselBatchCursor for ParquetMorselCursor {
 
                     let idx = stage.col_idx;
                     let dt = self.morsel.full_schema.field(idx).data_type.clone();
-                    if let CursorBackend::Object { ctx, .. } = &self.backend {
-                        if !self.has_whole_chunk(idx) && fp.stage_sparse_slice.is_none() {
-                            let rg = self.meta.row_group(self.morsel.row_group_idx);
-                            let column = rg.column(idx);
-                            if !fp.checked_dict {
-                                if !fb.is_some_and(|f| f.should_skip_dict_first(idx)) {
-                                    if let Some(range) = dictionary_first_range(
-                                        column,
-                                        &dt,
-                                        ctx.file_len,
-                                        ctx.opts.coalesce,
-                                    ) {
-                                        let slot = spawn_object_chunk_fetch(
-                                            ctx,
-                                            &self.morsel.file_key,
-                                            range.start,
-                                            range.len,
-                                        )?;
-                                        fp.pending_io = Some(PendingFilterIo::Dict(slot));
-                                        self.phase = CursorPhase::FilterStages(fp);
-                                        continue;
-                                    }
-                                }
-                                fp.checked_dict = true;
-                            }
-                            let bounds = self.morsel.start_row_in_rg
-                                ..self.morsel.start_row_in_rg + self.morsel.num_rows;
-                            if let Some((ranges, rows)) = self.pages.as_ref().and_then(|p| {
-                                p.plan_sparse_column(
-                                    idx,
+                    if let CursorBackend::Object { ctx, .. } = &self.backend
+                        && !self.has_whole_chunk(idx)
+                        && fp.stage_sparse_slice.is_none()
+                    {
+                        let rg = self.meta.row_group(self.morsel.row_group_idx);
+                        let column = rg.column(idx);
+                        if !fp.checked_dict {
+                            if !fb.is_some_and(|f| f.should_skip_dict_first(idx))
+                                && let Some(range) = dictionary_first_range(
                                     column,
-                                    bounds,
-                                    fp.active.as_deref(),
+                                    &dt,
                                     ctx.file_len,
+                                    ctx.opts.coalesce,
                                 )
-                            }) {
-                                let sparse_opts = CoalesceOptions {
-                                    max_gap_bytes: 0,
-                                    ..ctx.opts.coalesce
-                                };
-                                let slot = spawn_object_ranges_fetch(
+                            {
+                                let slot = spawn_object_chunk_fetch(
                                     ctx,
                                     &self.morsel.file_key,
-                                    ranges,
-                                    sparse_opts,
+                                    range.start,
+                                    range.len,
                                 )?;
-                                fp.pending_io = Some(PendingFilterIo::Sparse { slot, rows });
+                                fp.pending_io = Some(PendingFilterIo::Dict(slot));
                                 self.phase = CursorPhase::FilterStages(fp);
                                 continue;
                             }
-                            let (start, len) = self.checked_col_byte_range(idx)?;
-                            let slot =
-                                spawn_object_chunk_fetch(ctx, &self.morsel.file_key, start, len)?;
-                            fp.pending_io = Some(PendingFilterIo::Whole { col_idx: idx, slot });
+                            fp.checked_dict = true;
+                        }
+                        let bounds = self.morsel.start_row_in_rg
+                            ..self.morsel.start_row_in_rg + self.morsel.num_rows;
+                        if let Some((ranges, rows)) = self.pages.as_ref().and_then(|p| {
+                            p.plan_sparse_column(
+                                idx,
+                                column,
+                                bounds,
+                                fp.active.as_deref(),
+                                ctx.file_len,
+                            )
+                        }) {
+                            let sparse_opts = CoalesceOptions {
+                                max_gap_bytes: 0,
+                                ..ctx.opts.coalesce
+                            };
+                            let slot = spawn_object_ranges_fetch(
+                                ctx,
+                                &self.morsel.file_key,
+                                ranges,
+                                sparse_opts,
+                            )?;
+                            fp.pending_io = Some(PendingFilterIo::Sparse { slot, rows });
                             self.phase = CursorPhase::FilterStages(fp);
                             continue;
                         }
+                        let (start, len) = self.checked_col_byte_range(idx)?;
+                        let slot =
+                            spawn_object_chunk_fetch(ctx, &self.morsel.file_key, start, len)?;
+                        fp.pending_io = Some(PendingFilterIo::Whole { col_idx: idx, slot });
+                        self.phase = CursorPhase::FilterStages(fp);
+                        continue;
                     }
 
                     let rows_in = fp.active.as_ref().map_or(self.morsel.num_rows, Vec::len) as u64;
@@ -1481,8 +1483,7 @@ impl MorselBatchCursor for ParquetMorselCursor {
                                         }
                                         if !multi_window
                                             && supports_native_col(self.rg_meta(), col_idx, dt)
-                                        {
-                                            if let Some((ranges, sparse_rows)) =
+                                            && let Some((ranges, sparse_rows)) =
                                                 self.pages.as_ref().and_then(|p| {
                                                     p.plan_sparse_column(
                                                         col_idx,
@@ -1492,16 +1493,15 @@ impl MorselBatchCursor for ParquetMorselCursor {
                                                         ctx.file_len,
                                                     )
                                                 })
-                                            {
-                                                if !reqs.iter().any(|r| matches!(r, SerialColReq::Sparse { col_idx: c, .. } | SerialColReq::Whole { col_idx: c, .. } if *c == col_idx)) {
+                                        {
+                                            if !reqs.iter().any(|r| matches!(r, SerialColReq::Sparse { col_idx: c, .. } | SerialColReq::Whole { col_idx: c, .. } if *c == col_idx)) {
                                                     reqs.push(SerialColReq::Sparse {
                                                         col_idx,
                                                         ranges,
                                                         rows: sparse_rows,
                                                     });
                                                 }
-                                                continue;
-                                            }
+                                            continue;
                                         }
                                         if !reqs.iter().any(|r| {
                                             matches!(

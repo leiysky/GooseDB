@@ -25,11 +25,11 @@ use goose_ir::WindowFrameBound;
 use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
 
+use super::SelectAliases;
 use super::ensure_arity_untyped;
 use super::object_name_str;
-use super::SelectAliases;
-use crate::binder::scope::BindScope;
 use crate::binder::SqlBinder;
+use crate::binder::scope::BindScope;
 use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::DuplicateTreatment;
@@ -71,16 +71,14 @@ impl SqlBinder<'_> {
                 "Unsupported modifiers on {fname}"
             )));
         }
-        if matches!(func.args, FunctionArguments::None) && func.over.is_none() {
-            if let [part] = func.name.0.as_slice() {
-                if part.quote_style.is_none() {
-                    let ident = part;
-                    if let Some(expr) =
-                        self.try_resolve_name_untyped(scope, None, ident.into(), aliases)?
-                    {
-                        return Ok(expr);
-                    }
-                }
+        if matches!(func.args, FunctionArguments::None)
+            && func.over.is_none()
+            && let [part] = func.name.0.as_slice()
+            && part.quote_style.is_none()
+        {
+            let ident = part;
+            if let Some(expr) = self.try_resolve_name_untyped(scope, None, ident.into(), aliases)? {
+                return Ok(expr);
             }
         }
         let (args_list, distinct) = match &func.args {
@@ -180,10 +178,12 @@ impl SqlBinder<'_> {
             .map_err(SqlError::from_function)?
             .get_type();
         if !matches!(found, DataType::Boolean | DataType::Null) {
-            exn::bail!(SqlError::type_mismatch(format!(
-                "COUNT_IF expects a Boolean argument, got {found}"
-            ))
-            .with_span(arg.span));
+            exn::bail!(
+                SqlError::type_mismatch(format!(
+                    "COUNT_IF expects a Boolean argument, got {found}"
+                ))
+                .with_span(arg.span)
+            );
         }
         let star = [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)];
         let mut count = match &func.over {
@@ -408,7 +408,10 @@ impl SqlBinder<'_> {
             }));
         }
         if matches!(fname, "DATE_BIN" | "TIME_BUCKET") {
-            let [FunctionArg::Unnamed(FunctionArgExpr::Expr(interval)), tail @ ..] = args_list
+            let [
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(interval)),
+                tail @ ..,
+            ] = args_list
             else {
                 exn::bail!(SqlError::invalid_sql(format!(
                     "{fname} requires an INTERVAL as its first argument"
@@ -441,24 +444,23 @@ impl SqlBinder<'_> {
             });
         }
         let spec = scalar_function_spec(fname);
-        if matches!(spec, Some((ScalarFunc::DateAdd, _))) {
-            if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlExpr {
-                kind: ExprKind::Identifier(unit),
-                ..
-            })), tail @ ..] = args_list
-            {
-                if unit.quote_style.is_none()
-                    && goose_ir::types::TemporalUnit::parse(&unit.value).is_some()
-                {
-                    let mut args =
-                        vec![UntypedExpr::Literal(ScalarValue::Utf8(unit.value.clone()))];
-                    args.extend(self.lower_fn_args(tail, scope, aliases)?);
-                    return Ok(UntypedExpr::ScalarFunction {
-                        func: ScalarFunc::DateAdd,
-                        args,
-                    });
-                }
-            }
+        if matches!(spec, Some((ScalarFunc::DateAdd, _)))
+            && let [
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlExpr {
+                    kind: ExprKind::Identifier(unit),
+                    ..
+                })),
+                tail @ ..,
+            ] = args_list
+            && unit.quote_style.is_none()
+            && goose_ir::types::TemporalUnit::parse(&unit.value).is_some()
+        {
+            let mut args = vec![UntypedExpr::Literal(ScalarValue::Utf8(unit.value.clone()))];
+            args.extend(self.lower_fn_args(tail, scope, aliases)?);
+            return Ok(UntypedExpr::ScalarFunction {
+                func: ScalarFunc::DateAdd,
+                args,
+            });
         }
         let mut bound_args = self.lower_fn_args(args_list, scope, aliases)?;
         if fname == "IF"

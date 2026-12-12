@@ -24,9 +24,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Weak;
 
+use goose_exec::planner::filter_sample::FilterSample;
 use goose_exec::planner::filter_sample::normalize_sample_filters;
 use goose_exec::planner::filter_sample::sample_filter_selectivity;
-use goose_exec::planner::filter_sample::FilterSample;
 use goose_ir::Expr;
 use goose_ir::GlobalContext;
 use goose_vector::TableSource;
@@ -110,10 +110,11 @@ impl MicroSampleCache {
         // prevents stale reuse even if the allocator recycles the old address.
         let weak = Arc::downgrade(source);
         let key = (table.to_owned(), predicate);
-        if let Some((cached_source, fraction)) = self.fractions.lock().get(&key) {
-            if cached_source.strong_count() > 0 && cached_source.ptr_eq(&weak) {
-                return *fraction;
-            }
+        if let Some((cached_source, fraction)) = self.fractions.lock().get(&key)
+            && cached_source.strong_count() > 0
+            && cached_source.ptr_eq(&weak)
+        {
+            return *fraction;
         }
         let start = global.now_unix_nanos();
         let sample = sample_filter_selectivity(source.as_ref(), &terms);

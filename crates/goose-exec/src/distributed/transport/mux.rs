@@ -18,10 +18,10 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::net::Shutdown;
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::thread::{self};
 
@@ -31,11 +31,11 @@ use parking_lot::Mutex;
 
 use super::framing::with_scheduled_transfer;
 use super::*;
-use crate::distributed::inbox::credit::ReceiveWindow;
+use crate::distributed::DistributedError;
 use crate::distributed::inbox::WorkerInbox;
+use crate::distributed::inbox::credit::ReceiveWindow;
 use crate::distributed::protocol::ShuffleStreamId;
 use crate::distributed::protocol::WireMessage;
-use crate::distributed::DistributedError;
 use crate::metrics::shuffle::ShuffleMetric as M;
 use crate::metrics::shuffle::{self};
 

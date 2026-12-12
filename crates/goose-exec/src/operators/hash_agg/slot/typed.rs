@@ -24,13 +24,13 @@ use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_vector::FlatVector;
 
+use super::AggSlot;
+use super::AggSpec;
+use super::ViewExtrema;
 use super::f64_gt_sql;
 use super::f64_lt_sql;
 use super::scalar_as_f64;
 use super::scalar_heap_bytes;
-use super::AggSlot;
-use super::AggSpec;
-use super::ViewExtrema;
 use crate::operators::hash_agg::count_distinct::DistinctCounts;
 use crate::operators::hash_agg::extended;
 use crate::operators::hash_agg::numeric::NumericAcc;
@@ -526,17 +526,16 @@ impl TypedAccCol {
                 has_val,
                 is_min,
             } => {
-                if let Some(v) = scalar_as_f64(sv) {
-                    if has_val[gid] == 0
+                if let Some(v) = scalar_as_f64(sv)
+                    && (has_val[gid] == 0
                         || if *is_min {
                             f64_lt_sql(v, vals[gid])
                         } else {
                             f64_gt_sql(v, vals[gid])
-                        }
-                    {
-                        vals[gid] = v;
-                        has_val[gid] = 1;
-                    }
+                        })
+                {
+                    vals[gid] = v;
+                    has_val[gid] = 1;
                 }
             }
             Self::Distinct(col) => col.add(gid, sv),

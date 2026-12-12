@@ -14,12 +14,6 @@
 
 use std::sync::Arc;
 
-use goose_io::commit_data_compaction;
-use goose_io::commit_sink;
-use goose_io::execute_compaction_group;
-use goose_io::iceberg::compact::CompactionRun;
-use goose_io::plan_data_compaction;
-use goose_io::staging_dir_for;
 use goose_io::CompactionGroupTask;
 use goose_io::DataCompactionConfig;
 use goose_io::DriverSinkWriter;
@@ -29,6 +23,12 @@ use goose_io::SinkConfig;
 use goose_io::SinkFormat;
 use goose_io::SinkWriteMode;
 use goose_io::TableSource;
+use goose_io::commit_data_compaction;
+use goose_io::commit_sink;
+use goose_io::execute_compaction_group;
+use goose_io::iceberg::compact::CompactionRun;
+use goose_io::plan_data_compaction;
+use goose_io::staging_dir_for;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -438,9 +438,11 @@ fn garbage_collection_requires_readable_references_and_preserves_statistics() {
             .snapshots_after,
         1
     );
-    assert!(commit_data_compaction(&plan, vec![])
-        .unwrap_err()
-        .message
-        .contains("compaction conflict"));
+    assert!(
+        commit_data_compaction(&plan, vec![])
+            .unwrap_err()
+            .message
+            .contains("compaction conflict")
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }

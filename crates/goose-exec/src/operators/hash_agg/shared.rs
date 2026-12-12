@@ -28,16 +28,16 @@
 mod finalize;
 mod stage;
 
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
-use goose_ir::hash::TableMap;
-use goose_ir::hash::TableSet;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::hash::TableMap;
+use goose_ir::hash::TableSet;
 use goose_vector::BinaryView;
 use goose_vector::ColumnBuilder;
 use goose_vector::FlatVector;
@@ -49,16 +49,14 @@ use goose_vector::Vector;
 
 pub(super) use self::finalize::*;
 pub(super) use self::stage::*;
-use super::adaptive::run_partition_merge_tasks;
-use super::adaptive::scatter_partition_rows;
 use super::adaptive::AdaptiveState;
 use super::adaptive::DriverAggState;
+use super::adaptive::run_partition_merge_tasks;
+use super::adaptive::scatter_partition_rows;
 use super::packed;
 use super::slot::AggSpec;
 use super::slot::ColumnarAccs;
 use super::slot::HashAggMode;
-use super::table::build_nulls_from_u8;
-use super::table::push_null_flag;
 use super::table::AggHashTable;
 use super::table::GenericAggTable;
 use super::table::GroupKeyStore;
@@ -71,6 +69,8 @@ use super::table::StoredKeyCol;
 use super::table::StringArena;
 use super::table::Utf8AggTable;
 use super::table::Utf8KeyStore;
+use super::table::build_nulls_from_u8;
+use super::table::push_null_flag;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;

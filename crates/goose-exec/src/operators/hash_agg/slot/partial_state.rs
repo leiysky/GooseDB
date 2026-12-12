@@ -30,10 +30,10 @@ use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::finish_signed_sum;
-use super::signed_sum_from_parts;
 use super::AggSpec;
 use super::DecimalAverage;
+use super::finish_signed_sum;
+use super::signed_sum_from_parts;
 use crate::error::ExecError;
 use crate::operators::hash_agg::numeric::WideDecimal;
 
@@ -201,8 +201,7 @@ impl AggSpec {
             && !self.has_signed_sum_state()
             && !self.func.uses_moments()
             && states.len() == 3
-        {
-            if let (
+            && let (
                 Vector::Flat(FlatVector::Decimal128 {
                     values: low,
                     precision: lp,
@@ -211,96 +210,97 @@ impl AggSpec {
                 }),
                 Vector::Constant(hi_const),
             ) = (states[1].as_ref(), states[2].as_ref())
-            {
-                if matches!(hi_const.value, ScalarValue::Decimal128(0, _, _))
-                    && states[0].len() == low.len()
-                    && hi_const.len == low.len()
-                {
-                    let DataType::Decimal(precision, scale) = self.output_type else {
-                        exn::bail!(ExecError::type_mismatch("Invalid decimal sum type"));
-                    };
-                    let max_abs = 10u128.pow(38);
-                    match states[0].as_ref() {
-                        Vector::Constant(cnt_const) => {
-                            if let ScalarValue::Int64(c) = cnt_const.value {
-                                if low.as_slice().iter().any(|&l| l.unsigned_abs() >= max_abs) {
-                                    exn::bail!(ExecError::overflow("Decimal SUM overflow"));
-                                }
-                                if c < 1 {
-                                    return Ok(Arc::new(Vector::new_null(
-                                        self.output_type.clone(),
-                                        low.len(),
-                                    )));
-                                }
-                                if *lp == precision && *ls == scale {
-                                    return Ok(Arc::clone(&states[1]));
-                                }
-                                return Ok(Arc::new(Vector::Flat(FlatVector::Decimal128 {
-                                    values: low.clone(),
-                                    precision,
-                                    scale,
-                                    nulls: None,
-                                })));
-                            }
+            && matches!(hi_const.value, ScalarValue::Decimal128(0, _, _))
+            && states[0].len() == low.len()
+            && hi_const.len == low.len()
+        {
+            let DataType::Decimal(precision, scale) = self.output_type else {
+                exn::bail!(ExecError::type_mismatch("Invalid decimal sum type"));
+            };
+            let max_abs = 10u128.pow(38);
+            match states[0].as_ref() {
+                Vector::Constant(cnt_const) => {
+                    if let ScalarValue::Int64(c) = cnt_const.value {
+                        if low.as_slice().iter().any(|&l| l.unsigned_abs() >= max_abs) {
+                            exn::bail!(ExecError::overflow("Decimal SUM overflow"));
                         }
-                        Vector::Flat(FlatVector::Int64 { values: counts, .. }) => {
-                            if low.as_slice().iter().any(|&l| l.unsigned_abs() >= max_abs) {
-                                exn::bail!(ExecError::overflow("Decimal SUM overflow"));
-                            }
-                            let nulls = validity(counts.as_slice(), 1);
-                            if nulls.is_none() && *lp == precision && *ls == scale {
-                                return Ok(Arc::clone(&states[1]));
-                            }
-                            return Ok(Arc::new(Vector::Flat(FlatVector::Decimal128 {
-                                values: low.clone(),
-                                precision,
-                                scale,
-                                nulls,
-                            })));
+                        if c < 1 {
+                            return Ok(Arc::new(Vector::new_null(
+                                self.output_type.clone(),
+                                low.len(),
+                            )));
                         }
-                        _ => {}
+                        if *lp == precision && *ls == scale {
+                            return Ok(Arc::clone(&states[1]));
+                        }
+                        return Ok(Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                            values: low.clone(),
+                            precision,
+                            scale,
+                            nulls: None,
+                        })));
                     }
                 }
+                Vector::Flat(FlatVector::Int64 { values: counts, .. }) => {
+                    if low.as_slice().iter().any(|&l| l.unsigned_abs() >= max_abs) {
+                        exn::bail!(ExecError::overflow("Decimal SUM overflow"));
+                    }
+                    let nulls = validity(counts.as_slice(), 1);
+                    if nulls.is_none() && *lp == precision && *ls == scale {
+                        return Ok(Arc::clone(&states[1]));
+                    }
+                    return Ok(Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                        values: low.clone(),
+                        precision,
+                        scale,
+                        nulls,
+                    })));
+                }
+                _ => {}
             }
         }
         // Fast path: signed SUM with constant sign-extension high limb (0 for all non-negative
         // lows, -1 for all negative lows) reuses the flat low buffer zero-copy.
-        if self.has_signed_sum_state() && states.len() == 2 {
-            if let (
+        if self.has_signed_sum_state()
+            && states.len() == 2
+            && let (
                 Vector::Flat(FlatVector::Int64 {
                     values: low,
                     nulls: None,
                 }),
                 Vector::Constant(hi_const),
             ) = (states[0].as_ref(), states[1].as_ref())
-            {
-                if hi_const.len == low.len() {
-                    let exact = match hi_const.value {
-                        ScalarValue::Int64(0) => low.as_slice().iter().all(|&l| l >= 0),
-                        ScalarValue::Int64(-1) => low.as_slice().iter().all(|&l| l < 0),
-                        _ => false,
-                    };
-                    if exact {
-                        return Ok(Arc::clone(&states[0]));
-                    }
-                }
+            && hi_const.len == low.len()
+        {
+            let exact = match hi_const.value {
+                ScalarValue::Int64(0) => low.as_slice().iter().all(|&l| l >= 0),
+                ScalarValue::Int64(-1) => low.as_slice().iter().all(|&l| l < 0),
+                _ => false,
+            };
+            if exact {
+                return Ok(Arc::clone(&states[0]));
             }
         }
         let columns: Vec<_> = states.iter().map(|s| s.to_flat()).collect();
         if self.has_int_centered_stddev_state() {
-            let [FlatVector::Int64 {
-                values: counts,
-                nulls: n_nulls,
-            }, FlatVector::Int64 {
-                values: origins,
-                nulls: o_nulls,
-            }, FlatVector::Float64 {
-                values: means,
-                nulls: m_nulls,
-            }, FlatVector::Float64 {
-                values: m2s,
-                nulls: s_nulls,
-            }] = columns.as_slice()
+            let [
+                FlatVector::Int64 {
+                    values: counts,
+                    nulls: n_nulls,
+                },
+                FlatVector::Int64 {
+                    values: origins,
+                    nulls: o_nulls,
+                },
+                FlatVector::Float64 {
+                    values: means,
+                    nulls: m_nulls,
+                },
+                FlatVector::Float64 {
+                    values: m2s,
+                    nulls: s_nulls,
+                },
+            ] = columns.as_slice()
             else {
                 exn::bail!(ExecError::invalid_sql(
                     "Invalid centered integer STDDEV partial state"
@@ -345,11 +345,13 @@ impl AggSpec {
             })));
         }
         if self.func.uses_moments() {
-            let [FlatVector::Binary {
-                views,
-                buffers,
-                nulls,
-            }] = columns.as_slice()
+            let [
+                FlatVector::Binary {
+                    views,
+                    buffers,
+                    nulls,
+                },
+            ] = columns.as_slice()
             else {
                 exn::bail!(ExecError::invalid_sql("Invalid rollup moments state"));
             };
@@ -371,10 +373,13 @@ impl AggSpec {
             })));
         }
         if self.has_signed_sum_state() {
-            let [FlatVector::Int64 { values: low, nulls }, FlatVector::Int64 {
-                values: high,
-                nulls: hi_valid,
-            }] = columns.as_slice()
+            let [
+                FlatVector::Int64 { values: low, nulls },
+                FlatVector::Int64 {
+                    values: high,
+                    nulls: hi_valid,
+                },
+            ] = columns.as_slice()
             else {
                 exn::bail!(ExecError::invalid_sql("Invalid signed SUM partial state"));
             };
@@ -405,7 +410,11 @@ impl AggSpec {
         let (values, nulls) = match (self.func, columns.as_slice()) {
             (
                 AggFunc::Sum,
-                [FlatVector::Int64 { values: count, .. }, FlatVector::Decimal128 { values: low, .. }, FlatVector::Decimal128 { values: high, .. }],
+                [
+                    FlatVector::Int64 { values: count, .. },
+                    FlatVector::Decimal128 { values: low, .. },
+                    FlatVector::Decimal128 { values: high, .. },
+                ],
             ) => {
                 let DataType::Decimal(precision, scale) = self.output_type else {
                     exn::bail!(ExecError::type_mismatch("Invalid decimal sum type"));
@@ -423,9 +432,13 @@ impl AggSpec {
             }
             (
                 AggFunc::Avg,
-                [FlatVector::Decimal128 {
-                    values: low, scale, ..
-                }, FlatVector::Decimal128 { values: high, .. }, FlatVector::Int64 { values: count, .. }],
+                [
+                    FlatVector::Decimal128 {
+                        values: low, scale, ..
+                    },
+                    FlatVector::Decimal128 { values: high, .. },
+                    FlatVector::Int64 { values: count, .. },
+                ],
             ) => (
                 AlignedBuffer::from_fn(count.len(), |i| {
                     DecimalAverage {
@@ -440,7 +453,11 @@ impl AggSpec {
             ),
             (
                 AggFunc::Avg,
-                [FlatVector::Int64 { values: low, .. }, FlatVector::Int64 { values: high, .. }, FlatVector::Int64 { values: count, .. }],
+                [
+                    FlatVector::Int64 { values: low, .. },
+                    FlatVector::Int64 { values: high, .. },
+                    FlatVector::Int64 { values: count, .. },
+                ],
             ) => (
                 AlignedBuffer::from_fn(count.len(), |i| {
                     if count[i] > 0 {
@@ -453,7 +470,10 @@ impl AggSpec {
             ),
             (
                 AggFunc::Avg,
-                [FlatVector::Float64 { values: sum, .. }, FlatVector::Int64 { values: count, .. }],
+                [
+                    FlatVector::Float64 { values: sum, .. },
+                    FlatVector::Int64 { values: count, .. },
+                ],
             ) => (
                 AlignedBuffer::from_fn(count.len(), |i| {
                     if count[i] > 0 {
@@ -466,7 +486,11 @@ impl AggSpec {
             ),
             (
                 AggFunc::StddevSamp,
-                [FlatVector::Int64 { values: count, .. }, FlatVector::Float64 { .. }, FlatVector::Float64 { values: m2, .. }],
+                [
+                    FlatVector::Int64 { values: count, .. },
+                    FlatVector::Float64 { .. },
+                    FlatVector::Float64 { values: m2, .. },
+                ],
             ) => (
                 AlignedBuffer::from_fn(count.len(), |i| {
                     if count[i] >= 2 {

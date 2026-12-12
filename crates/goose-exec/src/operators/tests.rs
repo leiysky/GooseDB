@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use goose_ir::col;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::JoinType;
@@ -23,6 +22,7 @@ use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
+use goose_ir::col;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::DictionaryVector;
@@ -30,8 +30,8 @@ use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use super::hash_join::take_with_null_sentinel;
 use super::hash_join::HashJoinTable;
+use super::hash_join::take_with_null_sentinel;
 use super::sort;
 use super::window;
 use crate::config::ExecutionConfig;
@@ -191,16 +191,18 @@ fn packed_join_filters_and_mixed_probes_preserve_row_ids() {
             ("a", DataType::Int32, vec![S::Int32(-2)]),
             ("b", DataType::Int32, vec![S::Int32(4)]),
         ]);
-        assert!(table
-            .probe(
-                &wrong,
-                &[col("a"), col("b")],
-                None,
-                &Arc::new(wrong.schema.merge(&build.schema)),
-                None
-            )
-            .unwrap()
-            .is_none());
+        assert!(
+            table
+                .probe(
+                    &wrong,
+                    &[col("a"), col("b")],
+                    None,
+                    &Arc::new(wrong.schema.merge(&build.schema)),
+                    None
+                )
+                .unwrap()
+                .is_none()
+        );
     }
 }
 
@@ -652,9 +654,9 @@ fn unique_final_agg_passthrough_bypasses_when_unique_and_falls_back_on_duplicate
     use goose_vector::MemoryTableSource;
     use goose_vector::TableSource;
 
-    use crate::operators::hash_agg::HashAggMode;
     use crate::ExecutionConfig;
     use crate::PhysicalPlan;
+    use crate::operators::hash_agg::HashAggMode;
 
     let fact_schema = Schema::new(vec![
         Field::new("fk", DataType::Int64, true),

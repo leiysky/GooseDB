@@ -15,14 +15,14 @@
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_ir::hash::TableSet;
-use goose_ir::variant::VariantRef;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::hash::TableSet;
+use goose_ir::variant::VariantRef;
 use goose_vector::AlignedBuffer;
 use goose_vector::DictionaryVector;
 use goose_vector::RowVector;

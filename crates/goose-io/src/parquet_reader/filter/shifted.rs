@@ -167,28 +167,31 @@ mod tests {
                 lit: ScalarValue::Int64(3)
             })
         ));
-        assert!(s
-            .invert(
+        assert!(
+            s.invert(
                 &ScalarValue::Int64(0),
                 &ScalarValue::Int64(i64::MAX),
                 &DataType::Int64
             )
-            .is_none());
+            .is_none()
+        );
         s.delta = -2;
-        assert!(s
-            .invert(
+        assert!(
+            s.invert(
                 &ScalarValue::Int64(i64::MIN),
                 &ScalarValue::Int64(0),
                 &DataType::Int64
             )
-            .is_none());
+            .is_none()
+        );
         s.bound = i128::from(i64::MAX);
-        assert!(s
-            .invert(
+        assert!(
+            s.invert(
                 &ScalarValue::Int64(0),
                 &ScalarValue::Int64(10),
                 &DataType::Int64
             )
-            .is_none());
+            .is_none()
+        );
     }
 }

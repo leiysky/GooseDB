@@ -40,12 +40,11 @@ fn grouped_build_key(plan: &PhysicalPlan) -> Option<(&PhysicalPlan, String)> {
         ..
     } = p
     {
-        if let [(probe, _)] = on.as_slice() {
-            if matches!(strip(right), PhysicalPlan::HashAgg { group_exprs, .. } if !group_exprs.is_empty())
-            {
-                let slot = bare_column_index(probe, &left.schema())?;
-                return crate::planner::filter_lineage::origin(left, slot);
-            }
+        if let [(probe, _)] = on.as_slice()
+            && matches!(strip(right), PhysicalPlan::HashAgg { group_exprs, .. } if !group_exprs.is_empty())
+        {
+            let slot = bare_column_index(probe, &left.schema())?;
+            return crate::planner::filter_lineage::origin(left, slot);
         }
         p = strip(left);
     }
@@ -1207,9 +1206,9 @@ mod tests {
     fn speculative_unique_bypass_prunes_dead_scan_cols_and_falls_back_soundly() {
         use std::sync::Mutex;
 
+        use goose_ir::TableScanSpec;
         use goose_ir::col_ref;
         use goose_ir::next_column_id;
-        use goose_ir::TableScanSpec;
         use goose_vector::IoMorsel;
         use goose_vector::MemoryTableSource;
         use goose_vector::ScanPlanStats;

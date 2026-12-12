@@ -237,17 +237,19 @@ fn compatible_memo_winners_are_scoped_and_exchange_invalidates_order() {
     let mut local = Required::ordered(&[sort], 3);
     local.partition = None;
     assert!(memo.search.cached(&query, &local).is_some());
-    assert!(memo
-        .search
-        .cached(&query, &Required::hash_subset(&[col("k")], 4))
-        .is_none());
-    assert!(memo
-        .search
-        .cached(
-            &query,
-            &Required::ordered(&[SortExpr::new(col("k"), true, true)], 3)
-        )
-        .is_none());
+    assert!(
+        memo.search
+            .cached(&query, &Required::hash_subset(&[col("k")], 4))
+            .is_none()
+    );
+    assert!(
+        memo.search
+            .cached(
+                &query,
+                &Required::ordered(&[SortExpr::new(col("k"), true, true)], 3)
+            )
+            .is_none()
+    );
     memo.in_cte_scope(
         &[goose_ir::CteDef {
             materialized: false,

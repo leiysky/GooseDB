@@ -17,9 +17,9 @@
 use std::hash::BuildHasher;
 use std::io::{self};
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -27,17 +27,17 @@ use exn::Exn;
 use fastant::Instant;
 use parking_lot::Mutex;
 
-use super::framing::*;
-use super::mux_client;
 use super::CONNECT_TIMEOUT;
 use super::FRAME_TIMEOUT;
 use super::MAX_FRAME_BYTES;
 use super::PUSH_SHUFFLE_HEADER_BYTES;
 use super::STAGE_TIMEOUT;
+use super::framing::*;
+use super::mux_client;
+use crate::distributed::DistributedError;
 use crate::distributed::protocol::ScanCreditEndpoint;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::result_stream;
-use crate::distributed::DistributedError;
 
 /// Shared bearer token used to authenticate each fresh direct worker connection.
 #[derive(Clone)]

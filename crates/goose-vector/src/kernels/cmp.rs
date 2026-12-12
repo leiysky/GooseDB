@@ -23,8 +23,8 @@ use crate::bitmap::MutableBitmap;
 use crate::bitmap::SelectivityVector;
 use crate::buffer::MutableBuffer;
 use crate::error::VectorError;
-use crate::kernels::arith::flatten_dictionary;
 use crate::kernels::arith::Coefficients;
+use crate::kernels::arith::flatten_dictionary;
 use crate::kernels::cast::cast_vector_with_active;
 use crate::kernels::combine_nulls;
 use crate::vector::FlatVector;
@@ -860,10 +860,8 @@ fn eval_cmp_bitmaps_inner(
                 if let Some(a) = active_bm {
                     w &= a.get_word(w_idx);
                 }
-                if fuse_nulls_and_active {
-                    if let Some(n) = &nulls {
-                        w &= n.get_word(w_idx);
-                    }
+                if fuse_nulls_and_active && let Some(n) = &nulls {
+                    w &= n.get_word(w_idx);
                 }
                 words.push(w);
             }
@@ -1733,13 +1731,15 @@ mod typed_comparison_tests {
             ),
             [0, 1]
         );
-        assert!(between(
-            &ints,
-            ScalarValue::Int64(i64::from(i32::MAX) + 1),
-            ScalarValue::Int64(i64::MAX),
-            None
-        )
-        .is_empty());
+        assert!(
+            between(
+                &ints,
+                ScalarValue::Int64(i64::from(i32::MAX) + 1),
+                ScalarValue::Int64(i64::MAX),
+                None
+            )
+            .is_empty()
+        );
 
         let constant = Vector::new_constant(ScalarValue::Int64(5), 3);
         let active = SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, false, true]));

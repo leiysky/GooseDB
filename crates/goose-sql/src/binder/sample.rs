@@ -18,13 +18,13 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
 
+use super::SqlBinder;
+use super::SqlStatement;
+use super::sample_options::BoundSampleCall;
 use super::sample_options::canonical_option;
 use super::sample_options::parse_scale_factor;
 use super::sample_options::parse_seed;
 use super::sample_options::scan_component;
-use super::sample_options::BoundSampleCall;
-use super::SqlBinder;
-use super::SqlStatement;
 use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::sample::SampleCall;
@@ -49,18 +49,17 @@ impl SqlBinder<'_> {
                 if let Some(format) = &spec.format {
                     self.validate_registered_format(format)?;
                 }
-                if let Some(tables) = self.provider.sample_dataset_tables(&spec.dataset)? {
-                    if let Some(table) = spec
+                if let Some(tables) = self.provider.sample_dataset_tables(&spec.dataset)?
+                    && let Some(table) = spec
                         .tables
                         .iter()
                         .flatten()
                         .find(|table| !tables.contains(&table.as_str()))
-                    {
-                        exn::bail!(SqlError::invalid_sql(format!(
-                            "Unknown sample table '{}.{}'",
-                            spec.dataset, table
-                        )));
-                    }
+                {
+                    exn::bail!(SqlError::invalid_sql(format!(
+                        "Unknown sample table '{}.{}'",
+                        spec.dataset, table
+                    )));
                 }
                 Ok(SqlStatement::LoadSample(spec))
             }
@@ -96,10 +95,9 @@ fn sample_string_arg(arg: &ast::FunctionArg, key: &str) -> exn::Result<String, S
         kind: ast::ExprKind::Value(value),
         ..
     })) = arg
+        && let ast::Value::SingleQuotedString(name) = &value.value
     {
-        if let ast::Value::SingleQuotedString(name) = &value.value {
-            return scan_component(name, key);
-        }
+        return scan_component(name, key);
     }
     exn::bail!(SqlError::invalid_sql(format!(
         "Sample {key} requires a string literal"
@@ -122,10 +120,10 @@ fn scan_argument(arg: &ast::FunctionArg) -> exn::Result<(Option<&str>, &ast::Exp
                 },
             ..
         })) => {
-            if let ast::ExprKind::Identifier(name) = &left.kind {
-                if name.quote_style.is_none() {
-                    return Ok((Some(&name.value), right));
-                }
+            if let ast::ExprKind::Identifier(name) = &left.kind
+                && name.quote_style.is_none()
+            {
+                return Ok((Some(&name.value), right));
             }
             exn::bail!(SqlError::invalid_sql(
                 "Expected a sample scan option name before '='"
@@ -148,10 +146,10 @@ fn scan_number_arg(expr: &ast::Expr, key: &str) -> exn::Result<String, SqlError>
         } => (expr.as_ref(), true),
         _ => (expr, false),
     };
-    if let ast::ExprKind::Value(value) = &expr.kind {
-        if let ast::Value::Number(n) = &value.value {
-            return Ok(if negative { format!("-{n}") } else { n.clone() });
-        }
+    if let ast::ExprKind::Value(value) = &expr.kind
+        && let ast::Value::Number(n) = &value.value
+    {
+        return Ok(if negative { format!("-{n}") } else { n.clone() });
     }
     exn::bail!(SqlError::invalid_sql(format!(
         "Expected a numeric literal for sample {key}"
@@ -235,11 +233,11 @@ mod tests {
     use goose_ir::LogicalPlan;
 
     use super::*;
+    use crate::SchemaProvider;
     use crate::mutates_temp_tables;
     use crate::sql_to_plan;
     use crate::validate_read_only_sql;
     use crate::validate_sql_syntax;
-    use crate::SchemaProvider;
 
     struct SampleCatalog;
 

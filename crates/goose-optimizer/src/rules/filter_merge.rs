@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::transform_plan_up;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Transformed;
+use goose_ir::transform_plan_up;
 
 use crate::OptimizerRule;
 

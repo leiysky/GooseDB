@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::split_conjunction;
-use goose_ir::transform_plan_up;
 use goose_ir::BinaryOp;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Transformed;
+use goose_ir::split_conjunction;
+use goose_ir::transform_plan_up;
 
 use crate::OptimizerRule;
 
@@ -80,37 +80,34 @@ impl OptimizerRule for WindowTopNPushdown {
                     schema,
                     ..
                 } = input
+                    && goose_ir::WindowExpr::supports_prefix(window_exprs)
                 {
-                    if goose_ir::WindowExpr::supports_prefix(window_exprs) {
-                        let base_len = schema.len().saturating_sub(window_exprs.len());
-                        let predicates = predicates
-                            .iter()
-                            .filter_map(|p| {
-                                super::bindings::map_columns(p, |c| {
-                                    Some(goose_ir::col_ref(
-                                        schema.fields.get(super::bindings::slot(c, schema)?)?,
-                                    ))
-                                })
+                    let base_len = schema.len().saturating_sub(window_exprs.len());
+                    let predicates = predicates
+                        .iter()
+                        .filter_map(|p| {
+                            super::bindings::map_columns(p, |c| {
+                                Some(goose_ir::col_ref(
+                                    schema.fields.get(super::bindings::slot(c, schema)?)?,
+                                ))
                             })
-                            .collect::<Vec<_>>();
-                        for (idx, w) in window_exprs.iter().enumerate() {
-                            if w.func.aggregate().is_some() {
-                                continue;
-                            }
-                            let rank_key = schema
-                                .fields
-                                .get(base_len + idx)
-                                .map(goose_ir::Field::key)
-                                .unwrap_or_else(|| {
-                                    goose_ir::ColumnKey::Name(w.output_name.clone())
-                                });
-                            for e in &predicates {
-                                if let Some(k) = rank_limit(e.clone(), &rank_key) {
-                                    if partition_limit.is_none_or(|old| k < old) {
-                                        *partition_limit = Some(k);
-                                        changed = true;
-                                    }
-                                }
+                        })
+                        .collect::<Vec<_>>();
+                    for (idx, w) in window_exprs.iter().enumerate() {
+                        if w.func.aggregate().is_some() {
+                            continue;
+                        }
+                        let rank_key = schema
+                            .fields
+                            .get(base_len + idx)
+                            .map(goose_ir::Field::key)
+                            .unwrap_or_else(|| goose_ir::ColumnKey::Name(w.output_name.clone()));
+                        for e in &predicates {
+                            if let Some(k) = rank_limit(e.clone(), &rank_key)
+                                && partition_limit.is_none_or(|old| k < old)
+                            {
+                                *partition_limit = Some(k);
+                                changed = true;
                             }
                         }
                     }
@@ -153,7 +150,7 @@ fn rank_limit(expr: Expr, rank: &goose_ir::ColumnKey) -> Option<usize> {
                 .map(positive)
                 .collect::<Option<Vec<_>>>()?
                 .into_iter()
-                .max()
+                .max();
         }
         _ => {}
     }

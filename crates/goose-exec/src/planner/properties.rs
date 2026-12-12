@@ -13,11 +13,11 @@
 // limitations under the License.
 
 //! Required and delivered physical properties for one implementation of a logical group.
-use goose_ir::properties::column_slot as column_index;
-use goose_ir::properties::direct_slot;
+use PhysicalPlan as P;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::UniqueKeySet;
-use PhysicalPlan as P;
+use goose_ir::properties::column_slot as column_index;
+use goose_ir::properties::direct_slot;
 
 use super::*;
 
@@ -281,13 +281,12 @@ impl LineageUse {
                     if !join_exprs_are_infallible(on, filter.as_ref(), &ls, &rs) {
                         return None;
                     }
-                    if both {
-                        if let Some((x, y)) =
+                    if both
+                        && let Some((x, y)) =
                             goose_ir::properties::equal_key_slots(on, null_equals_null, &ls, &rs)
                                 .find(|&(x, y)| l == Some(x) || r == Some(y))
-                        {
-                            (l, r) = (Some(x), Some(y));
-                        }
+                    {
+                        (l, r) = (Some(x), Some(y));
                     }
                 }
                 Some(Join(l, r.filter(|_| both)))
@@ -362,10 +361,9 @@ pub(crate) fn probe_columns<'a>(
             // including error bounds for scalar projections above the merge.
             if let Some((spec, columns)) =
                 super::filter_lineage::partial_group_targets(plan, catalog)
+                && let Some(&Some(raw)) = columns.get(slot)
             {
-                if let Some(&Some(raw)) = columns.get(slot) {
-                    targets.push((spec, raw));
-                }
+                targets.push((spec, raw));
             }
             return;
         }
@@ -521,12 +519,12 @@ fn remap<I: IntoIterator<Item = usize>>(
         let mut alternatives = Vec::new();
         for (key, ty) in class {
             for i in positions(&key) {
-                if output.fields.get(i).is_some_and(|f| f.data_type == ty) {
-                    if let Some(expr) = canonical_column(output, i) {
-                        let candidate = (expr, ty.clone());
-                        if !alternatives.contains(&candidate) {
-                            alternatives.push(candidate);
-                        }
+                if output.fields.get(i).is_some_and(|f| f.data_type == ty)
+                    && let Some(expr) = canonical_column(output, i)
+                {
+                    let candidate = (expr, ty.clone());
+                    if !alternatives.contains(&candidate) {
+                        alternatives.push(candidate);
                     }
                 }
             }

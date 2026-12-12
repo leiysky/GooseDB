@@ -30,9 +30,6 @@
 //!   against the unique extrema table (`Inner` if either branch is `LeftSemi`, `Left` if both are
 //!   `LeftAnti`), applies the exact 3-valued SQL extremum filter, and projects the original schema.
 
-use goose_ir::binary;
-use goose_ir::col_ref;
-use goose_ir::next_column_id;
 use goose_ir::BinaryOp;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -40,15 +37,18 @@ use goose_ir::JoinType;
 use goose_ir::Partitioning;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
+use goose_ir::binary;
+use goose_ir::col_ref;
+use goose_ir::next_column_id;
 
+use super::TcpExecEnv;
 use super::join_filter;
 use super::stage_join;
-use super::TcpExecEnv;
+use crate::HashAggMode;
 use crate::distributed::DistributedError;
 use crate::planner::BuildSide;
 use crate::planner::PhysicalPlan;
 use crate::planner::WitnessSpec;
-use crate::HashAggMode;
 
 pub(super) struct StackedWitnessRewrite {
     pub candidate_plan: PhysicalPlan,
@@ -133,10 +133,10 @@ impl StackedWitnessConsumer {
 pub(super) fn find_scan_id(plan: &PhysicalPlan) -> Option<usize> {
     let mut found = None;
     plan.visit(&mut |p| {
-        if found.is_none() {
-            if let PhysicalPlan::Scan { spec } = p {
-                found = Some(stage_join::scan_id(spec));
-            }
+        if found.is_none()
+            && let PhysicalPlan::Scan { spec } = p
+        {
+            found = Some(stage_join::scan_id(spec));
         }
     });
     found
@@ -729,12 +729,14 @@ pub(super) fn try_match_stacked_witness(
     };
 
     let mut aggr_exprs: Vec<Expr> = Vec::new();
-    let mut final_fields: Vec<Field> = vec![Field::new(
-        "__witness_final_key",
-        key_field.data_type.clone(),
-        key_field.nullable,
-    )
-    .with_id(next_column_id())];
+    let mut final_fields: Vec<Field> = vec![
+        Field::new(
+            "__witness_final_key",
+            key_field.data_type.clone(),
+            key_field.nullable,
+        )
+        .with_id(next_column_id()),
+    ];
 
     let mut add_ext = |func: goose_ir::AggFunc, val_field: &Field, tag: &str| -> Field {
         let expr = Expr::Aggregate {
@@ -842,18 +844,18 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use goose_ir::lit;
     use goose_ir::DataType;
     use goose_ir::ScalarValue;
+    use goose_ir::lit;
     use goose_vector::MemoryTableSource;
     use goose_vector::RowVector;
     use goose_vector::TableSource;
     use goose_vector::Vector;
 
     use super::*;
+    use crate::ExecutionConfig;
     use crate::distributed::cluster::Coordinator;
     use crate::distributed::cluster::WorkerNode;
-    use crate::ExecutionConfig;
 
     fn i32_batch(schema: &Arc<Schema>, cols: &[Vec<Option<i32>>]) -> RowVector {
         let vecs = cols

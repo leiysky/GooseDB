@@ -16,9 +16,9 @@ use std::io::BufReader;
 use std::io::Read;
 use std::io::Write;
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 use goose_vector::QueryDeadline;
@@ -85,7 +85,11 @@ fn interrupt_upload(stall_part: bool) {
                     "<Error><Code>SlowDown</Code></Error>",
                 )
             } else if line.starts_with("POST ") && line.contains("?uploads") {
-                ("200 OK","","<InitiateMultipartUploadResult><UploadId>fixture</UploadId></InitiateMultipartUploadResult>")
+                (
+                    "200 OK",
+                    "",
+                    "<InitiateMultipartUploadResult><UploadId>fixture</UploadId></InitiateMultipartUploadResult>",
+                )
             } else if line.starts_with("PUT ") && !stall_part {
                 ("200 OK", "ETag: \"fixture\"\r\n", "")
             } else {
@@ -315,9 +319,11 @@ fn concurrent_multipart_upload_writes_parts_in_parallel_and_completes() {
     assert_eq!(reassembled.len(), patterns.len() * part_len + 1);
     for (idx, &pat) in patterns.iter().enumerate() {
         let start = idx * part_len;
-        assert!(reassembled[start..start + part_len]
-            .iter()
-            .all(|&b| b == pat));
+        assert!(
+            reassembled[start..start + part_len]
+                .iter()
+                .all(|&b| b == pat)
+        );
     }
     assert_eq!(*reassembled.last().unwrap(), 0);
     assert!(

@@ -18,16 +18,16 @@ use std::collections::HashSet;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use goose_ir::hash::TableSet;
-use goose_ir::types::canonical_f32_bits;
-use goose_ir::types::canonical_f64_bits;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::hash::TableSet;
+use goose_ir::types::canonical_f32_bits;
+use goose_ir::types::canonical_f64_bits;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
@@ -36,6 +36,8 @@ use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
 use roaring::RoaringTreemap;
 
+use super::IcebergTableSource;
+use super::TrackedFile;
 use super::eq_delete_applies;
 use super::evolution::find_parquet_col;
 use super::evolution::match_parquet_column;
@@ -43,16 +45,14 @@ use super::evolution::promote_vector;
 use super::evolution::validate_iceberg_type_compat;
 use super::normalize_data_file_key;
 use super::pos_delete_applies;
-use super::IcebergTableSource;
-use super::TrackedFile;
 use crate::error::IoError;
 use crate::iceberg::deletion_vector::decode_puffin_dv_blob;
 use crate::iceberg::deletion_vector::fetch_puffin_dv_blob_async;
 use crate::iceberg::deletion_vector::read_puffin_deletion_vector;
 use crate::iceberg::deletion_vector::read_puffin_deletion_vector_from_store;
-use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
 use crate::iceberg::writer::POS_DELETE_POS_FIELD_ID;
 use crate::object_store::admitted_hot_bytes_async;
@@ -963,14 +963,18 @@ impl IcebergTableSource {
             Vec::with_capacity(equality_ids.len());
         for &eq_id in equality_ids {
             let (ice_field, target_dt) = self.resolve_iceberg_field_by_id(eq_id)?;
-            let file_col_idx =
-                match_parquet_column(pq_cols, any_has_id, &ice_field, &self.name_mapping)
-                    .ok_or_else(|| {
-                        IoError::internal(format!(
+            let file_col_idx = match_parquet_column(
+                pq_cols,
+                any_has_id,
+                &ice_field,
+                &self.name_mapping,
+            )
+            .ok_or_else(|| {
+                IoError::internal(format!(
                     "Equality delete file '{del_key}' missing column '{}' (field_id={eq_id})",
                     ice_field.name
                 ))
-                    })?;
+            })?;
             let file_dt = map_parquet_type(&pq_cols[file_col_idx])?;
             validate_iceberg_type_compat(&file_dt, &target_dt, &ice_field.name)?;
             col_bindings.push((file_col_idx, file_dt, target_dt));
@@ -1153,14 +1157,18 @@ impl IcebergTableSource {
             Vec::with_capacity(equality_ids.len());
         for &eq_id in equality_ids {
             let (ice_field, target_dt) = self.resolve_iceberg_field_by_id(eq_id)?;
-            let file_col_idx =
-                match_parquet_column(pq_cols, any_has_id, &ice_field, &self.name_mapping)
-                    .ok_or_else(|| {
-                        IoError::internal(format!(
+            let file_col_idx = match_parquet_column(
+                pq_cols,
+                any_has_id,
+                &ice_field,
+                &self.name_mapping,
+            )
+            .ok_or_else(|| {
+                IoError::internal(format!(
                     "Equality delete file '{del_key}' missing column '{}' (field_id={eq_id})",
                     ice_field.name
                 ))
-                    })?;
+            })?;
             let file_dt = map_parquet_type(&pq_cols[file_col_idx])?;
             validate_iceberg_type_compat(&file_dt, &target_dt, &ice_field.name)?;
             col_bindings.push((file_col_idx, file_dt, target_dt));

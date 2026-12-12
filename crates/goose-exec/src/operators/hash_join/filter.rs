@@ -18,13 +18,13 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use goose_ir::ScalarValue;
-use goose_vector::runtime_filter::probe_mask_for_hash;
-use goose_vector::runtime_filter::CompressedBitsetPlan;
-use goose_vector::runtime_filter::RangeBlock;
 use goose_vector::BloomFilter;
 use goose_vector::RuntimeFilter;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
+use goose_vector::runtime_filter::CompressedBitsetPlan;
+use goose_vector::runtime_filter::RangeBlock;
+use goose_vector::runtime_filter::probe_mask_for_hash;
 
 use super::*;
 use crate::pool::MorselThreadPool;
@@ -215,24 +215,22 @@ pub(super) fn fill_exact_bitset_chunks(
             .all(|c| fill_exact_bitset_chunk(&mut bits, c, bounds, narrow, unique))
             .then_some(bits);
     }
-    if !unique {
-        if let Some((budget, pool)) = local_merge {
-            let scratch_bytes = words.saturating_mul(chunks.len()).saturating_mul(8);
-            let mut scratch = MemoryReservation::new(pool.cloned(), "RuntimeFilterScratch");
-            if scratch_bytes <= budget && scratch.try_grow(scratch_bytes).is_ok() {
-                let locals = MorselThreadPool::global().map(chunks.len(), chunks.len(), |w| {
-                    let mut bits = vec![0u64; words];
-                    fill_exact_bitset_chunk(&mut bits, &chunks[w], bounds, narrow, false)
-                        .then_some(bits)
-                });
+    if !unique && let Some((budget, pool)) = local_merge {
+        let scratch_bytes = words.saturating_mul(chunks.len()).saturating_mul(8);
+        let mut scratch = MemoryReservation::new(pool.cloned(), "RuntimeFilterScratch");
+        if scratch_bytes <= budget && scratch.try_grow(scratch_bytes).is_ok() {
+            let locals = MorselThreadPool::global().map(chunks.len(), chunks.len(), |w| {
                 let mut bits = vec![0u64; words];
-                for local in locals {
-                    for (out, v) in bits.iter_mut().zip(local?) {
-                        *out |= v;
-                    }
+                fill_exact_bitset_chunk(&mut bits, &chunks[w], bounds, narrow, false)
+                    .then_some(bits)
+            });
+            let mut bits = vec![0u64; words];
+            for local in locals {
+                for (out, v) in bits.iter_mut().zip(local?) {
+                    *out |= v;
                 }
-                return Some(bits);
             }
+            return Some(bits);
         }
     }
     let mut bits = vec![0u64; words];
@@ -528,32 +526,32 @@ impl HashJoinTable {
         if table.is_empty_storage() {
             return Some(RuntimeFilter::empty_for_type(name, target));
         }
-        if index == 0 {
-            if let Some((min, max, dt, words)) = table.int_bitset_rf() {
-                let compatible = matches!(
-                    (dt, target),
-                    (
-                        DataType::Int32 | DataType::Int64,
-                        DataType::Int32 | DataType::Int64
-                    ) | (DataType::Date32, DataType::Date32)
-                        | (DataType::TimestampMicros, DataType::TimestampMicros)
-                );
-                if !compatible {
-                    return None;
-                }
-                let narrow = matches!(target, DataType::Int32 | DataType::Date32);
-                if narrow && (i32::try_from(min).is_err() || i32::try_from(max).is_err()) {
-                    return None;
-                }
-                return RuntimeFilter::from_int_domain(
-                    name,
-                    target,
-                    min,
-                    max,
-                    Some(Arc::clone(words).into()),
-                    sel,
-                );
+        if index == 0
+            && let Some((min, max, dt, words)) = table.int_bitset_rf()
+        {
+            let compatible = matches!(
+                (dt, target),
+                (
+                    DataType::Int32 | DataType::Int64,
+                    DataType::Int32 | DataType::Int64
+                ) | (DataType::Date32, DataType::Date32)
+                    | (DataType::TimestampMicros, DataType::TimestampMicros)
+            );
+            if !compatible {
+                return None;
             }
+            let narrow = matches!(target, DataType::Int32 | DataType::Date32);
+            if narrow && (i32::try_from(min).is_err() || i32::try_from(max).is_err()) {
+                return None;
+            }
+            return RuntimeFilter::from_int_domain(
+                name,
+                target,
+                min,
+                max,
+                Some(Arc::clone(words).into()),
+                sel,
+            );
         }
         let key = table.keys.get(index)?;
         let mut reservation = self.rf_reservation.lock();

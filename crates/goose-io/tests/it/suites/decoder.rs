@@ -15,18 +15,18 @@
 use std::sync::Arc;
 
 use goose_io::*;
-use goose_ir::col;
-use goose_ir::lit;
-use goose_ir::parse_date32;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::col;
+use goose_ir::lit;
+use goose_ir::parse_date32;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use crate::common::sample_batch;
 use crate::common::TestDir;
+use crate::common::sample_batch;
 
 #[test]
 fn test_native_decoder_plain_dict_or_inset_and_streaming_writer() {
@@ -145,7 +145,7 @@ fn test_native_decoder_plain_dict_or_inset_and_streaming_writer() {
         let mut rgw = fw.next_row_group().unwrap();
         {
             let mut colw = rgw.next_column().unwrap().unwrap();
-            if let ColumnWriter::Int32ColumnWriter(ref mut w) = colw.untyped() {
+            if let ColumnWriter::Int32ColumnWriter(w) = colw.untyped() {
                 let ks: Vec<i32> = (0..250).collect();
                 w.write_batch(&ks, None, None).unwrap();
             }
@@ -153,7 +153,7 @@ fn test_native_decoder_plain_dict_or_inset_and_streaming_writer() {
         }
         {
             let mut colw = rgw.next_column().unwrap().unwrap();
-            if let ColumnWriter::DoubleColumnWriter(ref mut w) = colw.untyped() {
+            if let ColumnWriter::DoubleColumnWriter(w) = colw.untyped() {
                 let mut defs = Vec::with_capacity(250);
                 let mut vs = Vec::new();
                 for i in 0..250 {
@@ -286,7 +286,7 @@ fn test_plain_in_place_filtering_and_sparse_gather_all_types() {
         // col 0: i32
         {
             let mut cw = rgw.next_column().unwrap().unwrap();
-            if let ColumnWriter::Int32ColumnWriter(ref mut w) = cw.untyped() {
+            if let ColumnWriter::Int32ColumnWriter(w) = cw.untyped() {
                 let vals: Vec<i32> = (0..total as i32).map(|i| i * 3 - 50).collect();
                 w.write_batch(&vals, None, None).unwrap();
             }
@@ -295,7 +295,7 @@ fn test_plain_in_place_filtering_and_sparse_gather_all_types() {
         // col 1: i64 (wide values for bloom filter testing)
         {
             let mut cw = rgw.next_column().unwrap().unwrap();
-            if let ColumnWriter::Int64ColumnWriter(ref mut w) = cw.untyped() {
+            if let ColumnWriter::Int64ColumnWriter(w) = cw.untyped() {
                 let vals: Vec<i64> = (0..total as i64).map(|i| i * 100_000).collect();
                 w.write_batch(&vals, None, None).unwrap();
             }
@@ -304,7 +304,7 @@ fn test_plain_in_place_filtering_and_sparse_gather_all_types() {
         // col 2: f32
         {
             let mut cw = rgw.next_column().unwrap().unwrap();
-            if let ColumnWriter::FloatColumnWriter(ref mut w) = cw.untyped() {
+            if let ColumnWriter::FloatColumnWriter(w) = cw.untyped() {
                 let vals: Vec<f32> = (0..total).map(|i| i as f32 * 0.25).collect();
                 w.write_batch(&vals, None, None).unwrap();
             }
@@ -313,7 +313,7 @@ fn test_plain_in_place_filtering_and_sparse_gather_all_types() {
         // col 3: optional f64
         {
             let mut cw = rgw.next_column().unwrap().unwrap();
-            if let ColumnWriter::DoubleColumnWriter(ref mut w) = cw.untyped() {
+            if let ColumnWriter::DoubleColumnWriter(w) = cw.untyped() {
                 let mut defs = Vec::with_capacity(total);
                 let mut vals = Vec::new();
                 for i in 0..total {
@@ -331,7 +331,7 @@ fn test_plain_in_place_filtering_and_sparse_gather_all_types() {
         // col 4: utf8
         {
             let mut cw = rgw.next_column().unwrap().unwrap();
-            if let ColumnWriter::ByteArrayColumnWriter(ref mut w) = cw.untyped() {
+            if let ColumnWriter::ByteArrayColumnWriter(w) = cw.untyped() {
                 let vals: Vec<ByteArray> = (0..total)
                     .map(|i| ByteArray::from(format!("row_{i:04}").as_str()))
                     .collect();
@@ -515,7 +515,7 @@ fn test_giant_dict_lazy_sparse_and_mixed_dict_plain_fallback() {
         let mut rgw = fw.next_row_group().unwrap();
         for col_i in 0..3 {
             let mut cw = rgw.next_column().unwrap().unwrap();
-            if let ColumnWriter::Int64ColumnWriter(ref mut w) = cw.untyped() {
+            if let ColumnWriter::Int64ColumnWriter(w) = cw.untyped() {
                 let vals: Vec<i64> = match col_i {
                     0 => (0..n_rows as i64).map(|i| i + 1).collect(),
                     1 => (0..n_rows as i64).map(|i| (i * 7) % 1500 + 10).collect(),
@@ -631,7 +631,7 @@ fn test_giant_dict_lazy_sparse_and_mixed_dict_plain_fallback() {
         let mut rgw = fw.next_row_group().unwrap();
         {
             let mut cw = rgw.next_column().unwrap().unwrap();
-            if let ColumnWriter::Int64ColumnWriter(ref mut w) = cw.untyped() {
+            if let ColumnWriter::Int64ColumnWriter(w) = cw.untyped() {
                 let vals: Vec<i64> = (0..m_rows as i64).collect();
                 w.write_batch(&vals, None, None).unwrap();
             }
@@ -639,7 +639,7 @@ fn test_giant_dict_lazy_sparse_and_mixed_dict_plain_fallback() {
         }
         {
             let mut cw = rgw.next_column().unwrap().unwrap();
-            if let ColumnWriter::ByteArrayColumnWriter(ref mut w) = cw.untyped() {
+            if let ColumnWriter::ByteArrayColumnWriter(w) = cw.untyped() {
                 let vals: Vec<ByteArray> = (0..m_rows)
                     .map(|i| ByteArray::from(format!("tag_{i:04}").as_str()))
                     .collect();

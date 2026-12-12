@@ -252,11 +252,9 @@ pub(super) fn fill_row_hashes(
 ) -> Vec<u64> {
     let mut hashes = std::mem::take(&mut part.hashes);
     if hashes.is_empty() && part.num_rows > 0 {
-        if has_static_layout {
-            if let Some(p) = packed {
-                p.fill_hashes(&mut hashes);
-                return hashes;
-            }
+        if has_static_layout && let Some(p) = packed {
+            p.fill_hashes(&mut hashes);
+            return hashes;
         }
         hashes.resize(part.num_rows, 0);
         for (ki, kv) in key_vecs.iter().enumerate() {
@@ -976,11 +974,12 @@ impl DriverRadixStage {
                             if pieces.is_empty() {
                                 continue;
                             }
-                            if dst.num_groups == 0 && dst.keys.packed.is_none() {
-                                if let Some(layout) = static_layout.as_ref() {
-                                    dst.keys.packed =
-                                        Some(packed::Packed::empty_static(layout.clone()));
-                                }
+                            if dst.num_groups == 0
+                                && dst.keys.packed.is_none()
+                                && let Some(layout) = static_layout.as_ref()
+                            {
+                                dst.keys.packed =
+                                    Some(packed::Packed::empty_static(layout.clone()));
                             }
                             let before = dst.approx_memory_bytes();
                             probe_row_pieces_into(

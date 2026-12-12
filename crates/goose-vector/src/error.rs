@@ -102,8 +102,8 @@ impl std::error::Error for VectorError {}
 mod tests {
     use exn::Exn;
 
-    use super::report_from_exn_frame;
     use super::VectorError;
+    use super::report_from_exn_frame;
 
     #[test]
     fn long_outer_frame_still_preserves_inner_root_cause() {
@@ -115,8 +115,10 @@ mod tests {
         assert!(report.truncated);
         assert_eq!(report.causes.len(), 2);
         assert!(report.causes[0].message.starts_with("outer wrapper:"));
-        assert!(report.causes[1]
-            .message
-            .contains("inner root cause: bad page"));
+        assert!(
+            report.causes[1]
+                .message
+                .contains("inner root cause: bad page")
+        );
     }
 }

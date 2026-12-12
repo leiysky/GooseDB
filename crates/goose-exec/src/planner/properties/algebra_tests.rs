@@ -15,10 +15,10 @@
 use proptest::prelude::*;
 
 use super::*;
+use crate::testing::layout_gen::Layout;
 use crate::testing::layout_gen::arb_case;
 use crate::testing::layout_gen::columns;
 use crate::testing::layout_gen::config;
-use crate::testing::layout_gen::Layout;
 
 #[test]
 fn layout_property_moving_per_worker_distinct_rows_can_reintroduce_duplicates() {

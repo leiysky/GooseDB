@@ -14,8 +14,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::tenant::TenantTag;
 use crate::tenant::DEFAULT_TENANT_WEIGHT;
+use crate::tenant::TenantTag;
 
 pub const MAX_IDLE_TENANTS: usize = 1024;
 

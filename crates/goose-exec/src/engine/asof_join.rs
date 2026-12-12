@@ -16,7 +16,6 @@ use std::cmp::Ordering;
 use std::mem::size_of;
 use std::sync::Arc;
 
-use goose_ir::types::cmp_i64_f64;
 use goose_ir::AsofJoinType;
 use goose_ir::AsofMatchOp;
 use goose_ir::DataType;
@@ -24,12 +23,14 @@ use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
+use goose_ir::types::cmp_i64_f64;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
+use super::ExecutionContext;
 use super::execute_sort_node_with_spill_output;
 use super::steps::PipelineSource;
-use super::ExecutionContext;
+use crate::ProfileOperatorKind;
 use crate::error::ExecError;
 use crate::expr_eval::eval_expr;
 use crate::memory_pool::MemoryPool;
@@ -37,10 +38,9 @@ use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::operators::sort::scalar_slice_bytes;
 use crate::planner::PhysicalPlan;
-use crate::spill_buffer::charge_batch;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::CheckCancelled;
-use crate::ProfileOperatorKind;
+use crate::spill_buffer::charge_batch;
 
 const MERGE_LABEL: &str = "AsofJoinMerge";
 
@@ -306,10 +306,10 @@ impl AsofMerge {
         if !left.is_valid() {
             return Ok(false);
         }
-        if let Some(best) = &self.best {
-            if !cmp_group(&left.group, &best.key.group)?.is_eq() {
-                self.best = None;
-            }
+        if let Some(best) = &self.best
+            && !cmp_group(&left.group, &best.key.group)?.is_eq()
+        {
+            self.best = None;
         }
         while self.right.ensure_batch(self.pool.clone(), check)? {
             check()?;

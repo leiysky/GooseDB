@@ -14,10 +14,10 @@
 
 use std::io::Write;
 use std::io::{self};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 use asyncband::event::ManualResetEvent;
@@ -339,10 +339,12 @@ mod tests {
         // to report failure independently of a cancellation flag.
         drop(reader);
         let encoder = stream.clone();
-        assert!(std::thread::spawn(move || encoder.finish_encoder())
-            .join()
-            .unwrap()
-            .is_err());
+        assert!(
+            std::thread::spawn(move || encoder.finish_encoder())
+                .join()
+                .unwrap()
+                .is_err()
+        );
         stream.publish(false);
         assert!(!guard.complete());
         assert!(matches!(stream.attach(Format::Arrow), Attachment::Closed));

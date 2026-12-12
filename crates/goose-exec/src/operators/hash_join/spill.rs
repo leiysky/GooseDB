@@ -16,11 +16,11 @@
 //! `LeftSemi`, `LeftAnti`, `RightSemi`) with recursive re-partitioning on skew up to
 //! `MAX_SPILL_DEPTH`.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use fastant::Instant;
 use goose_ir::DataType;
@@ -38,16 +38,16 @@ use goose_vector::SpillRuntime;
 use goose_vector::Vector;
 use parking_lot::Mutex;
 
-use super::assemble::projected_batch;
-use super::hash_u64;
 use super::HashJoinTable;
 use super::JoinProbeScratch;
 use super::ProbeSpec;
+use super::assemble::projected_batch;
+use super::hash_u64;
 use crate::error::ExecError;
 use crate::expr_eval::eval_expr;
-use crate::memory_pool::spill_partitions;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::memory_pool::spill_partitions;
 use crate::metrics::OperatorMetrics;
 use crate::spill_arbiter::SpillWork;
 use crate::spill_buffer::spill_decode_scratch;

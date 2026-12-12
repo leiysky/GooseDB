@@ -26,18 +26,18 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::sync::OnceLock;
 
-use goose_vector::decode_row_vector_chunk;
 use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
 use goose_vector::SpillRuntime;
+use goose_vector::decode_row_vector_chunk;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
@@ -217,15 +217,15 @@ impl WorkerInbox {
 
     pub(super) fn profile_consumer(&self, job: u64, exchange: u64, receiver: u32) {
         let mut inner = self.inner.lock();
-        if let Some(job) = inner.jobs.get_mut(&job) {
-            if let Some(recorder) = &job.shuffle_profile {
-                job.exchanges.entry(exchange).or_default().input_peer =
-                    Some(recorder.peer(shuffle::ShuffleEdge {
-                        exchange,
-                        sender: None,
-                        receiver: Some(receiver),
-                    }));
-            }
+        if let Some(job) = inner.jobs.get_mut(&job)
+            && let Some(recorder) = &job.shuffle_profile
+        {
+            job.exchanges.entry(exchange).or_default().input_peer =
+                Some(recorder.peer(shuffle::ShuffleEdge {
+                    exchange,
+                    sender: None,
+                    receiver: Some(receiver),
+                }));
         }
     }
 
@@ -262,13 +262,13 @@ impl WorkerInbox {
             job.stage_pools.push(Arc::downgrade(pool));
         }
         job.stage_spills.retain(|s| s.strong_count() > 0);
-        if let Some(spill) = spill {
-            if !job.stage_spills.iter().any(|s| {
+        if let Some(spill) = spill
+            && !job.stage_spills.iter().any(|s| {
                 s.upgrade()
                     .is_some_and(|existing| Arc::ptr_eq(&existing, spill))
-            }) {
-                job.stage_spills.push(Arc::downgrade(spill));
-            }
+            })
+        {
+            job.stage_spills.push(Arc::downgrade(spill));
         }
     }
 
@@ -293,14 +293,13 @@ impl WorkerInbox {
             .as_ref()
             .map_or(0, |spill| spill.live_bytes());
         for weak in &job.stage_spills {
-            if let Some(spill) = weak.upgrade() {
-                if job
+            if let Some(spill) = weak.upgrade()
+                && job
                     .spill_runtime
                     .as_ref()
                     .is_none_or(|inbox_spill| !Arc::ptr_eq(inbox_spill, &spill))
-                {
-                    live_disk_bytes = live_disk_bytes.saturating_add(spill.live_bytes());
-                }
+            {
+                live_disk_bytes = live_disk_bytes.saturating_add(spill.live_bytes());
             }
         }
         (mem_bytes, live_disk_bytes)

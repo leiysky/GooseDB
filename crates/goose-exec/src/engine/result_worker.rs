@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use std::io;
-use std::sync::mpsc;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::thread;
 
 use parking_lot::Mutex;

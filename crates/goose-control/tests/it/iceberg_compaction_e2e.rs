@@ -15,19 +15,19 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_control::http_request;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
-use goose_exec::distributed::transport::RpcAuthToken;
+use goose_control::http_request;
 use goose_exec::ExecutionConfig;
 use goose_exec::WorkerNode;
-use goose_io::commit_sink;
-use goose_io::staging_dir_for;
+use goose_exec::distributed::transport::RpcAuthToken;
 use goose_io::DriverSinkWriter;
 use goose_io::IcebergTableSource;
 use goose_io::SinkConfig;
 use goose_io::SinkFormat;
 use goose_io::SinkWriteMode;
+use goose_io::commit_sink;
+use goose_io::staging_dir_for;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;

@@ -33,22 +33,22 @@ use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::format_spi::FormatRegistry;
 use crate::format_spi::FormatStageContext;
+use crate::iceberg::IcebergTableSource;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::reader::TrackedFile;
-use crate::iceberg::IcebergTableSource;
 use crate::parquet_reader::ParquetTableSource;
 use crate::text_source::TextFormat;
 use crate::text_source::TextTableSource;
 
 mod custom;
 
+use custom::CustomStageScan;
 use custom::decode_custom_stage_scan;
 pub use custom::encode_custom_stage_source;
 pub use custom::encode_custom_stage_source_with_options;
-use custom::CustomStageScan;
 
 const STAGE_SCAN_FORMAT_VERSION: u8 = 1;
 const BUILTIN_STAGE_SCAN: u8 = 0;
@@ -756,11 +756,11 @@ mod tests {
     use goose_vector::WorkerStorageProvider;
 
     use super::*;
-    use crate::format_spi::FormatDriver;
-    use crate::format_spi::FormatOpenContext;
     use crate::HttpUrlPolicy;
     use crate::IoStorageProvider;
     use crate::LocationPolicy;
+    use crate::format_spi::FormatDriver;
+    use crate::format_spi::FormatOpenContext;
 
     #[derive(Debug)]
     struct TestDriver(AtomicUsize);

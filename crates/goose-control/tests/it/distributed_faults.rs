@@ -19,23 +19,23 @@ mod codec {
     use std::sync::Arc;
 
     use goose_exec::distributed::protocol::BufReader;
+    use goose_exec::distributed::protocol::PROTOCOL_VERSION;
     use goose_exec::distributed::protocol::ShuffleStreamId;
     use goose_exec::distributed::protocol::WireMessage;
-    use goose_exec::distributed::protocol::PROTOCOL_VERSION;
     use goose_ir::DataType;
     use goose_ir::ErrorCode;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
+    use goose_vector::Bitmap;
+    use goose_vector::COMPRESSED_CHUNK_FLAG;
+    use goose_vector::DictionaryVector;
+    use goose_vector::RowVector;
+    use goose_vector::Vector;
     use goose_vector::decode_row_vector_chunk;
     use goose_vector::encode_row_vector_chunk;
     use goose_vector::row_vector_chunk_decode_reservation;
     use goose_vector::try_encode_row_vector_chunk_compressed;
-    use goose_vector::Bitmap;
-    use goose_vector::DictionaryVector;
-    use goose_vector::RowVector;
-    use goose_vector::Vector;
-    use goose_vector::COMPRESSED_CHUNK_FLAG;
 
     /// Deterministic xorshift stream so every corruption pattern is reproducible.
     pub(crate) struct Rng(u64);
@@ -295,9 +295,11 @@ mod codec {
     #[test]
     fn empty_chunks_and_zero_row_batches_round_trip() {
         goose_io::ensure_wire_chunk_compression();
-        assert!(decode_row_vector_chunk(&encode_row_vector_chunk(&[]))
-            .unwrap()
-            .is_empty());
+        assert!(
+            decode_row_vector_chunk(&encode_row_vector_chunk(&[]))
+                .unwrap()
+                .is_empty()
+        );
         assert!(
             decode_row_vector_chunk(&try_encode_row_vector_chunk_compressed(&[]).unwrap())
                 .unwrap()
@@ -497,10 +499,12 @@ mod codec {
         }
         .encode();
         pong[1..5].copy_from_slice(&(PROTOCOL_VERSION + 1).to_le_bytes());
-        assert!(WireMessage::decode(&pong)
-            .unwrap_err()
-            .message
-            .contains("version"));
+        assert!(
+            WireMessage::decode(&pong)
+                .unwrap_err()
+                .message
+                .contains("version")
+        );
         // An error frame with an unknown error code is rejected rather than remapped.
         assert!(WireMessage::decode(&[7, 0xff, 0, 0, 0, 0]).is_err());
 
@@ -574,17 +578,17 @@ mod distributed {
     use std::net::TcpListener;
     use std::net::TcpStream;
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use goose_control::ControlPlane;
     use goose_control::ControlPlaneConfig;
     use goose_control::RoutingMode;
-    use goose_exec::distributed::WorkerNode;
     use goose_exec::ExecutionConfig;
+    use goose_exec::distributed::WorkerNode;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
@@ -1068,15 +1072,15 @@ mod http {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use goose_control::http_request;
     use goose_control::BearerToken;
     use goose_control::ControlPlane;
     use goose_control::ControlPlaneConfig;
     use goose_control::HttpControlServer;
     use goose_control::JobOptions;
     use goose_control::MemoryJobStore;
-    use serde_json::json;
+    use goose_control::http_request;
     use serde_json::Value;
+    use serde_json::json;
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpStream;
@@ -1199,7 +1203,9 @@ mod http {
         let server = Server::start().await;
         let auth = format!("Authorization: Bearer {TOKEN}\r\n");
         let post = |extra: &str, body: &str| {
-            format!("POST /api/v1/jobs HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\nContent-Type: application/json\r\n{extra}\r\n{body}")
+            format!(
+                "POST /api/v1/jobs HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\nContent-Type: application/json\r\n{extra}\r\n{body}"
+            )
         };
         let cases: Vec<(String, u16)> = vec![
             ("GARBAGE\r\n\r\n".into(), 400),
@@ -1287,13 +1293,17 @@ mod http {
         let id = finished_job(&server, "SELECT 42 AS n UNION ALL SELECT 43").await;
         let path = format!("/api/v1/jobs/{id}/results");
         let request = |version: &str| {
-            format!("GET {path} {version}\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nAccept: text/csv\r\nConnection: close\r\n\r\n")
+            format!(
+                "GET {path} {version}\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nAccept: text/csv\r\nConnection: close\r\n\r\n"
+            )
         };
         let chunked = server.raw(request("HTTP/1.1").as_bytes()).await;
         assert_eq!(status(&chunked), 200, "{chunked}");
-        assert!(chunked
-            .to_ascii_lowercase()
-            .contains("transfer-encoding: chunked"));
+        assert!(
+            chunked
+                .to_ascii_lowercase()
+                .contains("transfer-encoding: chunked")
+        );
         let plain = server.raw(request("HTTP/1.0").as_bytes()).await;
         assert_eq!(status(&plain), 200, "{plain}");
         let (head, body) = plain.split_once("\r\n\r\n").unwrap();

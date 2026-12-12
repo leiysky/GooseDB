@@ -15,9 +15,9 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use goose_ir::ErrorCode;
@@ -25,10 +25,10 @@ use parking_lot::RwLock;
 
 use super::Coordinator;
 use super::NEXT_DISTRIBUTED_ID;
+use crate::distributed::DistributedError;
 use crate::distributed::protocol::ScanCreditEndpoint;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::start_listener_with_auth;
-use crate::distributed::DistributedError;
 struct ScanLedger {
     budget: goose_vector::ScanByteBudget,
     workers: RwLock<Option<HashSet<String>>>,

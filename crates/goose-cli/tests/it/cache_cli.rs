@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -23,8 +23,8 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::Vector;
-use serde_json::json;
 use serde_json::Value;
+use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;

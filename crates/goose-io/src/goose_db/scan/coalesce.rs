@@ -21,8 +21,8 @@
 use bytes::Bytes;
 use exn::Result;
 
-use crate::object_store::ByteRange;
 use crate::IoError;
+use crate::object_store::ByteRange;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::goose_db) struct CoalescePolicy {
@@ -125,16 +125,16 @@ impl CoalescedReadPlan {
         let mut segs: Vec<UsefulSeg> = Vec::with_capacity(indexed.len());
         for (s, e, orig_i) in indexed {
             let len = (e - s) as usize;
-            if let Some(last) = segs.last_mut() {
-                if s <= last.end {
-                    let next_end = last.end.max(e);
-                    if usize::try_from(next_end - last.start).is_ok()
-                        && next_end - last.start <= policy.max_run_bytes.max(e - s)
-                    {
-                        last.end = next_end;
-                        last.members.push((orig_i, s, len));
-                        continue;
-                    }
+            if let Some(last) = segs.last_mut()
+                && s <= last.end
+            {
+                let next_end = last.end.max(e);
+                if usize::try_from(next_end - last.start).is_ok()
+                    && next_end - last.start <= policy.max_run_bytes.max(e - s)
+                {
+                    last.end = next_end;
+                    last.members.push((orig_i, s, len));
+                    continue;
                 }
             }
             segs.push(UsefulSeg {

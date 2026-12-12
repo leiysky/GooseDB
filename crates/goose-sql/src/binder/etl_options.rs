@@ -22,14 +22,14 @@ use goose_ir::SinkOptions;
 use goose_ir::SinkWriteMode;
 
 use super::scope::IdentRef;
+use crate::SourceSpan;
+use crate::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ddl::ColumnOverride;
 use crate::syntax::ddl::ColumnSetting;
 use crate::syntax::ddl::OptionAtom;
 use crate::syntax::ddl::OptionValue;
 use crate::syntax::ddl::SqlOption;
-use crate::SourceSpan;
-use crate::SqlError;
 
 impl EtlOptionBuilder {
     pub(super) fn new(
@@ -285,22 +285,22 @@ impl EtlOptionBuilder {
         ctx_name: &str,
         span: SourceSpan,
     ) -> exn::Result<(), SqlError> {
-        if let Some((prefix, column)) = key.split_once('.') {
-            if let Some(setting) = column_setting(prefix) {
-                let ident = if let Some(quoted) = column.strip_prefix('"') {
-                    let inner = quoted.strip_suffix('"').ok_or_else(|| {
-                        SqlError::invalid_sql("Unclosed quoted column option name")
-                    })?;
-                    let value = inner.replace("\"\"", "\"");
-                    if value.replace('"', "\"\"") != inner {
-                        exn::bail!(SqlError::invalid_sql("Invalid quoted column option name"));
-                    }
-                    ast::Ident::with_quote('"', value)
-                } else {
-                    ast::Ident::new(column)
-                };
-                return self.column_option(ident, setting, raw, span);
-            }
+        if let Some((prefix, column)) = key.split_once('.')
+            && let Some(setting) = column_setting(prefix)
+        {
+            let ident = if let Some(quoted) = column.strip_prefix('"') {
+                let inner = quoted
+                    .strip_suffix('"')
+                    .ok_or_else(|| SqlError::invalid_sql("Unclosed quoted column option name"))?;
+                let value = inner.replace("\"\"", "\"");
+                if value.replace('"', "\"\"") != inner {
+                    exn::bail!(SqlError::invalid_sql("Invalid quoted column option name"));
+                }
+                ast::Ident::with_quote('"', value)
+            } else {
+                ast::Ident::new(column)
+            };
+            return self.column_option(ident, setting, raw, span);
         }
         let folded = key.to_ascii_lowercase();
         match folded.as_str() {
@@ -356,7 +356,9 @@ impl EtlOptionBuilder {
                 );
             }
             "encoding" => {
-                exn::bail!(SqlError::invalid_sql("Table-level 'encoding' is not supported; specify ENCODING per column in CREATE TABLE or via 'encoding.<column>'"));
+                exn::bail!(SqlError::invalid_sql(
+                    "Table-level 'encoding' is not supported; specify ENCODING per column in CREATE TABLE or via 'encoding.<column>'"
+                ));
             }
             "compression" => {
                 let trimmed = raw.trim();
@@ -433,17 +435,16 @@ impl EtlOptionBuilder {
         }
         for option in options {
             let key = option.key_text().into_owned();
-            if option.member.is_none() {
-                if let Some(slot) = option_slot(&key) {
-                    if !assigned.insert(slot) {
-                        let mut error = SqlError::invalid_sql(format!(
-                            "Duplicate {statement} option '{}'",
-                            key.to_ascii_lowercase()
-                        ));
-                        error.span = Some(option.span);
-                        exn::bail!(error);
-                    }
-                }
+            if option.member.is_none()
+                && let Some(slot) = option_slot(&key)
+                && !assigned.insert(slot)
+            {
+                let mut error = SqlError::invalid_sql(format!(
+                    "Duplicate {statement} option '{}'",
+                    key.to_ascii_lowercase()
+                ));
+                error.span = Some(option.span);
+                exn::bail!(error);
             }
             let binding = (|| {
                 if let (Some(member), Some(setting)) = (option.member, column_setting(&option.key))
@@ -616,9 +617,11 @@ mod tests {
             error.message,
             "PARTITION_BY column 'region' not found in query output schema [Region, day, DAY, ts]"
         );
-        assert!(resolve_partition_col(quoted("missing"), &schema.fields)
-            .unwrap()
-            .is_none());
+        assert!(
+            resolve_partition_col(quoted("missing"), &schema.fields)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -658,8 +661,10 @@ mod tests {
             invalid(apply(&mut b, "row_group_rows", "0")),
             "Option 'row_group_rows' must be > 0"
         );
-        assert!(invalid(apply(&mut b, "target_column_chunk_bytes", "-5"))
-            .starts_with("Invalid integer for option 'target_column_chunk_bytes': '-5'"));
+        assert!(
+            invalid(apply(&mut b, "target_column_chunk_bytes", "-5"))
+                .starts_with("Invalid integer for option 'target_column_chunk_bytes': '-5'")
+        );
         assert_eq!(
             invalid(apply(&mut b, "format_version", "4")),
             "Unsupported Iceberg format_version '4'; expected 2 or 3"
@@ -688,8 +693,10 @@ mod tests {
             invalid(apply(&mut b, "overwrite", "maybe")),
             "OVERWRITE expects true or false"
         );
-        assert!(invalid(apply(&mut b, "write_mode", "upsert"))
-            .starts_with("Unsupported sink write mode 'upsert'"));
+        assert!(
+            invalid(apply(&mut b, "write_mode", "upsert"))
+                .starts_with("Unsupported sink write mode 'upsert'")
+        );
         assert!(invalid(apply(&mut b, "Encoding", "plain")).starts_with("Table-level 'encoding'"));
         assert_eq!(
             invalid(apply(&mut b, "compression", "   ")),

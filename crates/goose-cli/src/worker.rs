@@ -232,12 +232,11 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
                 let active = worker.active_tasks();
                 if active > 0 {
                     last_active = tokio::time::Instant::now();
-                } else if let Some(ttl) = resolved.idle_exit {
-                    if last_active.elapsed() >= ttl {
+                } else if let Some(ttl) = resolved.idle_exit
+                    && last_active.elapsed() >= ttl {
                         eprintln!("Worker '{wid}' idle for {}s; exiting cleanly.", ttl.as_secs());
                         break;
                     }
-                }
                 let heartbeat = json!({
                     "worker_id": wid,
                     "generation": generation.to_string(),
@@ -343,10 +342,10 @@ async fn route_host(url: &str, bind: std::net::SocketAddr) -> Option<String> {
 }
 
 async fn refresh_coord_http_url(seed_urls: &[String], token: Option<&str>, coord_url: &mut String) {
-    if let Ok(boot) = goose_control::discover_worker_bootstrap(seed_urls, token).await {
-        if let Some(coordinator_url) = boot.coordinator_http_url.filter(|u| !u.is_empty()) {
-            *coord_url = coordinator_url;
-        }
+    if let Ok(boot) = goose_control::discover_worker_bootstrap(seed_urls, token).await
+        && let Some(coordinator_url) = boot.coordinator_http_url.filter(|u| !u.is_empty())
+    {
+        *coord_url = coordinator_url;
     }
 }
 

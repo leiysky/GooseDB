@@ -15,12 +15,12 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::sync::OnceLock;
 
 use asyncband::semaphore::OwnedSemaphorePermit;
 use asyncband::semaphore::Semaphore;
@@ -30,11 +30,11 @@ use tokio::task::AbortHandle;
 use tokio::task::JoinHandle;
 
 use crate::error::IoError;
-use crate::object_store::spawn_io;
-use crate::object_store::validate_range_batch;
 use crate::object_store::ByteRange;
 use crate::object_store::CoalesceOptions;
 use crate::object_store::ObjectStore;
+use crate::object_store::spawn_io;
+use crate::object_store::validate_range_batch;
 use crate::pread::ColumnChunkSlice;
 use crate::table_source::AdaptiveFilterFeedback;
 
@@ -395,10 +395,10 @@ impl MorselPrefetchHubInner {
     }
 
     fn stop_speculative(&self) {
-        if !self.speculative_stopped.swap(true, Ordering::AcqRel) {
-            if let Some(h) = self.driver_handle.get() {
-                h.abort();
-            }
+        if !self.speculative_stopped.swap(true, Ordering::AcqRel)
+            && let Some(h) = self.driver_handle.get()
+        {
+            h.abort();
         }
     }
 
@@ -984,8 +984,8 @@ impl Drop for PrefetchMorselTicket {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc::channel;
     use std::sync::mpsc::Sender;
+    use std::sync::mpsc::channel;
     use std::time::Duration;
 
     use bytes::Bytes;
@@ -1142,12 +1142,14 @@ mod tests {
             send.send(first.get_chunks().err()).unwrap();
         });
         store.first_gate.release(1);
-        assert!(receive
-            .recv_timeout(wait)
-            .unwrap()
-            .unwrap()
-            .message
-            .contains("panicked"));
+        assert!(
+            receive
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap()
+                .message
+                .contains("panicked")
+        );
         waiter.join().unwrap();
         assert_eq!(started.recv_timeout(wait).unwrap(), 1);
         assert!(next.get_chunks().unwrap().contains_key(&0));

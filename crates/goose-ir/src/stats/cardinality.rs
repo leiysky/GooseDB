@@ -15,25 +15,25 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use crate::split_conjunction;
-use crate::stats::estimate_filter_selectivity;
-use crate::stats::estimate_predicate_selectivity;
-use crate::stats::CardinalityEstimate;
-use crate::stats::Estimate;
-use crate::stats::Provenance;
-use crate::stats::RowEstimate;
 use crate::ColumnId;
 use crate::Expr;
 use crate::JoinType;
 use crate::LogicalPlan;
 use crate::StatisticsProvider;
 use crate::TableScanSpec;
+use crate::split_conjunction;
+use crate::stats::CardinalityEstimate;
+use crate::stats::Estimate;
+use crate::stats::Provenance;
+use crate::stats::RowEstimate;
+use crate::stats::estimate_filter_selectivity;
+use crate::stats::estimate_predicate_selectivity;
 pub const DEFAULT_BASE_ROWS: f64 = 10_000.0;
 
 mod join_risk;
+pub use join_risk::JoinEstimate;
 pub use join_risk::price_join_uncertainty;
 pub use join_risk::uncertain_join;
-pub use join_risk::JoinEstimate;
 
 /// Marginal key domain through direct projections only. Derived expressions
 /// need their own statistics.
@@ -731,7 +731,7 @@ fn estimate_node<'a>(
                     )
                 },
                 |(est, _)| *est,
-            )
+            );
         }
         LogicalPlan::TableScan(spec) => return estimate_scan(spec, &spec.filters, stats),
         LogicalPlan::Values { .. }

@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::col;
-use goose_ir::lit;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
+use goose_ir::col;
+use goose_ir::lit;
 use goose_vector::MutableBitmap;
 use goose_vector::Vector;
 
@@ -86,9 +86,10 @@ fn duplicate_build_keys_share_a_distinct_sized_filter_budget() {
         a.allocated_bytes() + b.allocated_bytes()
     );
     ht.rf_memory_budget = a.allocated_bytes() + b.allocated_bytes();
-    assert!(ht
-        .build_runtime_filter_at(0, "a", &DataType::Int64, 1.0)
-        .is_none());
+    assert!(
+        ht.build_runtime_filter_at(0, "a", &DataType::Int64, 1.0)
+            .is_none()
+    );
     let range = ht
         .build_runtime_filter_at(0, "a", &DataType::Int64, 0.5)
         .unwrap();
@@ -261,9 +262,11 @@ fn dense_unfiltered_keys_skip_large_membership_filter_when_bloom_cannot_fit() {
     )
     .unwrap();
     table.rf_memory_budget = 128 * 1024;
-    assert!(table
-        .build_runtime_filter_at(0, "k", &DataType::Int64, 0.90)
-        .is_none());
+    assert!(
+        table
+            .build_runtime_filter_at(0, "k", &DataType::Int64, 0.90)
+            .is_none()
+    );
     assert_eq!(table.rf_reservation.lock().bytes(), 0);
     let filtered = table
         .build_runtime_filter_at(0, "k", &DataType::Int64, 0.5)
@@ -453,8 +456,8 @@ fn mixed_numeric_probe_keeps_build_row_ids_and_join_semantics() {
 
 #[test]
 fn parallel_hash_join_build_direct_hashed_duplicates_and_exact_rf() {
-    use goose_ir::col;
     use goose_ir::Field;
+    use goose_ir::col;
     use goose_vector::AlignedBuffer;
     use goose_vector::StringViewBuilder;
 
@@ -551,28 +554,32 @@ fn parallel_hash_join_build_direct_hashed_duplicates_and_exact_rf() {
     // 2. Dense keys with duplicates -> parallel DirectInt fallback to chained `next` and
     //    `try_build_exact_rf_only` returns None for Inner, Some for LeftSemi!
     let dup_batches = make_batches(&|i| (i / 2) as i64 + 10, false);
-    assert!(HashJoinTable::try_build_exact_rf_only(
-        &dup_batches,
-        &col("k"),
-        JoinType::Inner,
-        "pk",
-        &DataType::Int64,
-        0.5,
-        &OperatorMetrics::new_arc(),
-    )
-    .unwrap()
-    .is_none());
-    assert!(HashJoinTable::try_build_exact_rf_only(
-        &dup_batches,
-        &col("k"),
-        JoinType::LeftSemi,
-        "pk",
-        &DataType::Int64,
-        0.5,
-        &OperatorMetrics::new_arc(),
-    )
-    .unwrap()
-    .is_some());
+    assert!(
+        HashJoinTable::try_build_exact_rf_only(
+            &dup_batches,
+            &col("k"),
+            JoinType::Inner,
+            "pk",
+            &DataType::Int64,
+            0.5,
+            &OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        HashJoinTable::try_build_exact_rf_only(
+            &dup_batches,
+            &col("k"),
+            JoinType::LeftSemi,
+            "pk",
+            &DataType::Int64,
+            0.5,
+            &OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .is_some()
+    );
 
     let ht_dup = HashJoinTable::build(
         dup_batches,
@@ -1229,25 +1236,25 @@ mod multikey_rf_tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use goose_ir::col;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::JoinType;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
     use goose_vector::MemoryTableSource;
     use goose_vector::RowVector;
     use goose_vector::TableSource;
     use goose_vector::Vector;
 
-    use crate::execute_physical_plan;
-    use crate::operators::hash_join::HashJoinTable;
-    use crate::operators::tests::scalar_batch;
     use crate::ExecutionConfig;
     use crate::ExecutionContext;
     use crate::OperatorMetrics;
     use crate::PhysicalPlan;
+    use crate::execute_physical_plan;
+    use crate::operators::hash_join::HashJoinTable;
+    use crate::operators::tests::scalar_batch;
 
     #[test]
     fn multikey_runtime_filters_preserve_pairs_duplicates_dates_and_nulls() {
@@ -1340,13 +1347,15 @@ mod multikey_rf_tests {
             OperatorMetrics::new_arc(),
         )
         .unwrap();
-        assert!(ht
-            .build_runtime_filter_at(1, "d", &DataType::Date32, 1.)
-            .unwrap()
-            .is_date32());
-        assert!(ht
-            .build_runtime_filter_at(1, "integer", &DataType::Int32, 1.)
-            .is_none());
+        assert!(
+            ht.build_runtime_filter_at(1, "d", &DataType::Date32, 1.)
+                .unwrap()
+                .is_date32()
+        );
+        assert!(
+            ht.build_runtime_filter_at(1, "integer", &DataType::Int32, 1.)
+                .is_none()
+        );
         let exact = HashJoinTable::try_build_exact_rf_only(
             &[build],
             &col("z"),
@@ -1466,9 +1475,10 @@ mod multikey_rf_tests {
             .unwrap();
         assert_eq!(rf_impossible.kind, RuntimeFilterKind::Empty);
         // Vacuous bound: probe_i32 >= i32::MIN => None.
-        assert!(ht
-            .build_residual_bound_rf(3, BinaryOp::GtEq, "inv_qty", &DataType::Int32)
-            .is_none());
+        assert!(
+            ht.build_residual_bound_rf(3, BinaryOp::GtEq, "inv_qty", &DataType::Int32)
+                .is_none()
+        );
 
         // Left join must never push build-to-probe residual bounds.
         let ht_left = HashJoinTable::build(
@@ -1480,9 +1490,11 @@ mod multikey_rf_tests {
             OperatorMetrics::new_arc(),
         )
         .unwrap();
-        assert!(ht_left
-            .build_residual_bound_rf(1, BinaryOp::Lt, "inv_qty", &DataType::Int32)
-            .is_none());
+        assert!(
+            ht_left
+                .build_residual_bound_rf(1, BinaryOp::Lt, "inv_qty", &DataType::Int32)
+                .is_none()
+        );
 
         // End-to-end theta join with CAST(inv_qty AS BIGINT) < cs_qty emits runtime filter
         // on inv_qty and produces exact rows.
@@ -1707,9 +1719,11 @@ mod multikey_rf_tests {
             OperatorMetrics::new_arc(),
         )
         .unwrap();
-        assert!(ht_right
-            .build_runtime_filter_at(0, "lk0", &DataType::Int64, 0.2)
-            .is_some());
+        assert!(
+            ht_right
+                .build_runtime_filter_at(0, "lk0", &DataType::Int64, 0.2)
+                .is_some()
+        );
     }
 }
 
@@ -1998,21 +2012,25 @@ fn release_redundant_keys_drops_encoded_keys_shrinks_pool_and_preserves_probe() 
         &[],
     )
     .unwrap();
-    assert!(direct_ht
-        .index
-        .as_ref()
-        .unwrap()
-        .unique_direct_info()
-        .is_some());
+    assert!(
+        direct_ht
+            .index
+            .as_ref()
+            .unwrap()
+            .unique_direct_info()
+            .is_some()
+    );
     let before = direct_ht.pool_charge();
     direct_ht.release_redundant_keys(&[DataType::Int32]);
     assert!(direct_ht.pool_charge() < before);
-    assert!(direct_ht
-        .index
-        .as_ref()
-        .unwrap()
-        .unique_direct_info()
-        .is_some());
+    assert!(
+        direct_ht
+            .index
+            .as_ref()
+            .unwrap()
+            .unique_direct_info()
+            .is_some()
+    );
     // Cross-type Int32 probe against Int64 Direct lookup still works after releasing keys.
     let probe_i32 = [Vector::from_scalars(
         &DataType::Int32,
@@ -2444,12 +2462,14 @@ fn existence_int_bitset_handles_semi_anti_nulls_selection_rf_and_fallbacks() {
         &[],
     )
     .unwrap();
-    assert!(anti_table
-        .index
-        .as_ref()
-        .unwrap()
-        .int_bitset_info()
-        .is_some());
+    assert!(
+        anti_table
+            .index
+            .as_ref()
+            .unwrap()
+            .int_bitset_info()
+            .is_some()
+    );
     let dict_vals = Vector::from_scalars(
         &DataType::Int64,
         &[
@@ -2519,9 +2539,11 @@ fn existence_int_bitset_handles_semi_anti_nulls_selection_rf_and_fallbacks() {
     )
     .unwrap();
     assert!(empty_semi.index.as_ref().unwrap().is_empty_storage());
-    assert!(empty_semi
-        .build_runtime_filter_at(0, "k", &DataType::Int64, 0.1)
-        .is_some());
+    assert!(
+        empty_semi
+            .build_runtime_filter_at(0, "k", &DataType::Int64, 0.1)
+            .is_some()
+    );
 
     let sparse_batch = RowVector::new(
         i64_schema.clone(),
@@ -2546,12 +2568,14 @@ fn existence_int_bitset_handles_semi_anti_nulls_selection_rf_and_fallbacks() {
         &[],
     )
     .unwrap();
-    assert!(sparse_table
-        .index
-        .as_ref()
-        .unwrap()
-        .int_bitset_info()
-        .is_none());
+    assert!(
+        sparse_table
+            .index
+            .as_ref()
+            .unwrap()
+            .int_bitset_info()
+            .is_none()
+    );
 
     let null_safe_table = HashJoinTable::build_with_drivers_and_pool(
         vec![sparse_batch],
@@ -2565,12 +2589,14 @@ fn existence_int_bitset_handles_semi_anti_nulls_selection_rf_and_fallbacks() {
         &[true],
     )
     .unwrap();
-    assert!(null_safe_table
-        .index
-        .as_ref()
-        .unwrap()
-        .int_bitset_info()
-        .is_none());
+    assert!(
+        null_safe_table
+            .index
+            .as_ref()
+            .unwrap()
+            .int_bitset_info()
+            .is_none()
+    );
 }
 
 #[test]
@@ -2737,7 +2763,9 @@ fn existence_int_bitset_budget_admits_wide_dense_domain_and_respects_guards() {
         Some(tight_pool.clone()),
         &[],
     ) {
-        Ok(_) => panic!("128 MiB pool must reject 71.5 MiB bitset via pool/2 guard and fail fallback build cleanly for Grace spill"),
+        Ok(_) => panic!(
+            "128 MiB pool must reject 71.5 MiB bitset via pool/2 guard and fail fallback build cleanly for Grace spill"
+        ),
         Err(err) => err,
     };
     assert_eq!(tight_err.code, goose_ir::ErrorCode::MemoryLimitExceeded);

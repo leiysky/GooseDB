@@ -39,11 +39,11 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::numeric::NumericAcc;
-use super::numeric::SMALL_DECIMAL_GROUPS;
 use super::AggSpec;
 use super::ColumnarAccs;
 use super::TypedAccCol;
+use super::numeric::NumericAcc;
+use super::numeric::SMALL_DECIMAL_GROUPS;
 
 const CHUNK_ROWS: usize = 4096;
 const LANES: usize = 4;
@@ -680,10 +680,10 @@ pub(super) fn try_update(
     if num_groups == 0 || num_groups > SMALL_DECIMAL_GROUPS {
         return false;
     }
-    if let Some(g) = gids {
-        if g.len() < count {
-            return false;
-        }
+    if let Some(g) = gids
+        && g.len() < count
+    {
+        return false;
     }
     if !rows.is_empty() && rows.len() < count {
         return false;
@@ -964,19 +964,19 @@ pub(super) fn try_update(
 mod tests {
     use std::sync::Arc;
 
+    use goose_ir::Field;
+    use goose_ir::Schema;
     use goose_ir::binary;
     use goose_ir::col;
     use goose_ir::lit;
-    use goose_ir::Field;
-    use goose_ir::Schema;
     use goose_vector::Bitmap;
     use goose_vector::ConstantVector;
     use goose_vector::DictionaryVector;
     use goose_vector::SelectivityVector;
 
     use super::*;
-    use crate::operators::hash_agg::filtered;
     use crate::operators::hash_agg::HashAggMode;
+    use crate::operators::hash_agg::filtered;
 
     fn dec_vec(values: Vec<i128>, precision: u8, scale: i8, nulls: Option<Bitmap>) -> Arc<Vector> {
         Arc::new(Vector::Flat(FlatVector::Decimal128 {

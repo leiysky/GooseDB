@@ -14,21 +14,21 @@
 
 use std::sync::Arc;
 
-use goose_control::http_post_json;
-use goose_control::http_request;
 use goose_control::BearerToken;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::JobOptions;
 use goose_control::MemoryJobStore;
-use goose_io::caching::close_process_cache;
-use goose_io::caching::install_process_cache;
+use goose_control::http_post_json;
+use goose_control::http_request;
+use goose_io::CacheSettings;
 use goose_io::caching::CachingObjectStore;
 use goose_io::caching::LocalFileStore;
-use goose_io::CacheSettings;
+use goose_io::caching::close_process_cache;
+use goose_io::caching::install_process_cache;
 use goose_ir::GlobalContext;
-use serde_json::json;
 use serde_json::Value;
+use serde_json::json;
 
 use crate::common::orders::write_orders_and_customers;
 use crate::common::test_dir::TestDir;
@@ -48,9 +48,11 @@ async fn test_http_api_and_embedded_console_e2e() {
     let bare = control.catalog_view();
     assert!(bare.tables.is_empty());
     assert_eq!(bare.catalogs["sample"].len(), 14);
-    assert!(bare.catalogs["sample"]
-        .iter()
-        .any(|name| name == "sample.tpch.lineitem"));
+    assert!(
+        bare.catalogs["sample"]
+            .iter()
+            .any(|name| name == "sample.tpch.lineitem")
+    );
     // The files are exposed through the startup directory mount.
     control
         .reload_workspace(Some(&dir.to_string_lossy()), None)
@@ -102,10 +104,12 @@ async fn test_http_api_and_embedded_console_e2e() {
     assert_eq!(exp.status, 200);
     let exp_json: Value = serde_json::from_slice(&exp.body).unwrap();
     assert!(exp_json["logical_plan"].as_str().unwrap().contains("Join"));
-    assert!(exp_json["physical_plan"]
-        .as_str()
-        .unwrap()
-        .contains("HashJoinExec"));
+    assert!(
+        exp_json["physical_plan"]
+            .as_str()
+            .unwrap()
+            .contains("HashJoinExec")
+    );
     assert!(!exp_json["rbo_trace"].as_array().unwrap().is_empty());
     assert!(
         exp_json["progress"]["estimated_scan_bytes"]
@@ -559,10 +563,12 @@ async fn validate_workspace_returns_goosefile_plan_without_opening_mounts() {
         "s3://demo-bucket/warehouse"
     );
     assert_eq!(body["plan"]["mounts"][1]["name"], "tpch");
-    assert!(body["formatted"]
-        .as_str()
-        .unwrap_or("")
-        .contains("mount lake"));
+    assert!(
+        body["formatted"]
+            .as_str()
+            .unwrap_or("")
+            .contains("mount lake")
+    );
 
     let bad = http_post_json(&url, &json!("mount = broken"))
         .await

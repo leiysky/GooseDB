@@ -13,10 +13,10 @@
 // limitations under the License.
 
 //! Offline short-lived role used by the SQL integration test.
+use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use reqsign_core::Context;
@@ -27,9 +27,9 @@ use super::chain::Chain;
 use super::chain::Contexts;
 use super::chain::Resolver;
 use super::chain::Source;
+use crate::IoError;
 use crate::object_store::BoxFuture;
 use crate::object_store::ObjectStore;
-use crate::IoError;
 
 const LIFETIME_MS: i64 = 900_000;
 const QUEUED_MS: i64 = LIFETIME_MS + 1;
@@ -211,9 +211,9 @@ impl ObjectStore for RotatingStore {
         len: usize,
     ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
         Box::pin(async move {
-            use std::future::poll_fn;
             use std::future::Future;
             use std::future::IntoFuture;
+            use std::future::poll_fn;
             use std::task::Poll;
             let _serial = self.serial.lock().await;
             let occupied = self.slots.acquire(1).await;

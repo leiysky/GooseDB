@@ -23,12 +23,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use goose_io::credentials::StorageCredentials;
-use goose_io::goose_db::reseal_checksums;
 use goose_io::GooseDb;
 use goose_io::IoError;
 use goose_io::SimulatedObjectStore;
 use goose_io::SimulatedObjectStoreConfig;
+use goose_io::credentials::StorageCredentials;
+use goose_io::goose_db::reseal_checksums;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -157,13 +157,12 @@ fn read_all(db: exn::Result<GooseDb, IoError>) -> Depth {
         // decoding paths.
         let filter = goose_ir::col(&schema.fields[0].name)
             .gt(Expr::Literal(ScalarValue::Int64(SEED_ROWS as i64 / 2)));
-        if schema.fields[0].data_type == DataType::Int64 {
-            if let Ok((morsels, _)) =
+        if schema.fields[0].data_type == DataType::Int64
+            && let Ok((morsels, _)) =
                 source.plan_morsels(Some(&[0]), std::slice::from_ref(&filter), BATCH_ROWS)
-            {
-                for morsel in morsels.iter().take(MAX_MORSELS) {
-                    let _ = source.read_morsel(morsel, BATCH_ROWS);
-                }
+        {
+            for morsel in morsels.iter().take(MAX_MORSELS) {
+                let _ = source.read_morsel(morsel, BATCH_ROWS);
             }
         }
     }

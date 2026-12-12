@@ -153,28 +153,27 @@ pub(super) fn sample_file(
         .get_or_init(|| document::detect(&sample));
     let fields =
         infer_schema_from_sample(format, &sample, options, record_limit, truncated, document)?;
-    if let (Some(cache), Some(key)) = (cache, cache_key) {
-        if fields_fit(&fields)
-            && std::fs::metadata(path)
-                .ok()
-                .and_then(|m| crate::caching::metadata_version(&m).ok())
-                == Some(key.version)
-        {
-            let mut entries = cache.0.lock();
-            entries.retain(|(k, _)| k != &key);
-            if entries.len() >= CACHE_ENTRIES {
-                entries.pop_front();
-            }
-            entries.push_back((
-                key,
-                Sample {
-                    fields: fields.clone(),
-                    compression,
-                    document,
-                    delimiter: options.delimiter,
-                },
-            ));
+    if let (Some(cache), Some(key)) = (cache, cache_key)
+        && fields_fit(&fields)
+        && std::fs::metadata(path)
+            .ok()
+            .and_then(|m| crate::caching::metadata_version(&m).ok())
+            == Some(key.version)
+    {
+        let mut entries = cache.0.lock();
+        entries.retain(|(k, _)| k != &key);
+        if entries.len() >= CACHE_ENTRIES {
+            entries.pop_front();
         }
+        entries.push_back((
+            key,
+            Sample {
+                fields: fields.clone(),
+                compression,
+                document,
+                delimiter: options.delimiter,
+            },
+        ));
     }
     Ok(Some(fields))
 }

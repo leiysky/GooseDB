@@ -27,14 +27,14 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
-use crate::http_protocol::read_http_request;
-use crate::http_protocol::spawn_checked;
-use crate::http_protocol::write_http_response;
+use crate::ControlError;
+use crate::ControlPlane;
 use crate::http_protocol::Authority;
 pub(crate) use crate::http_protocol::HttpOut;
 use crate::http_protocol::ParsedHttpRequest;
-use crate::ControlError;
-use crate::ControlPlane;
+use crate::http_protocol::read_http_request;
+use crate::http_protocol::spawn_checked;
+use crate::http_protocol::write_http_response;
 
 /// Self-contained Console bundle, also used for offline query profiles.
 pub const CONSOLE_HTML: &str = include_str!("../assets/console.html");
@@ -596,7 +596,7 @@ async fn route_authorized_request(
             let after = match req.query.get("after").map(|s| s.parse::<u64>()).transpose() {
                 Ok(seq) => seq.unwrap_or(0),
                 Err(_) => {
-                    return HttpOut::error(&ControlError::invalid_sql("Invalid slot event cursor"))
+                    return HttpOut::error(&ControlError::invalid_sql("Invalid slot event cursor"));
                 }
             };
             let auth = control.cluster.rpc_auth();
@@ -723,56 +723,52 @@ async fn route_dynamic_path(
 ) -> HttpOut {
     if method == "GET" {
         // GET /api/v1/queries/{id}
-        if let Some(id_str) = path.strip_prefix("/api/v1/queries/") {
-            if let Ok(id) = id_str.parse::<u64>() {
-                return match control
-                    .history
-                    .get(id)
-                    .filter(|r| explicit_tenant.is_none_or(|id| id == r.tenant_id))
-                {
-                    Some(rec) => HttpOut::json(200, &rec),
-                    None => {
-                        HttpOut::json(404, &json!({ "error": format!("Query {id} not found") }))
-                    }
-                };
-            }
+        if let Some(id_str) = path.strip_prefix("/api/v1/queries/")
+            && let Ok(id) = id_str.parse::<u64>()
+        {
+            return match control
+                .history
+                .get(id)
+                .filter(|r| explicit_tenant.is_none_or(|id| id == r.tenant_id))
+            {
+                Some(rec) => HttpOut::json(200, &rec),
+                None => HttpOut::json(404, &json!({ "error": format!("Query {id} not found") })),
+            };
         }
     }
 
     // POST /api/v1/internal/worker/{id}/drain
-    if method == "POST" {
-        if let Some(rest) = path
+    if method == "POST"
+        && let Some(rest) = path
             .strip_prefix("/api/v1/internal/worker/")
             .or_else(|| path.strip_prefix("/api/v1/admin/workers/"))
-        {
-            if let Some(worker_id) = rest.strip_suffix("/drain") {
-                if !worker_id.is_empty() && !worker_id.contains('/') {
-                    #[derive(Default, Deserialize)]
-                    struct DrainRequest {
-                        #[serde(
-                            default,
-                            deserialize_with = "crate::cluster::generation_json::optional"
-                        )]
-                        generation: Option<u64>,
-                    }
-                    let request: DrainRequest = if body.is_empty() {
-                        DrainRequest::default()
-                    } else {
-                        match parse_json(body) {
-                            Ok(request) => request,
-                            Err(resp) => return resp,
-                        }
-                    };
-                    return match control
-                        .cluster
-                        .drain_worker_generation(worker_id, request.generation)
-                    {
-                        Ok(entry) => HttpOut::json(200, &entry),
-                        Err(e) => HttpOut::error(&e),
-                    };
-                }
-            }
+        && let Some(worker_id) = rest.strip_suffix("/drain")
+        && !worker_id.is_empty()
+        && !worker_id.contains('/')
+    {
+        #[derive(Default, Deserialize)]
+        struct DrainRequest {
+            #[serde(
+                default,
+                deserialize_with = "crate::cluster::generation_json::optional"
+            )]
+            generation: Option<u64>,
         }
+        let request: DrainRequest = if body.is_empty() {
+            DrainRequest::default()
+        } else {
+            match parse_json(body) {
+                Ok(request) => request,
+                Err(resp) => return resp,
+            }
+        };
+        return match control
+            .cluster
+            .drain_worker_generation(worker_id, request.generation)
+        {
+            Ok(entry) => HttpOut::json(200, &entry),
+            Err(e) => HttpOut::error(&e),
+        };
     }
 
     HttpOut::json(
@@ -1108,9 +1104,11 @@ mod deadline_tests {
             .code,
             goose_ir::ErrorCode::Cancelled
         );
-        assert!(crate::metrics::tenant_utilizations(&ctrl.cluster)
-            .iter()
-            .all(|r| r.active_queries == 0));
+        assert!(
+            crate::metrics::tenant_utilizations(&ctrl.cluster)
+                .iter()
+                .all(|r| r.active_queries == 0)
+        );
         let _ambient = b.enter();
         let default = ctrl.with_tenant(goose_ir::TenantTag::default());
         default.execute_sql("SELECT 1", None).unwrap();
@@ -1148,9 +1146,11 @@ mod deadline_tests {
         let response =
             test_request(make_request("OPTIONS", "https://ui.example"), &configured).await;
         assert_eq!(response.status, 204);
-        assert!(response
-            .extra_headers
-            .contains(&("Vary".into(), "Origin".into())));
+        assert!(
+            response
+                .extra_headers
+                .contains(&("Vary".into(), "Origin".into()))
+        );
         assert!(response.extra_headers.contains(&(
             "Access-Control-Expose-Headers".into(),
             "X-Goose-Coordinator-Id".into()
@@ -1180,9 +1180,11 @@ mod deadline_tests {
             ..Default::default()
         });
         assert!(control.inspect_source(path).is_ok());
-        assert!(control
-            .execute_sql(&format!("SELECT * FROM read_csv('{path}')"), None)
-            .is_ok());
+        assert!(
+            control
+                .execute_sql(&format!("SELECT * FROM read_csv('{path}')"), None)
+                .is_ok()
+        );
         let req = |sql: &str| ParsedHttpRequest {
             method: "POST".into(),
             path: "/api/v1/jobs".into(),
@@ -1202,9 +1204,11 @@ mod deadline_tests {
             assert_eq!(test_request(req(&sql), &control).await.status, 400);
         }
         let output = dir.join("out.csv");
-        assert!(control
-            .execute_sql(&format!("COPY (SELECT 1) TO '{}'", output.display()), None)
-            .is_err());
+        assert!(
+            control
+                .execute_sql(&format!("COPY (SELECT 1) TO '{}'", output.display()), None)
+                .is_err()
+        );
         assert!(!output.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }

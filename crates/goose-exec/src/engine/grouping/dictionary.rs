@@ -27,9 +27,9 @@ use goose_ir::DataType;
 use goose_ir::JoinType;
 use goose_vector::Vector;
 
+use self::encode::EncodedColumn;
 use self::encode::encode;
 use self::encode::encode_with_drivers;
-use self::encode::EncodedColumn;
 pub(in crate::engine) use self::rollup::drain_and_unify_rollup_input;
 use super::deferred_keys::map_group_output;
 use super::deferred_keys::through_single_int_probes;

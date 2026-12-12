@@ -18,7 +18,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use asyncband::shutdown as async_shutdown;
-use goose_control::http_request;
 use goose_control::BearerToken;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
@@ -26,6 +25,7 @@ use goose_control::HttpControlServer;
 use goose_control::JobOptions;
 use goose_control::MemoryJobStore;
 use goose_control::RoutingMode;
+use goose_control::http_request;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -162,18 +162,20 @@ async fn active_coordinators_keep_http_batches_isolated() {
             )),
         )
         .unwrap();
-    assert!(a
-        .control
-        .reload_workspace(None, Some(&crate::common::workspace("use missing")))
-        .is_err());
-    assert!(a
-        .control
-        .session_overlay()
-        .execute_sql("SHOW DATABASES", Some(10))
-        .unwrap()
-        .rows
-        .iter()
-        .any(|r| r[0] == "replacement"));
+    assert!(
+        a.control
+            .reload_workspace(None, Some(&crate::common::workspace("use missing")))
+            .is_err()
+    );
+    assert!(
+        a.control
+            .session_overlay()
+            .execute_sql("SHOW DATABASES", Some(10))
+            .unwrap()
+            .rows
+            .iter()
+            .any(|r| r[0] == "replacement")
+    );
     a.stop().await;
     b.stop().await;
 }
@@ -371,11 +373,13 @@ async fn mounted_catalog_is_visible_to_http() {
     assert_eq!(catalog["catalogs"]["lake"], json!(["lake.events"]));
     assert_eq!(catalog["catalogs"]["reachable"], json!([]));
     assert_eq!(catalog["catalogs"]["unreachable"], json!([]));
-    assert!(catalog["tables"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|table| table["name"] == "lake.events"));
+    assert!(
+        catalog["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|table| table["name"] == "lake.events")
+    );
     let show = crate::common::run_job(
         &get("/api/v1/jobs"),
         &json!({"sql": "SHOW TABLES FROM lake"}),
@@ -383,11 +387,13 @@ async fn mounted_catalog_is_visible_to_http() {
     .await
     .unwrap();
     let show: serde_json::Value = serde_json::from_slice(&show.body).unwrap();
-    assert!(show["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|row| row[0] == "events"));
+    assert!(
+        show["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row[0] == "events")
+    );
     let seen = requests.load(std::sync::atomic::Ordering::Relaxed);
     for (typo, expected) in [
         ("ledger.entries2", "ledger.entries"),
@@ -420,12 +426,25 @@ async fn mounted_catalog_is_visible_to_http() {
         ("SHOW CATALOGS", "sample"),
         ("SHOW SCHEMAS IN sample", "tpch"),
         ("SHOW NAMESPACES FROM reachable", "empty"),
-        ("SELECT * FROM information_schema.tables WHERE table_catalog = 'sample' AND table_name = 'nation'", "sample"),
-        ("SELECT column_name FROM information_schema.columns WHERE table_catalog = 'ledger' AND table_name = 'entries'", "id"),
+        (
+            "SELECT * FROM information_schema.tables WHERE table_catalog = 'sample' AND table_name = 'nation'",
+            "sample",
+        ),
+        (
+            "SELECT column_name FROM information_schema.columns WHERE table_catalog = 'ledger' AND table_name = 'entries'",
+            "id",
+        ),
     ] {
-        let response = crate::common::run_job(&get("/api/v1/jobs"), &json!({"sql": sql})).await.unwrap();
+        let response = crate::common::run_job(&get("/api/v1/jobs"), &json!({"sql": sql}))
+            .await
+            .unwrap();
         let page: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-        assert!(page["rows"].as_array().is_some_and(|rows| rows.iter().any(|r| r[0] == expected)), "{sql}: {page}");
+        assert!(
+            page["rows"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r[0] == expected)),
+            "{sql}: {page}"
+        );
     }
     for (name, format) in [("ledger.entries", "goose"), ("lake.events", "iceberg")] {
         let report = http_request(

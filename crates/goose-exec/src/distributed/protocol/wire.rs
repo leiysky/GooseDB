@@ -15,13 +15,13 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use goose_ir::error::MAX_ERROR_CAUSE_FRAMES;
 use goose_ir::ErrorCode;
 use goose_ir::ErrorContext;
 use goose_ir::ErrorFrame;
 use goose_ir::ErrorReport;
 use goose_ir::Partitioning;
 use goose_ir::Schema;
+use goose_ir::error::MAX_ERROR_CAUSE_FRAMES;
 
 use super::buf::BufReader;
 use super::buf::BufWriter;
@@ -33,12 +33,12 @@ use super::plan_codec::encode_partitioning;
 use super::plan_codec::encode_physical_plan;
 use super::plan_codec::encode_profile_node;
 use super::plan_codec::encode_schema;
+use crate::MemoryPool;
 use crate::config::StageSplitPolicy;
 use crate::distributed::DistributedError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::planner::PhysicalPlan;
-use crate::MemoryPool;
 
 /// Shared committed frame whose backing owner may hold a memory reservation.
 /// An incoming encoded RPC frame can expose its body without copying it.
@@ -2111,10 +2111,10 @@ impl WireMessage {
                 chunk_bytes: r.bytes()?,
             }),
             Self::SHUFFLE_PROFILE_TAG => {
-                use crate::metrics::shuffle::ShuffleEdge;
-                use crate::metrics::shuffle::ShuffleProfile;
                 use crate::metrics::shuffle::HASH_SAMPLE;
                 use crate::metrics::shuffle::MAX_PEERS;
+                use crate::metrics::shuffle::ShuffleEdge;
+                use crate::metrics::shuffle::ShuffleProfile;
                 let instance_id = r.u64()?;
                 let active_tasks = r.u32()?;
                 let mut edges = ShuffleProfile::default();

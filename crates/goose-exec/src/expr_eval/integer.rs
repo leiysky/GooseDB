@@ -27,8 +27,8 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 use stacksafe::stacksafe;
 
-use super::eval_expr;
 use super::ExecError;
+use super::eval_expr;
 
 #[derive(Hash, PartialEq, Eq)]
 enum Key<'a> {

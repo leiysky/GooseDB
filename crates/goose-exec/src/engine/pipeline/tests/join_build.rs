@@ -26,15 +26,15 @@ use goose_ir::SortExpr;
 use goose_vector::RowVector;
 
 use crate::config::ExecutionConfig;
+use crate::engine::ExecutionContext;
 use crate::engine::execute_node;
-use crate::engine::pipeline::join_build::build_one_join;
+use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::join_build::BuiltJoin;
+use crate::engine::pipeline::join_build::build_one_join;
 use crate::engine::pipeline::sink::build_driver_sink;
 use crate::engine::pipeline::sink::collect_global_sink_result;
-use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pull::PhysicalPullSink;
 use crate::engine::steps::apply_steps_and_feed;
-use crate::engine::ExecutionContext;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::HashAggMode;

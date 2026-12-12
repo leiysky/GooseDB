@@ -15,10 +15,10 @@
 use std::io;
 use std::io::IsTerminal;
 use std::io::Write;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 use goose_control::split_sql_statement_ranges;
@@ -33,8 +33,8 @@ use crate::cli::SqlArgs;
 use crate::client;
 use crate::config;
 use crate::error::CliError;
-use crate::output::render_sql_output;
 use crate::output::QueryOutput;
+use crate::output::render_sql_output;
 use crate::platform::prepare_local_warehouse;
 use crate::repl;
 use crate::workspace;
@@ -52,7 +52,9 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
             .map_err(repl::output_error)?
             .is_empty()
         {
-            exn::bail!(CliError::invalid_arg("A warehouse directory needs SQL input. Use goose sql <directory> -c 'SELECT …' or pipe SQL into goose sql <directory>."));
+            exn::bail!(CliError::invalid_arg(
+                "A warehouse directory needs SQL input. Use goose sql <directory> -c 'SELECT …' or pipe SQL into goose sql <directory>."
+            ));
         }
     }
     let sql_from_stdin = args
@@ -125,7 +127,9 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
             ));
         }
         if settings.connection_label == "endpoint (environment)" && !interactive {
-            crate::output::stderr_line(format_args!("Using the remote coordinator selected by GOOSE_ENDPOINT. Unset GOOSE_ENDPOINT to run locally."))?;
+            crate::output::stderr_line(format_args!(
+                "Using the remote coordinator selected by GOOSE_ENDPOINT. Unset GOOSE_ENDPOINT to run locally."
+            ))?;
         }
         return run_remote_sql(
             &target,

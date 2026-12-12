@@ -376,10 +376,10 @@ fn push_inner_below_left_side(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
-    use goose_ir::lit;
     use goose_ir::DataType;
     use goose_ir::Field;
+    use goose_ir::col;
+    use goose_ir::lit;
 
     use super::*;
     #[test]

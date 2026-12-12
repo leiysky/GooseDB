@@ -29,9 +29,9 @@ use crate::error::IoError;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
-use crate::iceberg::metadata::parse_iceberg_default_value;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::parse_iceberg_default_value;
 use crate::parquet_reader::extract_rg_col_stats_with_order;
 use crate::parquet_reader::map_parquet_type;
 use crate::stats::ColumnStats;
@@ -155,13 +155,13 @@ pub(super) fn build_file_column_mapping(
                 let info = col.self_type().get_basic_info();
                 col.path().parts().len() == 1 && info.has_id() && info.id() == ice_field.id
             });
-            if let Some(ci) = file_col_idx {
-                if map_parquet_type(&pq_cols[ci])? != DataType::Int64 {
-                    return Err(exn::Exn::new(IoError::invalid_sql(format!(
-                        "Invalid Iceberg lineage type for {}",
-                        field.name
-                    ))));
-                }
+            if let Some(ci) = file_col_idx
+                && map_parquet_type(&pq_cols[ci])? != DataType::Int64
+            {
+                return Err(exn::Exn::new(IoError::invalid_sql(format!(
+                    "Invalid Iceberg lineage type for {}",
+                    field.name
+                ))));
             }
             mapping.push(lineage_source(ice_field, lineage, file_col_idx));
             is_identity = false;

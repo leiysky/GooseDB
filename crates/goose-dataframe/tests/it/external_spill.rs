@@ -13,19 +13,19 @@
 // limitations under the License.
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
-use goose_io::spill::DiskSpillRuntime;
 use goose_io::StreamingParquetWriter;
-use goose_ir::variant::parse_json;
+use goose_io::spill::DiskSpillRuntime;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::variant::parse_json;
 use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
 use goose_vector::Vector;
@@ -829,7 +829,9 @@ fn grouped_extrema_rank_under_a_small_pool_without_spill() {
             ),
             ("MIN", "ASC", vec![(0, None), (2, Some(2)), (3, Some(3))]),
         ] {
-            let sql = format!("SELECT {agg}(v) AS m, id FROM {src} GROUP BY id ORDER BY m {dir} NULLS LAST LIMIT 3");
+            let sql = format!(
+                "SELECT {agg}(v) AS m, id FROM {src} GROUP BY id ORDER BY m {dir} NULLS LAST LIMIT 3"
+            );
             let (batches, profile) = run_sql_with_profile(&ctx, &sql).unwrap();
             assert_eq!(profile.spill_files, 0);
             let root = profile.root.unwrap();
@@ -899,7 +901,9 @@ fn complete_group_ranking_merges_late_contributions_and_breaks_ties() {
             ("COUNT(v)", "b", 2),
             ("SUM(v)", "b", 11),
         ] {
-            let sql = format!("SELECT {aggregate} AS score, k FROM (VALUES ('a', 2), ('z', 4), ('b', 1), ('a', NULL), ('b', 10)) AS t(k,v) GROUP BY k ORDER BY score DESC, k ASC LIMIT 1");
+            let sql = format!(
+                "SELECT {aggregate} AS score, k FROM (VALUES ('a', 2), ('z', 4), ('b', 1), ('a', NULL), ('b', 10)) AS t(k,v) GROUP BY k ORDER BY score DESC, k ASC LIMIT 1"
+            );
             let (batches, profile) = run_sql_with_profile(&ctx, &sql).unwrap();
             assert!(
                 format!("{profile:?}").contains("GroupedTopKExec (complete groups"),

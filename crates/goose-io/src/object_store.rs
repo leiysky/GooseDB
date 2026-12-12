@@ -18,10 +18,10 @@ use std::io::BufReader;
 use std::io::Read;
 use std::io::{self};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
@@ -619,11 +619,11 @@ pub(crate) fn prepare_coalesced_requests(
             requests.push((span_idx, stripe_idx, s_start, s_len));
         }
     }
-    if let Some(m) = metrics {
-        if striped_total > 0 {
-            m.striped_subrequests
-                .fetch_add(striped_total, Ordering::Relaxed);
-        }
+    if let Some(m) = metrics
+        && striped_total > 0
+    {
+        m.striped_subrequests
+            .fetch_add(striped_total, Ordering::Relaxed);
     }
     Ok(Some(CoalescedPlan { spans, requests }))
 }

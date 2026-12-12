@@ -88,9 +88,10 @@ fn a_stalled_mux_stream_leaves_other_jobs_and_control_requests_runnable() {
     until(|| fast.finish().unwrap());
     let rows = inbox.drain_exchange_wire_chunks(42, 19).unwrap();
     assert_eq!(rows.len(), 4);
-    assert!(rows
-        .iter()
-        .all(|(b, v)| *b == 0 && v == frame.bytes.as_ref()));
+    assert!(
+        rows.iter()
+            .all(|(b, v)| *b == 0 && v == frame.bytes.as_ref())
+    );
     assert!(blocked.outstanding().unwrap());
     assert!(matches!(
         send_rpc_typed(&addr, &WireMessage::ping()).unwrap(),
@@ -232,20 +233,22 @@ fn run_delayed(worker: &WorkerNode, addr: &str, mux: bool, frames: usize) {
             }
             seen
         });
-        let monitor = scope.spawn(|| loop {
-            inbox.open(2000);
-            assert!(matches!(
-                send_rpc_typed(addr, &WireMessage::ping()).unwrap(),
-                WireMessage::Pong { .. }
-            ));
-            assert!(matches!(
-                send_rpc_typed(addr, &WireMessage::CancelJob { job_id: 2000 }).unwrap(),
-                WireMessage::Ack
-            ));
-            if stopped.load(Ordering::Acquire) {
-                break;
+        let monitor = scope.spawn(|| {
+            loop {
+                inbox.open(2000);
+                assert!(matches!(
+                    send_rpc_typed(addr, &WireMessage::ping()).unwrap(),
+                    WireMessage::Pong { .. }
+                ));
+                assert!(matches!(
+                    send_rpc_typed(addr, &WireMessage::CancelJob { job_id: 2000 }).unwrap(),
+                    WireMessage::Ack
+                ));
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(Duration::from_millis(5));
         });
         if mux {
             let writer = MuxStream::open(addr, key(job), 1, 4 << 20).unwrap();

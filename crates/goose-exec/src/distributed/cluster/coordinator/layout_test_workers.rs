@@ -18,8 +18,8 @@ use goose_vector::Vector;
 
 use super::super::stage_layout::Layouts;
 use super::*;
-use crate::planner::properties::Distribution;
 use crate::planner::PhysicalPlan as P;
+use crate::planner::properties::Distribution;
 pub(super) type Row = Vec<ScalarValue>;
 
 pub(super) fn rows(batches: &[RowVector]) -> Vec<Row> {

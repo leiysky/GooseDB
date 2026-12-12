@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::properties::column_slot;
 use goose_ir::BinaryOp;
+use goose_ir::properties::column_slot;
 
 use super::cardinality;
 use super::filter_lineage;
@@ -128,11 +128,11 @@ impl WitnessSpec {
         // Every emitted group contains a row. With a required value, both
         // MIN and MAX are consequently required (the scalar aggregate admits
         // empty input, so its general state fields are conservatively nullable).
-        if !schema.field(self.right_value).nullable {
-            if let PhysicalPlan::HashAgg { schema, .. } = &mut partial {
-                for state in &mut schema.fields[1..] {
-                    state.nullable = false;
-                }
+        if !schema.field(self.right_value).nullable
+            && let PhysicalPlan::HashAgg { schema, .. } = &mut partial
+        {
+            for state in &mut schema.fields[1..] {
+                state.nullable = false;
             }
         }
         let key = col_ref(partial.schema().field(0));
@@ -284,10 +284,10 @@ pub(super) fn prepare_grouped_probe(
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     groups: f64,
 ) {
-    if let Some(selected) = membership(plan, catalog, groups) {
-        if let PhysicalPlan::HashJoin { build_side, .. } = plan {
-            *build_side = BuildSide::Left(selected);
-        }
+    if let Some(selected) = membership(plan, catalog, groups)
+        && let PhysicalPlan::HashJoin { build_side, .. } = plan
+    {
+        *build_side = BuildSide::Left(selected);
     }
 }
 
@@ -389,12 +389,12 @@ mod tests {
     use goose_ir::ScalarValue;
 
     use super::*;
-    use crate::distributed::protocol::decode_physical_plan;
-    use crate::distributed::protocol::encode_physical_plan;
-    use crate::distributed::protocol::BufReader;
-    use crate::distributed::protocol::BufWriter;
     use crate::Coordinator;
     use crate::ExecutionConfig;
+    use crate::distributed::protocol::BufReader;
+    use crate::distributed::protocol::BufWriter;
+    use crate::distributed::protocol::decode_physical_plan;
+    use crate::distributed::protocol::encode_physical_plan;
 
     #[test]
     fn witness_extrema_merge_across_shards_and_preserve_duplicate_candidates() {

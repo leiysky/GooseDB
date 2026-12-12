@@ -16,12 +16,12 @@ use std::collections::HashSet;
 
 use goose_ir::SinkFormat;
 
+use crate::SqlError;
 use crate::syntax::ddl::OptionAtom;
 use crate::syntax::ddl::OptionValue;
 use crate::syntax::sample::SampleArgument;
 use crate::syntax::sample::SampleCall;
 use crate::syntax::sample::SampleProcedure;
-use crate::SqlError;
 #[derive(Debug, Clone)]
 pub struct SampleLoadSpec {
     pub dataset: String,
@@ -68,8 +68,10 @@ impl SampleCall {
                     );
                 };
                 if arg.name.is_some() {
-                    exn::bail!(SqlError::invalid_sql("Expected a positional dataset name")
-                        .with_span(arg.span));
+                    exn::bail!(
+                        SqlError::invalid_sql("Expected a positional dataset name")
+                            .with_span(arg.span)
+                    );
                 }
                 (
                     scan_component(name, "dataset").map_err(|e| {
@@ -143,14 +145,14 @@ fn number_value<'a>(value: &'a OptionValue, key: &str) -> exn::Result<&'a str, S
     )))
 }
 fn bool_value(value: &OptionValue, key: &str) -> exn::Result<bool, SqlError> {
-    if let OptionValue::Scalar(OptionAtom::Identifier(id)) = value {
-        if id.quote_style.is_none() {
-            if id.value.eq_ignore_ascii_case("true") {
-                return Ok(true);
-            }
-            if id.value.eq_ignore_ascii_case("false") {
-                return Ok(false);
-            }
+    if let OptionValue::Scalar(OptionAtom::Identifier(id)) = value
+        && id.quote_style.is_none()
+    {
+        if id.value.eq_ignore_ascii_case("true") {
+            return Ok(true);
+        }
+        if id.value.eq_ignore_ascii_case("false") {
+            return Ok(false);
         }
     }
     exn::bail!(SqlError::invalid_sql(format!(

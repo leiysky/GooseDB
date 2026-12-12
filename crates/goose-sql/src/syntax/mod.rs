@@ -22,6 +22,8 @@ pub(crate) mod exploratory;
 pub(crate) mod parser;
 pub(crate) mod sample;
 
+use nom::IResult;
+use nom::Parser;
 use nom::branch::alt;
 use nom::bytes::complete::tag;
 use nom::bytes::complete::take_while;
@@ -32,8 +34,6 @@ use nom::combinator::opt;
 use nom::combinator::recognize;
 use nom::sequence::pair;
 use nom::sequence::preceded;
-use nom::IResult;
-use nom::Parser;
 
 use crate::SqlError;
 

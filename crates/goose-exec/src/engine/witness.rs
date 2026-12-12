@@ -275,10 +275,10 @@ impl CandidateIndex {
             );
         if !clustered {
             for row in rows {
-                if let Some(group) = integer(keys, row).and_then(|k| groups.get(&k)) {
-                    if let Some(value) = integer(values, row) {
-                        group.observe(value, value);
-                    }
+                if let Some(group) = integer(keys, row).and_then(|k| groups.get(&k))
+                    && let Some(value) = integer(values, row)
+                {
+                    group.observe(value, value);
                 }
             }
             return;
@@ -373,11 +373,7 @@ impl CandidateIndex {
             let v0 = integer(vals0, row);
             let cond = cond_mask.is_none_or(|m| m.is_selected(row));
             let v1 = if cond {
-                if same_val {
-                    v0
-                } else {
-                    integer(vals1, row)
-                }
+                if same_val { v0 } else { integer(vals1, row) }
             } else {
                 None
             };

@@ -21,8 +21,8 @@ use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Schema;
 
-use super::bare_column_index;
 use super::GroupingRequest;
+use super::bare_column_index;
 use crate::engine::pipeline::UnionSemiFilterSpec;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;

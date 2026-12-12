@@ -24,20 +24,16 @@ use std::io::Seek;
 use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use clap::Parser;
 use clap::Subcommand;
 use clap::ValueEnum;
 use fastant::Instant;
-use goose_io::arrow_ipc::record_batch_to_row_vector;
-use goose_io::arrow_ipc::schema_from_arrow;
-use goose_io::credentials::StorageCredentials;
-use goose_io::is_remote_uri;
 use goose_io::BoxFuture;
 use goose_io::ByteRange;
 use goose_io::CacheHint;
@@ -55,6 +51,10 @@ use goose_io::ObjectStoreMetrics;
 use goose_io::ObjectStoreScanOptions;
 use goose_io::OpenDalObjectStore;
 use goose_io::ParquetTableSource;
+use goose_io::arrow_ipc::record_batch_to_row_vector;
+use goose_io::arrow_ipc::schema_from_arrow;
+use goose_io::credentials::StorageCredentials;
+use goose_io::is_remote_uri;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
@@ -63,8 +63,8 @@ use goose_vector::RowVector;
 use goose_vector::ScanPlanStats;
 use goose_vector::TableSource;
 use goose_vector::Vector;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Compression;
 use parquet::basic::Encoding;
 use parquet::basic::ZstdLevel;
@@ -1715,10 +1715,10 @@ fn remote_bucket_prefix(uri: &str) -> Option<String> {
 fn storage_credentials_from_env(locations: &[&str]) -> EvalResult<StorageCredentials> {
     let mut prefixes = BTreeSet::new();
     for loc in locations {
-        if is_remote_uri(loc) {
-            if let Some(prefix) = remote_bucket_prefix(loc) {
-                prefixes.insert(prefix);
-            }
+        if is_remote_uri(loc)
+            && let Some(prefix) = remote_bucket_prefix(loc)
+        {
+            prefixes.insert(prefix);
         }
     }
     if prefixes.is_empty() {
@@ -2448,11 +2448,7 @@ fn cmd_format_bench(
                             .ok_or_else(|| format!("Lookup column '{name}' not found in '{tname}'"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                if parsed.is_empty() {
-                    vec![0]
-                } else {
-                    parsed
-                }
+                if parsed.is_empty() { vec![0] } else { parsed }
             }
             None => vec![0],
         };

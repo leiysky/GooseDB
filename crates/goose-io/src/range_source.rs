@@ -18,14 +18,14 @@ use std::any::Any;
 use std::sync::Arc;
 
 use exn::Result;
-use goose_function::temporal::date_add;
 use goose_function::temporal::MICROS_PER_DAY;
-use goose_ir::types::TemporalUnit;
+use goose_function::temporal::date_add;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::types::TemporalUnit;
 use goose_vector::CustomMorsel;
 use goose_vector::IoMorsel;
 use goose_vector::RowVector;
@@ -35,9 +35,9 @@ use goose_vector::Vector;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::stage_scan::encode_io_stage_scan;
-use crate::stage_scan::IoStageScanPayload;
 use crate::IoError;
+use crate::stage_scan::IoStageScanPayload;
+use crate::stage_scan::encode_io_stage_scan;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct RangeStageScan {

@@ -15,10 +15,10 @@
 use std::hash::Hash;
 use std::sync::Arc;
 
-use goose_ir::hash::TableSet;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
+use goose_ir::hash::TableSet;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
@@ -80,12 +80,16 @@ pub(super) fn short_prefix_in_filter(
     else {
         return None;
     };
-    let [Expr::Column {
-        id,
-        name,
-        qualifier,
-        data_type: DataType::Utf8,
-    }, start, length] = args.as_slice()
+    let [
+        Expr::Column {
+            id,
+            name,
+            qualifier,
+            data_type: DataType::Utf8,
+        },
+        start,
+        length,
+    ] = args.as_slice()
     else {
         return None;
     };
@@ -447,14 +451,11 @@ pub(crate) fn eval_on_rows(
                         name,
                         ..
                     } = e
-                    {
-                        if let Some(i) =
+                        && let Some(i) =
                             batch.schema.resolve_column(*id, qualifier.as_deref(), name)
-                        {
-                            if !columns.contains(&i) {
-                                columns.push(i);
-                            }
-                        }
+                        && !columns.contains(&i)
+                    {
+                        columns.push(i);
                     }
                     false
                 });
@@ -561,10 +562,11 @@ pub(super) fn case(
         }
         assign(then, &matched)?;
         remaining = rest.freeze();
-        if let Some(v) = &mut base {
-            if !matched.is_empty() && !base_rest.is_empty() {
-                *v = Arc::new(v.take(&base_rest));
-            }
+        if let Some(v) = &mut base
+            && !matched.is_empty()
+            && !base_rest.is_empty()
+        {
+            *v = Arc::new(v.take(&base_rest));
         }
     }
     if let Some(value) = otherwise {
@@ -594,11 +596,11 @@ pub(super) fn case(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
-    use goose_ir::lit;
     use goose_ir::BinaryOp;
     use goose_ir::Field;
     use goose_ir::Schema;
+    use goose_ir::col;
+    use goose_ir::lit;
     use goose_vector::SelectivityVector;
 
     use super::*;

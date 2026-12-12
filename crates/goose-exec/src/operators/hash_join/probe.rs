@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use fastant::Instant;
 use goose_ir::Expr;
@@ -26,17 +26,17 @@ use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use super::assemble::assemble_join_batch;
+use super::DirectIntKey;
+use super::EMPTY_BUCKET;
+use super::HashJoinTable;
+use super::JoinProbeScratch;
+use super::NULL_ROW_SENTINEL;
+use super::ProbeSpec;
 use super::assemble::AssembleSpec;
+use super::assemble::assemble_join_batch;
 use super::hash_u64;
 use super::lookup::Lookup;
 use super::lookup::Probe;
-use super::DirectIntKey;
-use super::HashJoinTable;
-use super::JoinProbeScratch;
-use super::ProbeSpec;
-use super::EMPTY_BUCKET;
-use super::NULL_ROW_SENTINEL;
 use crate::error::ExecError;
 use crate::expr_eval::eval_expr;
 use crate::expr_eval::eval_filter;
@@ -1099,17 +1099,17 @@ impl HashJoinTable {
                 }
                 cand_p.push(p_row as u32);
                 cand_b.push(br);
-                if cand_p.len() >= chunk_limit {
-                    if let Err(e) = eval_candidates(
+                if cand_p.len() >= chunk_limit
+                    && let Err(e) = eval_candidates(
                         &mut cand_p,
                         &mut cand_b,
                         &mut matched_probe,
                         &mut scratch.out_probe_indices,
                         &mut scratch.out_build_indices,
-                    ) {
-                        visit_err = Some(e);
-                        return false;
-                    }
+                    )
+                {
+                    visit_err = Some(e);
+                    return false;
                 }
                 true
             });
@@ -1273,18 +1273,17 @@ impl HashJoinTable {
         );
         if let (Some((build, buckets, links)), Some((values, valid))) =
             (index.hashed_u64_info(), probe.hashed_u64_slices())
+            && buckets.len() >= PACKED_BLOCK_MIN_BUCKETS
         {
-            if buckets.len() >= PACKED_BLOCK_MIN_BUCKETS {
-                let packed = PackedRows {
-                    build,
-                    buckets,
-                    links,
-                    probe: values,
-                    valid,
-                };
-                mark_packed_u64_batched::<PACKED_BLOCK_SIZE>(&packed, num_rows, sel, keep);
-                return;
-            }
+            let packed = PackedRows {
+                build,
+                buckets,
+                links,
+                probe: values,
+                valid,
+            };
+            mark_packed_u64_batched::<PACKED_BLOCK_SIZE>(&packed, num_rows, sel, keep);
+            return;
         }
         if let Some(sel) = sel {
             for row in sel.iter_selected() {
@@ -1400,12 +1399,12 @@ fn mark_packed_u64_block<const BLOCK: usize>(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::JoinType;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
+    use goose_ir::col;
     use goose_vector::AlignedBuffer;
     use goose_vector::FlatVector;
     use goose_vector::MutableBitmap;

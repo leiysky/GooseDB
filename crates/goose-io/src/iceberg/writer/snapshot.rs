@@ -19,21 +19,21 @@ use std::path::PathBuf;
 
 use goose_ir::ScalarValue;
 
-use super::prepare::PreparedCommitState;
-use super::prepare::SnapshotTotals;
-use super::stats::is_nan_scalar;
-use super::stats::ParquetFooterStats;
 use super::IcebergCommitMode;
 use super::IcebergCommitResult;
+use super::prepare::PreparedCommitState;
+use super::prepare::SnapshotTotals;
+use super::stats::ParquetFooterStats;
+use super::stats::is_nan_scalar;
 use crate::child_uri;
 use crate::error::IoError;
-use crate::iceberg::manifest::encode_iceberg_bound;
-use crate::iceberg::manifest::write_manifest_file_to_bytes;
-use crate::iceberg::manifest::write_manifest_list_to_bytes;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::PartitionFieldSummary;
+use crate::iceberg::manifest::encode_iceberg_bound;
+use crate::iceberg::manifest::write_manifest_file_to_bytes;
+use crate::iceberg::manifest::write_manifest_list_to_bytes;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;

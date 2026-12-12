@@ -16,7 +16,6 @@ pub(super) mod function;
 mod interval;
 mod resolve;
 
-use goose_ir::parse_date32;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -24,10 +23,11 @@ use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::UnaryOp;
 use goose_ir::UntypedExpr;
+use goose_ir::parse_date32;
 use stacksafe::stacksafe;
 
-use super::scope::BindScope;
 use super::SqlBinder;
+use super::scope::BindScope;
 use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::BinaryOperator;
@@ -693,12 +693,11 @@ fn maybe_negate(expr: UntypedExpr, negated: bool) -> UntypedExpr {
 }
 
 fn fold_unary_minus(raw_expr: &SqlExpr, bound: UntypedExpr) -> exn::Result<UntypedExpr, SqlError> {
-    if let ExprKind::Value(v) = &raw_expr.kind {
-        if let Value::Number(s) = &v.value {
-            if s == "9223372036854775808" {
-                return Ok(UntypedExpr::Literal(ScalarValue::Int64(i64::MIN)));
-            }
-        }
+    if let ExprKind::Value(v) = &raw_expr.kind
+        && let Value::Number(s) = &v.value
+        && s == "9223372036854775808"
+    {
+        return Ok(UntypedExpr::Literal(ScalarValue::Int64(i64::MIN)));
     }
     // Fold unary minus directly onto positive numeric literals.
     match bound {
@@ -876,7 +875,7 @@ pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlErr
                     "FLOAT precision must be between 1 and 53 bits, got {p}"
                 ))
                 .with_span(dt.span)
-                .into())
+                .into());
             }
         },
         "REAL" | "FLOAT4" | "FLOAT32" => D::Float32,

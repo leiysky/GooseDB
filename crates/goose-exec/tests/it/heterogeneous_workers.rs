@@ -25,16 +25,16 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 
-use crate::common::make_batch;
 use crate::common::TestDir;
+use crate::common::make_batch;
 
 #[test]
 fn heterogeneous_parquet_workers_enumerate_identical_splits() {
+    use goose_exec::PhysicalPlan;
+    use goose_exec::distributed::Coordinator;
     use goose_exec::distributed::protocol::EncodedStageScan;
     use goose_exec::distributed::protocol::WireMessage;
     use goose_exec::distributed::transport::send_rpc;
-    use goose_exec::distributed::Coordinator;
-    use goose_exec::PhysicalPlan;
 
     let dir = TestDir::new("split_policy");
     let path = dir.path().join("wide.parquet");

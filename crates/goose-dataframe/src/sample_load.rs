@@ -14,8 +14,8 @@
 
 //! Shared preflight and input planning for built-in sample imports.
 
-use goose_io::sample::SampleDataset;
 use goose_io::sample::DEFAULT_SAMPLE_SEED;
+use goose_io::sample::SampleDataset;
 use goose_ir::ErrorCode;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
@@ -27,10 +27,10 @@ use goose_sql::SampleLoadSpec;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlStatement;
 
-use super::runtime::context_rows;
-use super::runtime::safe_child;
 use super::SessionContext;
 use super::SqlOutput;
+use super::runtime::context_rows;
+use super::runtime::safe_child;
 use crate::DataFrameError;
 
 pub struct SampleLoadTable {
@@ -112,12 +112,12 @@ impl SessionContext {
                 "Sample destination location cannot be empty"
             ));
         }
-        if let Some(catalog) = spec.catalog.as_deref() {
-            if self.runtime.mounts().resolve(catalog).is_none() {
-                exn::bail!(DataFrameError::invalid_sql(format!(
-                    "Sample catalog '{catalog}' is not attached"
-                )));
-            }
+        if let Some(catalog) = spec.catalog.as_deref()
+            && self.runtime.mounts().resolve(catalog).is_none()
+        {
+            exn::bail!(DataFrameError::invalid_sql(format!(
+                "Sample catalog '{catalog}' is not attached"
+            )));
         }
         let catalog = spec.catalog.as_deref().or_else(|| {
             spec.schema.as_ref()?;
@@ -519,9 +519,10 @@ mod tests {
             total += scoped.len();
         }
         assert_eq!(all.len(), total);
-        assert!(ctx
-            .execute_etl_sql("SHOW TABLES FROM sample.missing")
-            .is_err());
+        assert!(
+            ctx.execute_etl_sql("SHOW TABLES FROM sample.missing")
+                .is_err()
+        );
         assert_eq!(
             rows_for(&mut ctx, "SELECT COUNT(*) FROM SAMPLE.TPCH.LINEITEM")[0][0],
             ScalarValue::Int64(60_000)
@@ -559,9 +560,10 @@ mod tests {
         assert!(rows_for(&mut ctx, "CALL tpch(6)")[0][0].is_null());
         ctx.edit_workspace(r#"unmount tiny; mount sample sample "sample://market""#)
             .unwrap();
-        assert!(ctx
-            .execute_etl_sql("SELECT * FROM sample.tpch.lineitem")
-            .is_err());
+        assert!(
+            ctx.execute_etl_sql("SELECT * FROM sample.tpch.lineitem")
+                .is_err()
+        );
         assert!(ctx.execute_etl_sql("CALL tpch(6)").is_err());
         assert!(!rows_for(&mut ctx, "SELECT * FROM sample.trades LIMIT 1").is_empty());
         ctx.edit_workspace("unmount sample").unwrap();
@@ -682,12 +684,14 @@ mod tests {
         ] {
             assert_eq!(rows_for(&mut ctx, sql)[0][0], ScalarValue::Int64(expected));
         }
-        assert!(ctx
-            .execute_etl_sql("SELECT * FROM tpch('region', sf => 1001)")
-            .is_err());
-        assert!(ctx
-            .execute_etl_sql("CALL dbgen(0, location = '/tmp/sample-write-denied')")
-            .is_err());
+        assert!(
+            ctx.execute_etl_sql("SELECT * FROM tpch('region', sf => 1001)")
+                .is_err()
+        );
+        assert!(
+            ctx.execute_etl_sql("CALL dbgen(0, location = '/tmp/sample-write-denied')")
+                .is_err()
+        );
         assert!(ctx.catalog().is_empty());
     }
 
@@ -755,11 +759,12 @@ mod tests {
             container.display()
         ))
         .unwrap();
-        assert!(ctx
-            .execute_etl_sql("CALL dbgen(0, table = 'region', schema = alternate)")
-            .unwrap_err()
-            .message
-            .contains("no writable default location"));
+        assert!(
+            ctx.execute_etl_sql("CALL dbgen(0, table = 'region', schema = alternate)")
+                .unwrap_err()
+                .message
+                .contains("no writable default location")
+        );
         assert!(!container.exists());
 
         ctx.edit_workspace(&format!(
@@ -781,11 +786,12 @@ mod tests {
         let file = root.join("sample.parquet");
         let start = "CALL dbgen(0, tables = ('region', 'nation')";
         let sql = format!("{start}, location = '{}')", file.display());
-        assert!(ctx
-            .execute_etl_sql(&sql)
-            .unwrap_err()
-            .message
-            .contains("single file"));
+        assert!(
+            ctx.execute_etl_sql(&sql)
+                .unwrap_err()
+                .message
+                .contains("single file")
+        );
         assert!(!file.exists());
 
         let load = format!("{start}, location = '{}'", root.display());

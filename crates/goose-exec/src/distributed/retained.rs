@@ -14,10 +14,10 @@
 
 //! Immutable, replayable producer frames. Dropping a job releases its memory and spill handles.
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
@@ -576,7 +576,7 @@ impl RetainedFrames {
                     });
                 }
                 Err(e) if *users == 0 || peak > self.pool.limit_bytes() => {
-                    return Err(DistributedError::from_exec_value(&e))
+                    return Err(DistributedError::from_exec_value(&e));
                 }
                 Err(_) => {
                     self.replays
@@ -804,23 +804,20 @@ impl RetainedFrames {
             let mut expected_lens = vec![*first_len];
             let mut total_bytes = *first_len;
             while end < frames.len() {
-                if let Some(next_frame) = frames[end].as_ref() {
-                    if let Frame::Spilled {
+                if let Some(next_frame) = frames[end].as_ref()
+                    && let Frame::Spilled {
                         reader: next_reader,
                         chunk_idx: next_idx,
                         len: next_len,
                     } = next_frame.as_ref()
-                    {
-                        if Arc::ptr_eq(first_reader, next_reader)
-                            && total_bytes.saturating_add(*next_len) <= 2 * 1024 * 1024
-                        {
-                            indices.push(*next_idx);
-                            expected_lens.push(*next_len);
-                            total_bytes = total_bytes.saturating_add(*next_len);
-                            end += 1;
-                            continue;
-                        }
-                    }
+                    && Arc::ptr_eq(first_reader, next_reader)
+                    && total_bytes.saturating_add(*next_len) <= 2 * 1024 * 1024
+                {
+                    indices.push(*next_idx);
+                    expected_lens.push(*next_len);
+                    total_bytes = total_bytes.saturating_add(*next_len);
+                    end += 1;
+                    continue;
                 }
                 break;
             }
@@ -958,9 +955,11 @@ mod tests {
         .unwrap();
         let cancelled = AtomicBool::new(false);
         let seq = AtomicU64::new(0);
-        assert!(store
-            .try_write_local(1, 17, 2, &seq, &batch, &cancelled)
-            .unwrap());
+        assert!(
+            store
+                .try_write_local(1, 17, 2, &seq, &batch, &cancelled)
+                .unwrap()
+        );
         let key = (17, 2, 0);
         let local = store.local_batch(1, key).unwrap();
         assert!(Arc::ptr_eq(&local.columns[0], &batch.columns[0]));
@@ -977,9 +976,11 @@ mod tests {
         drop((first, second));
         assert_eq!(pool.reserved_bytes(), 0);
         let tight = RetainedFrames::new(MemoryPool::new(1));
-        assert!(!tight
-            .try_write_local(1, 18, 2, &seq, &batch, &cancelled)
-            .unwrap());
+        assert!(
+            !tight
+                .try_write_local(1, 18, 2, &seq, &batch, &cancelled)
+                .unwrap()
+        );
         assert_eq!(seq.load(Ordering::Relaxed), 1);
     }
 
@@ -1003,9 +1004,11 @@ mod tests {
         assert!(shard.approx_memory_bytes() >= 256 << 10);
         let cancelled = AtomicBool::new(false);
         let seq = AtomicU64::new(0);
-        assert!(store
-            .try_write_local(1, 17, 2, &seq, &shard, &cancelled)
-            .unwrap());
+        assert!(
+            store
+                .try_write_local(1, 17, 2, &seq, &shard, &cancelled)
+                .unwrap()
+        );
         let local = store.local_batch(1, (17, 2, 0)).unwrap();
         assert!(local.approx_memory_bytes() < 4096);
         assert_eq!(local.get_row(0), parent.get_row(17));
@@ -1032,9 +1035,11 @@ mod tests {
         assert_eq!(pool.reserved_bytes(), 65);
         frames.clear(2);
         assert!(inbox.push_wire(1, 1, 0, vec![1; 32], 100).unwrap());
-        assert!(frames
-            .write(2, (1, 0, 0), Arc::new(vec![7; 65]), None, &cancelled)
-            .is_err());
+        assert!(
+            frames
+                .write(2, (1, 0, 0), Arc::new(vec![7; 65]), None, &cancelled)
+                .is_err()
+        );
         inbox.clear(1).unwrap();
         assert_eq!(pool.reserved_bytes(), 0);
     }
@@ -1186,11 +1191,12 @@ mod tests {
         assert_eq!(pool.reserved_bytes(), 1);
         assert_eq!(spill.files_created(), 1);
         assert!(spill.bytes_spilled() > 0);
-        assert!(!std::fs::read_dir(disk.disk.query_dir()).unwrap().any(|f| f
-            .unwrap()
-            .path()
-            .extension()
-            .is_some_and(|ext| ext == "gsf")));
+        assert!(!std::fs::read_dir(disk.disk.query_dir()).unwrap().any(|f| {
+            f.unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "gsf")
+        }));
         inbox.clear(1).unwrap();
         retained.clear(1);
         assert_eq!(pool.reserved_bytes(), 0);
@@ -1207,20 +1213,24 @@ mod tests {
         store
             .write(1, key, Arc::new(vec![2, 4, 6]), None, &cancelled)
             .unwrap();
-        assert!(store
-            .write(1, key, Arc::new(vec![9]), None, &cancelled)
-            .is_err());
-        assert_eq!(
-            store.read(1, key).unwrap().as_deref(),
-            Some([2, 4, 6].as_slice())
+        assert!(
+            store
+                .write(1, key, Arc::new(vec![9]), None, &cancelled)
+                .is_err()
         );
         assert_eq!(
             store.read(1, key).unwrap().as_deref(),
             Some([2, 4, 6].as_slice())
         );
-        assert!(store
-            .write(1, (4, 0, 1), Arc::new(vec![0; 8]), None, &cancelled)
-            .is_err());
+        assert_eq!(
+            store.read(1, key).unwrap().as_deref(),
+            Some([2, 4, 6].as_slice())
+        );
+        assert!(
+            store
+                .write(1, (4, 0, 1), Arc::new(vec![0; 8]), None, &cancelled)
+                .is_err()
+        );
         assert!(store.read(2, key).unwrap().is_none());
         store.clear(1);
         assert_eq!(store.pool.reserved_bytes(), 0);
@@ -1336,10 +1346,12 @@ mod tests {
         assert_eq!(spill.files_created(), CONSUMERS as u64);
         for (shard, state) in writer.shards.iter().enumerate() {
             let state = state.lock();
-            assert!(state
-                .staged
-                .iter()
-                .all(|((_, bucket, _), _, _)| { usize::from(*bucket) == shard }));
+            assert!(
+                state
+                    .staged
+                    .iter()
+                    .all(|((_, bucket, _), _, _)| { usize::from(*bucket) == shard })
+            );
             assert_eq!(state.staged.len(), 4);
         }
         writer.seal().unwrap();

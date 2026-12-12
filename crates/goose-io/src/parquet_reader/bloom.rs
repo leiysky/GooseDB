@@ -18,17 +18,17 @@ use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use parquet::DecodeResult;
 use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
 use parquet::bloom_filter::SbbfPushDecoder;
-use parquet::DecodeResult;
 
 use super::CachedParquetFile;
+use crate::IoError;
 use crate::object_store::ByteRange;
 use crate::object_store::CoalesceOptions;
 use crate::object_store::ObjectStore;
 use crate::parquet_decoder::EarlyPredicate;
-use crate::IoError;
 
 /// Largest Bloom filter region read for one column chunk. The footer's offset
 /// and length are untrusted, so a larger region is treated as absent rather

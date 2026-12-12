@@ -92,9 +92,11 @@ fn revisions_are_pinned_per_table_and_recover_after_later_commits() {
             .unwrap(),
         rev
     );
-    assert!(catalog
-        .commit(&orders, &base, &third, "losing-commit")
-        .is_err());
+    assert!(
+        catalog
+            .commit(&orders, &base, &third, "losing-commit")
+            .is_err()
+    );
     assert_eq!(
         catalog
             .commit(&orders, &latest, &second, "first-order-commit")

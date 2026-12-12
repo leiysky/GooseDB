@@ -14,10 +14,10 @@
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use goose_vector::RowVector;
 use parking_lot::Mutex;
@@ -206,12 +206,14 @@ mod replay_tests {
         {
             let mut cursor = stream.inner.cursor.lock();
             cursor.in_flight = 1;
-            assert!(stream
-                .inner
-                .source
-                .claim(&mut cursor, &pool, 7, 0)
-                .unwrap()
-                .is_none());
+            assert!(
+                stream
+                    .inner
+                    .source
+                    .claim(&mut cursor, &pool, 7, 0)
+                    .unwrap()
+                    .is_none()
+            );
             assert_eq!(cursor.chunks.peek().unwrap().1, 0);
             cursor.in_flight = 0;
         }

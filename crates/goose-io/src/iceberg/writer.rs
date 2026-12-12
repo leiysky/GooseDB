@@ -40,22 +40,22 @@ use std::path::PathBuf;
 
 use goose_ir::ScalarValue;
 
+pub(crate) use self::publish::CommitArtifacts;
 pub(crate) use self::publish::current_timestamp_ms;
 pub(crate) use self::publish::load_existing_metadata_version;
 pub(crate) use self::publish::move_file;
 pub(crate) use self::publish::write_metadata_and_hint;
 pub(crate) use self::publish::write_remote_metadata_and_hint;
-pub(crate) use self::publish::CommitArtifacts;
 pub(crate) use self::schema::iceberg_schema_for_write;
 pub use self::schema::resolve_existing_iceberg_write_format;
 pub(crate) use self::schema::resolve_iceberg_write_field_ids_location;
 pub(crate) use self::schema::resolve_iceberg_write_layout_location;
 pub(crate) use self::snapshot::compute_partition_summaries;
+pub use self::stats::ParquetFooterStats;
 pub(crate) use self::stats::compute_data_file_stats;
 pub(crate) use self::stats::compute_parquet_footer_stats_from_bytes;
 pub(crate) use self::stats::goose_file_stats;
 pub(crate) use self::stats::validate_precomputed_footer_stats;
-pub use self::stats::ParquetFooterStats;
 
 /// Default Apache Iceberg table format version produced by Goose sinks.
 pub const DEFAULT_ICEBERG_FORMAT_VERSION: u8 = 3;

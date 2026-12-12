@@ -45,12 +45,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use catalog::CatalogChain;
-use catalog::CatalogView;
 #[cfg(test)]
 use catalog::CATALOG_CODEC_LZ4;
 #[cfg(test)]
 use catalog::CATALOG_CODEC_NONE;
+use catalog::CatalogChain;
+use catalog::CatalogView;
 use exn::Result;
 #[cfg(test)]
 use goose_ir::ErrorCode;
@@ -68,37 +68,29 @@ use paged::PageIndex;
 #[doc(hidden)]
 pub use reseal::reseal_checksums;
 use root::CatalogCache;
+#[cfg(test)]
+use root::FOOTER;
+#[cfg(test)]
+use root::HEADER;
 use root::LocationReader;
 use root::ParsedCatalog;
 use root::Root;
 #[cfg(test)]
 use root::RootDecode;
-#[cfg(test)]
-use root::FOOTER;
-#[cfg(test)]
-use root::HEADER;
-pub(crate) use scan::open_goose_morsel_cursor_with_driver;
-pub(crate) use scan::prefetch_goose_morsel;
-pub(crate) use scan::read_goose_morsel_streaming_with_driver;
 use scan::GooseScanCounters;
 pub use scan::GooseScanMetrics;
 pub(crate) use scan::GooseStageScan;
 pub use scan::GooseTableSource;
+pub(crate) use scan::open_goose_morsel_cursor_with_driver;
+pub(crate) use scan::prefetch_goose_morsel;
+pub(crate) use scan::read_goose_morsel_streaming_with_driver;
 #[cfg(test)]
 use stripe::BlockSpan;
 #[cfg(test)]
 use stripe::ColumnChunkMeta;
-use stripe::StripeWriter;
 #[cfg(test)]
 use stripe::READ_BATCH_ROWS;
-pub(crate) use write::commit_goose_local;
-pub(crate) use write::commit_goose_remote;
-pub use write::compact_goose_db;
-pub use write::compact_goose_db_if_needed;
-use write::create_empty_local_locked;
-use write::drop_table_local_locked;
-use write::publish_remote_drop;
-use write::write_table_local_locked;
+use stripe::StripeWriter;
 pub use write::GooseAutoCompactPolicy;
 pub use write::GooseColumnWriteOptions;
 pub use write::GooseCompactionReport;
@@ -109,16 +101,24 @@ pub use write::GooseStorageStats;
 pub use write::GooseTableWriter;
 pub use write::GooseWriteOptions;
 pub use write::GooseWriteSummary;
+pub(crate) use write::commit_goose_local;
+pub(crate) use write::commit_goose_remote;
+pub use write::compact_goose_db;
+pub use write::compact_goose_db_if_needed;
+use write::create_empty_local_locked;
+use write::drop_table_local_locked;
+use write::publish_remote_drop;
+use write::write_table_local_locked;
 
+use crate::IoError;
+use crate::OpenDalObjectStore;
 use crate::credentials::StorageCredentials;
 use crate::is_remote_uri;
 use crate::local_path_from_location;
 use crate::object_store::ObjectStore;
 use crate::prefetch::ObjectStoreScanOptions;
-use crate::sink::lock_sink_target;
 use crate::sink::SinkWriteMode;
-use crate::IoError;
-use crate::OpenDalObjectStore;
+use crate::sink::lock_sink_target;
 
 const MAGIC: &[u8; 8] = b"GOOSEDB1";
 pub(super) const VERSION: u16 = 1;

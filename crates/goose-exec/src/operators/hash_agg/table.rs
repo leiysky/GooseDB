@@ -19,12 +19,12 @@ mod stores;
 use std::sync::Arc;
 use std::sync::Weak;
 
-use goose_ir::types::canonical_f32_bits;
-use goose_ir::types::canonical_f64_bits;
-use goose_ir::variant::VariantRef;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::types::canonical_f32_bits;
+use goose_ir::types::canonical_f64_bits;
+use goose_ir::variant::VariantRef;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryView;
 use goose_vector::Bitmap;
@@ -186,11 +186,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     /// rehash of this table must derive both slot and tag from it.
     #[inline(always)]
     pub(super) fn slot_key(hash: u64) -> u64 {
-        if K::MIX_SLOTS {
-            slot_hash(hash)
-        } else {
-            hash
-        }
+        if K::MIX_SLOTS { slot_hash(hash) } else { hash }
     }
 
     // A group id always fits the current bucket mask at the table's load

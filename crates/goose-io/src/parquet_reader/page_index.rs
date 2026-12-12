@@ -30,19 +30,19 @@ use parquet::file::page_index::index_reader::decode_offset_index;
 use parquet::file::reader::ChunkReader;
 
 use super::CachedParquetFile;
+use crate::CacheHint;
 use crate::error::IoError;
-use crate::object_store::plan_coalesced_spans;
-use crate::object_store::reassemble_span_into_outputs;
-use crate::object_store::run_io;
-use crate::object_store::validate_range_batch;
 use crate::object_store::ByteRange;
 use crate::object_store::CoalesceOptions;
 use crate::object_store::JoinAllResults;
 use crate::object_store::ObjectStore;
+use crate::object_store::plan_coalesced_spans;
+use crate::object_store::reassemble_span_into_outputs;
+use crate::object_store::run_io;
+use crate::object_store::validate_range_batch;
 use crate::parquet_decoder::EarlyPredicate;
 use crate::pread::ColumnChunkSlice;
 use crate::runtime_filter::RuntimeFilterKind;
-use crate::CacheHint;
 
 #[derive(Debug, Default)]
 pub(crate) struct PageIndexCache {
@@ -512,7 +512,7 @@ fn candidate_ranges(
             continue;
         }
         let mut kept = Vec::new();
-        for (page, _) in pages.iter().zip(mask).filter(|(_, &keep)| keep) {
+        for (page, _) in pages.iter().zip(mask).filter(|&(_, &keep)| keep) {
             append_range(&mut kept, page.rows.clone());
         }
         ranges = intersect(&ranges, &kept);
@@ -958,14 +958,18 @@ mod tests {
         let bad_index =
             decode_column_index(&raw, parquet::basic::Type::FLOAT).expect("valid thrift struct");
         assert_eq!(bad_index.num_pages(), 2);
-        assert!(bad_index
-            .nan_counts()
-            .is_some_and(|nc| nc.len() as u64 != bad_index.num_pages()));
-        assert!(bad_index
-            .nan_counts()
-            .filter(|nc| nc.len() as u64 == bad_index.num_pages())
-            .and_then(|nc| nc.get(1).copied())
-            .filter(|&c| c >= 0)
-            .is_none());
+        assert!(
+            bad_index
+                .nan_counts()
+                .is_some_and(|nc| nc.len() as u64 != bad_index.num_pages())
+        );
+        assert!(
+            bad_index
+                .nan_counts()
+                .filter(|nc| nc.len() as u64 == bad_index.num_pages())
+                .and_then(|nc| nc.get(1).copied())
+                .filter(|&c| c >= 0)
+                .is_none()
+        );
     }
 }

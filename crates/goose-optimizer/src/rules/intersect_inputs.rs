@@ -13,14 +13,14 @@
 // limitations under the License.
 
 //! Shrink highly repetitive inputs before materializing an INTERSECT DISTINCT.
-use goose_ir::properties::is_substitutable_eq_type;
-use goose_ir::stats::cardinality::distinct_tuple_bound;
-use goose_ir::stats::cardinality::estimate_cardinality;
 use goose_ir::IrError;
 use goose_ir::LogicalPlan;
 use goose_ir::SetOp;
 use goose_ir::StatisticsProvider;
 use goose_ir::Transformed;
+use goose_ir::properties::is_substitutable_eq_type;
+use goose_ir::stats::cardinality::distinct_tuple_bound;
+use goose_ir::stats::cardinality::estimate_cardinality;
 
 use crate::OptimizerRule;
 
@@ -92,11 +92,11 @@ mod tests {
     use goose_ir::col;
 
     use super::*;
+    use crate::test_utils::MockStats;
     use crate::test_utils::count_nodes;
     use crate::test_utils::inner_join;
     use crate::test_utils::project;
     use crate::test_utils::scan;
-    use crate::test_utils::MockStats;
 
     #[test]
     fn unknown_tuple_domain_keeps_the_original_input() {

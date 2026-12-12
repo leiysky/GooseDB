@@ -19,9 +19,9 @@ use std::fmt;
 use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use goose_io::ParquetTableSource;
@@ -38,9 +38,9 @@ use serde_json::Value;
 
 use super::JobRecord;
 use super::JobState;
-use crate::scalar_to_json;
 use crate::ControlError;
 use crate::QueryExecutionResponse;
+use crate::scalar_to_json;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageError {
@@ -95,10 +95,9 @@ impl MemorySpills {
             .entries
             .iter()
             .position(|(existing, _)| *existing == id)
+            && let Some((_, old)) = self.entries.remove(pos)
         {
-            if let Some((_, old)) = self.entries.remove(pos) {
-                self.bytes = self.bytes.saturating_sub(old.len());
-            }
+            self.bytes = self.bytes.saturating_sub(old.len());
         }
         let new_bytes = data.len();
         while !self.entries.is_empty() && self.bytes.saturating_add(new_bytes) > limit {
@@ -262,10 +261,10 @@ impl Results {
         self.memory_spills.lock().retain(|key| key != id);
         self.views.lock().remove_job(id);
         let mut cache = self.cache.lock();
-        if let Some(pos) = cache.entries.iter().position(|entry| entry.id == id) {
-            if let Some(entry) = cache.entries.remove(pos) {
-                cache.size -= entry.bytes;
-            }
+        if let Some(pos) = cache.entries.iter().position(|entry| entry.id == id)
+            && let Some(entry) = cache.entries.remove(pos)
+        {
+            cache.size -= entry.bytes;
         }
     }
 

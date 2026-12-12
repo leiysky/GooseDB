@@ -14,14 +14,6 @@
 
 //! Scalar aggregate branches over the same scan each contribute exactly one row.
 //! Share the scan while preserving the three-valued selection on each argument.
-use goose_ir::col_ref;
-use goose_ir::col_with_id;
-use goose_ir::combine_conjunction;
-use goose_ir::lit;
-use goose_ir::next_column_id;
-use goose_ir::split_conjunction;
-use goose_ir::transform_expr_up_opt;
-use goose_ir::transform_plan_down_infallible;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -32,6 +24,14 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::Transformed;
+use goose_ir::col_ref;
+use goose_ir::col_with_id;
+use goose_ir::combine_conjunction;
+use goose_ir::lit;
+use goose_ir::next_column_id;
+use goose_ir::split_conjunction;
+use goose_ir::transform_expr_up_opt;
+use goose_ir::transform_plan_down_infallible;
 
 use crate::OptimizerRule;
 
@@ -215,15 +215,13 @@ fn fuse(plan: &LogicalPlan) -> Option<LogicalPlan> {
             join_type,
             ..
         } = p
+            && on.is_empty()
+            && (matches!(join_type, JoinType::Cross | JoinType::Inner)
+                || (*join_type == JoinType::Single && scalar(right)))
         {
-            if on.is_empty()
-                && (matches!(join_type, JoinType::Cross | JoinType::Inner)
-                    || (*join_type == JoinType::Single && scalar(right)))
-            {
-                collect(left, leaves);
-                collect(right, leaves);
-                return;
-            }
+            collect(left, leaves);
+            collect(right, leaves);
+            return;
         }
         leaves.push(p);
     }

@@ -14,8 +14,8 @@
 
 mod nested;
 
-use std::collections::btree_map;
 use std::collections::BTreeMap;
+use std::collections::btree_map;
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::os::raw::c_int;
@@ -23,12 +23,11 @@ use std::os::raw::c_void;
 use std::ptr;
 use std::sync::Arc;
 
-use goose_ir::variant::parse_json_into;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
 use goose_ir::VariantBuilder;
-use goose_vector::vector::StringViewBuilder;
+use goose_ir::variant::parse_json_into;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryView;
 use goose_vector::BinaryViewBuilder;
@@ -41,12 +40,13 @@ use goose_vector::StringBuffer;
 use goose_vector::StringView;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
+use goose_vector::vector::StringViewBuilder;
 
+use super::ARROW_EXTENSION_NAME_KEY;
+use super::ARROW_FLAG_NULLABLE;
 use super::ArrowArray;
 use super::ArrowArrayStream;
 use super::ArrowSchema;
-use super::ARROW_EXTENSION_NAME_KEY;
-use super::ARROW_FLAG_NULLABLE;
 use super::VARIANT_EXTENSION_NAME;
 use crate::error::IoError;
 

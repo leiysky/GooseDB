@@ -55,12 +55,12 @@ use std::path::PathBuf;
 pub(crate) use commands::table_matches;
 use goose_control::split_sql_prefix;
 use goose_control::split_sql_statement_ranges;
-pub(crate) use helper::first_sql_word;
 pub(crate) use helper::CatalogSnapshot;
+pub(crate) use helper::first_sql_word;
 pub(crate) use progress::ProgressLine;
+use rustyline::Editor;
 use rustyline::error::ReadlineError;
 use rustyline::history::History;
-use rustyline::Editor;
 
 use crate::cli::OutputFormat;
 use crate::error::CliError;
@@ -199,11 +199,11 @@ pub(crate) fn run_tty(
     editor.set_helper(Some(helper::GooseReplHelper::new(catalog, color)));
     let path = settings.editor.history_file.clone();
     let mut session = Session::new(settings, path);
-    if let Some(path) = &session.history_path {
-        if let Err(error) = history::load(editor.history_mut(), path) {
-            crate::output::stderr_line(format_args!("warning: {}", history::error("load", error)))?;
-            session.history_path = None;
-        }
+    if let Some(path) = &session.history_path
+        && let Err(error) = history::load(editor.history_mut(), path)
+    {
+        crate::output::stderr_line(format_args!("warning: {}", history::error("load", error)))?;
+        session.history_path = None;
     }
 
     let mut interrupt = Interrupt::new()?;
@@ -248,13 +248,13 @@ pub(crate) fn run_tty(
                     continue;
                 }
                 let line = std::mem::take(&mut pending);
-                if history::should_persist_history(&line) {
-                    if let Err(error) = editor.add_history_entry(line.as_str()) {
-                        crate::output::stderr_line(format_args!(
-                            "warning: {}",
-                            history::error("add to", error)
-                        ))?;
-                    }
+                if history::should_persist_history(&line)
+                    && let Err(error) = editor.add_history_entry(line.as_str())
+                {
+                    crate::output::stderr_line(format_args!(
+                        "warning: {}",
+                        history::error("add to", error)
+                    ))?;
                 }
                 match session.submit(
                     &line,
@@ -286,10 +286,10 @@ pub(crate) fn run_tty(
             Err(error) => break Err(input_error(error).into()),
         }
     };
-    if let Some(path) = &session.history_path {
-        if let Err(error) = history::save(editor.history_mut(), path) {
-            crate::output::stderr_line(format_args!("warning: {}", history::error("save", error)))?;
-        }
+    if let Some(path) = &session.history_path
+        && let Err(error) = history::save(editor.history_mut(), path)
+    {
+        crate::output::stderr_line(format_args!("warning: {}", history::error("save", error)))?;
     }
     result
 }
@@ -363,10 +363,10 @@ fn record_error(
 ) -> exn::Result<(), CliError> {
     if error.is_output_error() || error.is_interrupted() {
         // A reader that stops early ends the script but does not hide an earlier failure.
-        if error.is_broken_pipe() {
-            if let Some(reported) = first.take() {
-                return Err(reported);
-            }
+        if error.is_broken_pipe()
+            && let Some(reported) = first.take()
+        {
+            return Err(reported);
         }
         return Err(error);
     }

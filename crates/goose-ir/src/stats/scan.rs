@@ -15,10 +15,10 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use super::estimate_predicate_selectivity;
-use super::scan_bounds;
 use super::Estimate;
 use super::Provenance;
+use super::estimate_predicate_selectivity;
+use super::scan_bounds;
 use crate::Expr;
 use crate::StatisticsProvider;
 use crate::TableScanSpec;
@@ -123,8 +123,8 @@ fn filter_domains(
             .unwrap_or_else(heuristic);
         (Some(name), fraction)
     };
-    if let Some((spec, base)) = scan {
-        if let Some(sel) = super::range_selectivity::with_frequency(
+    if let Some((spec, base)) = scan
+        && let Some(sel) = super::range_selectivity::with_frequency(
             &terms,
             &spec.schema,
             |field| Some((stats?.column_stats(&spec.table_name, &field.name)?, base)),
@@ -133,9 +133,9 @@ fn filter_domains(
                 Some(stats?.equality_rows(&spec.table_name, &field.name, literal)? / base)
             },
             |e| fallback(e).1,
-        ) {
-            return (sel, label(true));
-        }
+        )
+    {
+        return (sel, label(true));
     }
     used_default.set(false);
     used_ndv.set(false);
@@ -267,15 +267,14 @@ pub fn scan_cardinality(
         value,
         source: point_source,
     } = output
+        && let Some((limit, limit_source)) = base.certificate()
     {
-        if let Some((limit, limit_source)) = base.certificate() {
-            output = Estimate::Capped {
-                point: value.min(limit),
-                point_source,
-                limit,
-                limit_source,
-            };
-        }
+        output = Estimate::Capped {
+            point: value.min(limit),
+            point_source,
+            limit,
+            limit_source,
+        };
     }
     Some(RowEstimate { base, output })
 }
@@ -286,9 +285,6 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
-    use crate::binary;
-    use crate::col_typed;
-    use crate::lit;
     use crate::BinaryOp;
     use crate::ColumnStatistics;
     use crate::DataType;
@@ -296,6 +292,9 @@ mod tests {
     use crate::ScalarValue;
     use crate::Schema;
     use crate::TableStatistics;
+    use crate::binary;
+    use crate::col_typed;
+    use crate::lit;
 
     /// Integer columns over `0..=99` whose joint predicates sample to 1%.
     struct Sampled(AtomicUsize);

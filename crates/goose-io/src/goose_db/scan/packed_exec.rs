@@ -22,7 +22,6 @@ use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
-use goose_vector::runtime_filter::ExactBitset;
 use goose_vector::Bitmap;
 use goose_vector::BloomFilter;
 use goose_vector::ConstantVector;
@@ -35,18 +34,19 @@ use goose_vector::ScanAggSpec;
 use goose_vector::ScanAggStateKind;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
+use goose_vector::runtime_filter::ExactBitset;
 
+use crate::IoError;
 use crate::goose_db::fsst::literal_like_prefix;
-use crate::goose_db::paged::page_pruned_by_predicates;
-use crate::goose_db::paged::unpack_u64_lanes;
 use crate::goose_db::paged::PageDecodeScratch;
 use crate::goose_db::paged::PageEncoding;
 use crate::goose_db::paged::PageIndex;
+use crate::goose_db::paged::page_pruned_by_predicates;
+use crate::goose_db::paged::unpack_u64_lanes;
 use crate::goose_db::schema::nanos_to_micros;
 use crate::parquet_decoder::EarlyPredicate;
 use crate::runtime_filter::RuntimeFilterKind;
 use crate::stats::ColumnStats;
-use crate::IoError;
 
 // =============================================================================
 // 1. Stripe-Level & Page-Level Always-True Predicate Certificates
@@ -1135,18 +1135,18 @@ pub(in crate::goose_db) fn try_eval_page_predicates_packed(
             // O(1) zero-unpacking range shortcut when FOR delta range does not wrap i64.
             if rejects_null && bw < 64 {
                 let max_delta = if bw == 0 { 0 } else { (1u64 << bw) - 1 };
-                if let Some(max_raw) = min_v.checked_add_unsigned(max_delta) {
-                    if kind.is_canonical_range(min_v, max_raw) {
-                        let lo = kind.normalize_i64(min_v);
-                        let hi = kind.normalize_i64(max_raw);
-                        if let Some(outcome) = range_outcome_i64(&cpreds, lo, hi) {
-                            let sel = if outcome {
-                                mask_all_valid_with_active(&null_hdr, num_rows, initial_active)
-                            } else {
-                                SelectivityVector::empty(num_rows)
-                            };
-                            return Ok(Some((sel, None)));
-                        }
+                if let Some(max_raw) = min_v.checked_add_unsigned(max_delta)
+                    && kind.is_canonical_range(min_v, max_raw)
+                {
+                    let lo = kind.normalize_i64(min_v);
+                    let hi = kind.normalize_i64(max_raw);
+                    if let Some(outcome) = range_outcome_i64(&cpreds, lo, hi) {
+                        let sel = if outcome {
+                            mask_all_valid_with_active(&null_hdr, num_rows, initial_active)
+                        } else {
+                            SelectivityVector::empty(num_rows)
+                        };
+                        return Ok(Some((sel, None)));
                     }
                 }
             }
@@ -1869,30 +1869,30 @@ pub(in crate::goose_db) fn try_update_packed_agg_on_page(
                 if summary.count == 0 {
                     return Ok(true);
                 }
-                if let (Some(mn), Some(mx)) = (summary.min, summary.max) {
-                    if kind.is_canonical_range(mn, mx) {
-                        *count += summary.count;
-                        match &spec.op {
-                            ScanAggOp::SumCol { .. } => {
-                                *acc = Some(match *acc {
-                                    Some(cur) => cur.checked_add(summary.sum).ok_or_else(|| {
-                                        IoError::overflow("SUM accumulator overflow")
-                                    })?,
-                                    None => summary.sum,
-                                });
-                            }
-                            ScanAggOp::MinCol { .. } => {
-                                let v = i128::from(mn);
-                                *acc = Some(acc.map_or(v, |cur| cur.min(v)));
-                            }
-                            ScanAggOp::MaxCol { .. } => {
-                                let v = i128::from(mx);
-                                *acc = Some(acc.map_or(v, |cur| cur.max(v)));
-                            }
-                            _ => unreachable!(),
+                if let (Some(mn), Some(mx)) = (summary.min, summary.max)
+                    && kind.is_canonical_range(mn, mx)
+                {
+                    *count += summary.count;
+                    match &spec.op {
+                        ScanAggOp::SumCol { .. } => {
+                            *acc = Some(match *acc {
+                                Some(cur) => cur
+                                    .checked_add(summary.sum)
+                                    .ok_or_else(|| IoError::overflow("SUM accumulator overflow"))?,
+                                None => summary.sum,
+                            });
                         }
-                        return Ok(true);
+                        ScanAggOp::MinCol { .. } => {
+                            let v = i128::from(mn);
+                            *acc = Some(acc.map_or(v, |cur| cur.min(v)));
+                        }
+                        ScanAggOp::MaxCol { .. } => {
+                            let v = i128::from(mx);
+                            *acc = Some(acc.map_or(v, |cur| cur.max(v)));
+                        }
+                        _ => unreachable!(),
                     }
+                    return Ok(true);
                 }
             }
 
@@ -1917,35 +1917,25 @@ pub(in crate::goose_db) fn try_update_packed_agg_on_page(
                         let max_delta = if bw == 0 { 0 } else { (1u64 << bw) - 1 };
                         if body.len() == 9 + packed
                             && !matches!(kind, PackedLaneKind::TimestampNanos)
+                            && let Some(max_raw) = min_v.checked_add_unsigned(max_delta)
+                            && kind.is_canonical_range(min_v, max_raw)
                         {
-                            if let Some(max_raw) = min_v.checked_add_unsigned(max_delta) {
-                                if kind.is_canonical_range(min_v, max_raw) {
-                                    unpack_u64_lanes(
-                                        &body[9..],
-                                        num_rows,
-                                        bw,
-                                        &mut scratch.tmp_u64,
-                                    );
-                                    let delta_sum: u128 = scratch.tmp_u64[..num_rows]
-                                        .iter()
-                                        .map(|&d| u128::from(d))
-                                        .sum();
-                                    let page_sum = i128::from(min_v) * (num_rows as i128)
-                                        + i128::try_from(delta_sum).map_err(|_| {
-                                            IoError::overflow("FOR delta sum overflow")
-                                        })?;
-                                    *count += num_rows as u64;
-                                    *acc = Some(match *acc {
-                                        Some(cur) => {
-                                            cur.checked_add(page_sum).ok_or_else(|| {
-                                                IoError::overflow("SUM accumulator overflow")
-                                            })?
-                                        }
-                                        None => page_sum,
-                                    });
-                                    return Ok(true);
-                                }
-                            }
+                            unpack_u64_lanes(&body[9..], num_rows, bw, &mut scratch.tmp_u64);
+                            let delta_sum: u128 = scratch.tmp_u64[..num_rows]
+                                .iter()
+                                .map(|&d| u128::from(d))
+                                .sum();
+                            let page_sum = i128::from(min_v) * (num_rows as i128)
+                                + i128::try_from(delta_sum)
+                                    .map_err(|_| IoError::overflow("FOR delta sum overflow"))?;
+                            *count += num_rows as u64;
+                            *acc = Some(match *acc {
+                                Some(cur) => cur
+                                    .checked_add(page_sum)
+                                    .ok_or_else(|| IoError::overflow("SUM accumulator overflow"))?,
+                                None => page_sum,
+                            });
+                            return Ok(true);
                         }
                     }
                 }
@@ -2159,12 +2149,12 @@ mod tests {
     use crate::goose_db::codec::CodecChoice;
     use crate::goose_db::codec::ColumnCodec;
     use crate::goose_db::encoding::EncodingChoice;
+    use crate::goose_db::paged::V2PageDecompressor;
+    use crate::goose_db::paged::V2StripeDecomp;
     use crate::goose_db::paged::decode_dict_vector;
     use crate::goose_db::paged::decode_v2_page;
     use crate::goose_db::paged::eval_v2_page_predicates;
     use crate::goose_db::paged::write_paged_column;
-    use crate::goose_db::paged::V2PageDecompressor;
-    use crate::goose_db::paged::V2StripeDecomp;
     use crate::parquet_decoder::eval_early_predicates;
 
     #[test]

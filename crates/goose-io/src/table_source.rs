@@ -14,11 +14,11 @@
 
 use std::any::Any;
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use goose_ir::Expr;
 use goose_ir::Schema;
@@ -37,12 +37,12 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::SerializedFileReader;
 use roaring::RoaringTreemap;
 
+use crate::IoError;
 use crate::object_store::ObjectStore;
 use crate::pread::PreadFile;
 use crate::prefetch::ObjectStoreScanOptions;
 use crate::prefetch::PrefetchMorselTicket;
 use crate::runtime_filter::RuntimeFilter;
-use crate::IoError;
 
 pub(crate) fn collect_morsel(
     source: &dyn TableSource,

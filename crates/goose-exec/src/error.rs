@@ -20,9 +20,9 @@ use goose_ir::ErrorCode;
 use goose_ir::ErrorContext;
 use goose_ir::ErrorReport;
 use goose_ir::IrError;
-use goose_vector::report_from_exn_frame;
 use goose_vector::IoError;
 use goose_vector::VectorError;
+use goose_vector::report_from_exn_frame;
 
 use crate::distributed::DistributedError;
 

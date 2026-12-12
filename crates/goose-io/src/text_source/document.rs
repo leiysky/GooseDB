@@ -14,8 +14,8 @@
 
 use std::io::BufRead;
 
-use crate::text_stream::text_read_error;
 use crate::IoError;
+use crate::text_stream::text_read_error;
 
 pub(super) fn detect(sample: &[u8]) -> bool {
     let sample = sample.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(sample);
@@ -148,24 +148,23 @@ impl<R: BufRead> DocumentRecords<R> {
     ) -> exn::Result<bool, IoError> {
         use bytes::Buf;
         loop {
-            if !self.pending.is_empty() {
-                if let Some(n) =
+            if !self.pending.is_empty()
+                && let Some(n) =
                     sequence_len(&self.pending, !self.eof || truncated, self.adjacent_objects)
-                {
-                    if n > limit {
-                        exn::bail!(IoError::new(
-                            goose_ir::ErrorCode::MemoryLimitExceeded,
-                            format!("JSON object exceeds the {limit}-byte scan window")
-                        ));
-                    }
-                    if self.pending[..n].trim_ascii().is_empty() {
-                        self.pending.advance(n);
-                        continue;
-                    }
-                    out.extend_from_slice(&self.pending[..n]);
-                    self.pending.advance(n);
-                    return Ok(true);
+            {
+                if n > limit {
+                    exn::bail!(IoError::new(
+                        goose_ir::ErrorCode::MemoryLimitExceeded,
+                        format!("JSON object exceeds the {limit}-byte scan window")
+                    ));
                 }
+                if self.pending[..n].trim_ascii().is_empty() {
+                    self.pending.advance(n);
+                    continue;
+                }
+                out.extend_from_slice(&self.pending[..n]);
+                self.pending.advance(n);
+                return Ok(true);
             }
             if self.eof {
                 return Ok(false);

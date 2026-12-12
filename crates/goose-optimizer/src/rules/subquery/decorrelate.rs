@@ -16,15 +16,6 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::col;
-use goose_ir::col_ref;
-use goose_ir::col_with_id;
-use goose_ir::combine_conjunction;
-use goose_ir::is_null;
-use goose_ir::lit;
-use goose_ir::next_column_id;
-use goose_ir::split_conjunction;
-use goose_ir::transform_expr_up;
 use goose_ir::AggFunc;
 use goose_ir::ColumnKey;
 use goose_ir::DataType;
@@ -35,7 +26,18 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::col;
+use goose_ir::col_ref;
+use goose_ir::col_with_id;
+use goose_ir::combine_conjunction;
+use goose_ir::is_null;
+use goose_ir::lit;
+use goose_ir::next_column_id;
+use goose_ir::split_conjunction;
+use goose_ir::transform_expr_up;
 
+use super::Pulled;
+use super::Rewrite;
 use super::bind_outer;
 use super::conditional;
 use super::correlation_key;
@@ -43,8 +45,6 @@ use super::has_outer;
 use super::restore;
 use super::split_correlation_predicates;
 use super::substitute;
-use super::Pulled;
-use super::Rewrite;
 use crate::rules::bindings::wrap_filter;
 use crate::rules::predicate_pushdown::factor_common_conjuncts;
 
@@ -296,14 +296,14 @@ impl Rewrite {
                 let Some(value) = replacements.get(&field.key()) else {
                     return col_ref(field);
                 };
-                if join_type == JoinType::Left {
-                    if let Some(test) = &passes {
-                        return conditional(
-                            test.clone(),
-                            value.clone(),
-                            lit(ScalarValue::Null(field.data_type.clone())),
-                        );
-                    }
+                if join_type == JoinType::Left
+                    && let Some(test) = &passes
+                {
+                    return conditional(
+                        test.clone(),
+                        value.clone(),
+                        lit(ScalarValue::Null(field.data_type.clone())),
+                    );
                 }
                 value.clone()
             })
@@ -460,15 +460,14 @@ impl Rewrite {
             exprs,
             schema,
         } = &mut input
+            && matches!(&**child, LogicalPlan::Sort { .. })
         {
-            if matches!(&**child, LogicalPlan::Sort { .. }) {
-                let mut limit = LogicalPlan::Limit {
-                    input: Box::new(child.take()),
-                    skip,
-                    fetch,
-                };
-                return self.pull_project(&mut limit, exprs, schema);
-            }
+            let mut limit = LogicalPlan::Limit {
+                input: Box::new(child.take()),
+                skip,
+                fetch,
+            };
+            return self.pull_project(&mut limit, exprs, schema);
         }
         let order_by = match &mut input {
             LogicalPlan::Sort {

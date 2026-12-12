@@ -193,13 +193,12 @@ pub(super) fn project_leaves(
             }
         }
         // A structural null test still needs a level stream if no child is requested.
-        if keep.is_empty() {
-            if let Some(&leaf) = root_leaves
+        if keep.is_empty()
+            && let Some(&leaf) = root_leaves
                 .iter()
                 .min_by_key(|&&leaf| rg.column(leaf).compressed_size())
-            {
-                keep.insert(leaf);
-            }
+        {
+            keep.insert(leaf);
         }
         leaves.extend(keep);
     }

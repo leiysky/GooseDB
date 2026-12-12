@@ -19,9 +19,9 @@ use goose_ir::ErrorCode;
 use goose_ir::ErrorContext;
 use goose_ir::ErrorReport;
 use goose_ir::IrError;
-use goose_vector::report_from_exn_frame;
 use goose_vector::IoError;
 use goose_vector::VectorError;
+use goose_vector::report_from_exn_frame;
 
 use crate::error::ExecError;
 
@@ -32,8 +32,8 @@ pub mod protocol;
 mod result_stream;
 mod retained;
 pub(crate) mod slots;
-pub use slots::worker_capacity;
 pub use slots::SlotAction;
+pub use slots::worker_capacity;
 mod stage_sessions;
 pub mod transport;
 

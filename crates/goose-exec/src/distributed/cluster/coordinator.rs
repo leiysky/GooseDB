@@ -17,44 +17,45 @@ mod local;
 mod rpc;
 
 use std::collections::HashMap;
-use std::panic::catch_unwind;
 use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use exn::Exn;
 use fastant::Instant;
 use goose_ir::ErrorCode;
 use goose_ir::Partitioning;
-use goose_vector::decode_row_vector_chunk;
 use goose_vector::RowVector;
 use goose_vector::SinkCommitInfo;
 use goose_vector::SinkRuntime;
 use goose_vector::TableSource;
+use goose_vector::decode_row_vector_chunk;
 use parking_lot::Mutex;
 
 use self::local::*;
 pub(super) use self::rpc::run_workers;
 pub(super) use self::rpc::send_tracked_stage;
 use self::rpc::*;
+use super::FragmentSources;
+use super::NEXT_DISTRIBUTED_ID;
+use super::SHARED_EXCHANGE;
+use super::StageInputPlan;
+use super::TcpExecEnv;
 use super::aqe::plan_stage_inputs;
 use super::broadcast_job_control;
 use super::encode_stage_scans_for_plan;
-use super::exchange_stream::read_exchange;
 use super::exchange_stream::CompletedExchange;
 use super::exchange_stream::StageExchanges;
 use super::exchange_stream::StageInboxes;
+use super::exchange_stream::read_exchange;
 use super::merge_optional_profile;
 use super::worker_stage_sample;
-use super::FragmentSources;
-use super::StageInputPlan;
-use super::TcpExecEnv;
-use super::NEXT_DISTRIBUTED_ID;
-use super::SHARED_EXCHANGE;
 use crate::config::ExecutionConfig;
 use crate::config::ExecutionMode;
 use crate::config::StageExecutionMode;
+use crate::distributed::DistributedError;
 use crate::distributed::protocol::BucketStat;
 use crate::distributed::protocol::ChunkPayload;
 use crate::distributed::protocol::EncodedStageScan;
@@ -64,19 +65,18 @@ use crate::distributed::protocol::ObjectStoreShuffleSpec;
 use crate::distributed::protocol::OutgoingExchange;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::shuffle::DIRECT_BLOOM_MIN_WORDS;
+use crate::distributed::transport::RpcAuthScope;
+use crate::distributed::transport::RpcAuthToken;
 use crate::distributed::transport::send_rpc_typed;
 use crate::distributed::transport::send_rpc_typed_in_pool;
 use crate::distributed::transport::spawn_rpc;
-use crate::distributed::transport::RpcAuthScope;
-use crate::distributed::transport::RpcAuthToken;
-use crate::distributed::DistributedError;
-use crate::engine::execute_physical_plan;
-use crate::engine::sink_summary_to_batch;
 use crate::engine::BoundedBatchCollector;
 use crate::engine::ExchangeOverride;
 use crate::engine::ExecutionContext;
 use crate::engine::RemoteSinkAbortCleanup;
 use crate::engine::SinkStagingCleanup;
+use crate::engine::execute_physical_plan;
+use crate::engine::sink_summary_to_batch;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfile;
@@ -807,19 +807,23 @@ impl Coordinator {
                         // the workers have installed their per-job flags.
                         let stages = &stages;
                         let roster = &roster;
-                        spawn_rpc(scope, move || loop {
-                            if is_cancelled() {
-                                stages.record_failure(DistributedError::cancelled("Job cancelled"));
-                                broadcast_job_control(
-                                    &roster.opened(),
-                                    &WireMessage::CancelJob { job_id },
-                                );
-                                break;
-                            }
-                            if finished.recv_timeout(std::time::Duration::from_millis(10))
-                                != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                            {
-                                break;
+                        spawn_rpc(scope, move || {
+                            loop {
+                                if is_cancelled() {
+                                    stages.record_failure(DistributedError::cancelled(
+                                        "Job cancelled",
+                                    ));
+                                    broadcast_job_control(
+                                        &roster.opened(),
+                                        &WireMessage::CancelJob { job_id },
+                                    );
+                                    break;
+                                }
+                                if finished.recv_timeout(std::time::Duration::from_millis(10))
+                                    != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                                {
+                                    break;
+                                }
                             }
                         });
                         let result = run();
@@ -1365,11 +1369,10 @@ impl Coordinator {
                 }
                 if let Some(eid) =
                     super::join_filter::key_source_exchange(stage_plan, *slot as usize)
+                    && let Some(source) = env.stages.completed_exchanges.lock().get(&eid)
                 {
-                    if let Some(source) = env.stages.completed_exchanges.lock().get(&eid) {
-                        let rows = Some(source.total_rows as f64);
-                        *words = key_words(stage_plan, *slot, rows, env.stages.catalog);
-                    }
+                    let rows = Some(source.total_rows as f64);
+                    *words = key_words(stage_plan, *slot, rows, env.stages.catalog);
                 }
             }
             let total_words =

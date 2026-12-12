@@ -17,9 +17,9 @@ use std::io::Write;
 use std::io::{self};
 use std::net::TcpListener;
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -472,9 +472,11 @@ fn refused_restore_frame_leaves_next_chunk_readable() {
     let header = tc
         .read_header(&mut peer, MAX_FRAME_BYTES, FRAME_TIMEOUT)
         .unwrap();
-    assert!(read_transfer_request(&mut peer, &mut tc, header)
-        .unwrap()
-        .is_none());
+    assert!(
+        read_transfer_request(&mut peer, &mut tc, header)
+            .unwrap()
+            .is_none()
+    );
     write_frame(
         &mut client,
         &WireMessage::PushShuffleChunk {

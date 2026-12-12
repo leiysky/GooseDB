@@ -25,8 +25,6 @@ use std::sync::Arc;
 use goose_exec::*;
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
-use goose_ir::col_typed;
-use goose_ir::lit;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -37,11 +35,13 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
+use goose_ir::col_typed;
+use goose_ir::lit;
 use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
 
-use crate::common::make_batch;
 use crate::common::TestDir;
+use crate::common::make_batch;
 
 type Catalog = HashMap<String, Arc<dyn TableSource>>;
 type Row = Vec<ScalarValue>;
@@ -126,7 +126,7 @@ fn execute(logical: &LogicalPlan, catalog: &Catalog, mode: Mode) -> Outcome {
             return Outcome {
                 rows: Err((e.code, e.message.clone())),
                 spilled: 0,
-            }
+            };
         }
     };
     match mode {
@@ -505,11 +505,7 @@ fn sql_order(a: &ScalarValue, b: &ScalarValue, asc: bool) -> Ordering {
         (false, true) => Ordering::Less,
         _ => sql_cmp(a, b),
     };
-    if asc {
-        order
-    } else {
-        order.reverse()
-    }
+    if asc { order } else { order.reverse() }
 }
 
 fn sql_cmp(a: &ScalarValue, b: &ScalarValue) -> Ordering {

@@ -19,9 +19,9 @@ use nom_rule::rule;
 use super::Kind;
 use super::SourceSpan;
 use super::Token;
+use crate::SqlError;
 use crate::syntax::ast::Statement;
 use crate::syntax::ast::*;
-use crate::SqlError;
 
 mod catalog;
 mod exploratory;

@@ -39,10 +39,10 @@ impl<'a> TypeInput<'a> {
     }
 
     pub fn expression(expr: &'a Expr, span: Option<SourceSpan>, allow_literal: bool) -> Self {
-        if let Expr::Literal(value) = expr {
-            if allow_literal {
-                return Self::literal(value, span);
-            }
+        if let Expr::Literal(value) = expr
+            && allow_literal
+        {
+            return Self::literal(value, span);
         }
         Self::typed(expr.get_type(), span)
     }
@@ -228,7 +228,7 @@ fn resolve<'a>(
                     TypeDiagnostic::NoCommonType,
                     previous,
                 )
-                .into())
+                .into());
             }
         };
         previous = Some((ty, span));

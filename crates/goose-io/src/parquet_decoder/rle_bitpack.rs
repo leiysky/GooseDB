@@ -1082,14 +1082,16 @@ pub(super) fn decode_def_levels_1(
     // run-header iteration on all-null pages.
     if !data.is_empty() {
         let mut pos = 0usize;
-        if let Ok(header) = read_varint_u64(data, &mut pos) {
-            if (header & 1) == 0 && (header >> 1) >= count as u64 && pos < data.len() {
-                if data[pos] == 1 {
-                    return Ok((count, None));
-                }
-                if data[pos] == 0 {
-                    return Ok((0, Some(Bitmap::new_all_unset(count))));
-                }
+        if let Ok(header) = read_varint_u64(data, &mut pos)
+            && (header & 1) == 0
+            && (header >> 1) >= count as u64
+            && pos < data.len()
+        {
+            if data[pos] == 1 {
+                return Ok((count, None));
+            }
+            if data[pos] == 0 {
+                return Ok((0, Some(Bitmap::new_all_unset(count))));
             }
         }
     }
@@ -1679,13 +1681,10 @@ mod tests {
                 .unwrap();
             assert_eq!(decoded, expected);
             for size in 0..required {
-                assert!(decode_rle_hybrid_u32(
-                    &packed[..size],
-                    width,
-                    expected.len(),
-                    &mut decoded
-                )
-                .is_err());
+                assert!(
+                    decode_rle_hybrid_u32(&packed[..size], width, expected.len(), &mut decoded)
+                        .is_err()
+                );
             }
         }
     }
@@ -1974,19 +1973,10 @@ mod tests {
             assert!(decode_rle_hybrid_u32(&[], bad_width, 4, &mut Vec::new()).is_err());
             assert!(decode_dict_ids(&[], bad_width, 4, 8, &mut Vec::new()).is_err());
             assert!(visit_rle_sparse(&[], bad_width, 4, 0, 0, &[0], 8, |_, _| {}).is_err());
-            assert!(filter_rle_dict_dense(
-                &[],
-                bad_width,
-                4,
-                0,
-                4,
-                0,
-                &[1],
-                8,
-                &mut Vec::new(),
-                None
-            )
-            .is_err());
+            assert!(
+                filter_rle_dict_dense(&[], bad_width, 4, 0, 4, 0, &[1], 8, &mut Vec::new(), None)
+                    .is_err()
+            );
             let mut sink = BufferedSink::<i32>::with_capacity(4);
             assert!(
                 gather_rle_raw_dict_dense(&[], bad_width, 4, 0, 4, &[0; 32], &mut sink).is_err()

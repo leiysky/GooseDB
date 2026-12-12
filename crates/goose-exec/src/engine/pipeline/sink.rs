@@ -22,14 +22,14 @@ use goose_ir::SortExpr;
 use goose_vector::SinkDriverWriter;
 use parking_lot::Mutex;
 
-use super::scheduling::run_driver_tasks;
 use super::PipelineSinkKind;
+use super::scheduling::run_driver_tasks;
+use crate::engine::ExecutionContext;
 use crate::engine::grouping::partial::DriverPartialAgg;
 use crate::engine::grouping::sink::AggregateSink;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::GlobalSinkResult;
 use crate::engine::steps::StreamStep;
-use crate::engine::ExecutionContext;
 use crate::error::ExecError;
 use crate::metrics::OperatorMetrics;
 use crate::operators::sort::LocalSortState;
@@ -316,7 +316,10 @@ pub(super) fn needs_ordered_numbering(steps: &[StreamStep], sink: &PipelineSinkK
     else {
         return false;
     };
-    let [StreamStep::RowNumbers { schema, .. }, StreamStep::Project { op, .. }] = &steps[index..]
+    let [
+        StreamStep::RowNumbers { schema, .. },
+        StreamStep::Project { op, .. },
+    ] = &steps[index..]
     else {
         return true;
     };

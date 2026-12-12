@@ -15,10 +15,10 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+use super::CoordinatorTarget;
 use super::layers::Layer;
 use super::layers::Settings;
 use super::non_empty_env;
-use super::CoordinatorTarget;
 use crate::cli::OutputFormat;
 use crate::cli::SqlOptions;
 use crate::error::CliError;
@@ -113,7 +113,9 @@ impl ClientSettings {
                 CliError::invalid_arg(format!("Unknown connection '{}'", name.value))
             })?;
             if name.source == "project" && conn.token_file.is_some() {
-                exn::bail!(CliError::invalid_arg("Select the authenticated connection with --connection, GOOSE_CONNECTION or a trusted default"));
+                exn::bail!(CliError::invalid_arg(
+                    "Select the authenticated connection with --connection, GOOSE_CONNECTION or a trusted default"
+                ));
             }
             let origin = configured("connection", &name.value);
             endpoint = Some(Value::new(conn.endpoint.clone(), origin));

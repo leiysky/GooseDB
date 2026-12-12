@@ -636,7 +636,7 @@ fn credit_windowed_pipeline_overlap_zero_disk_tight_inbox() {
 
     // A second gather places the large grouped exchange below the terminal stage.
     // Its input cannot fit in either inbox unless the interior consumer is live.
-    let nested="SELECT MAX(mp), SUM(cnt) FROM (SELECT k, MAX(pad) AS mp, COUNT(*) AS cnt FROM overlap GROUP BY k) grouped";
+    let nested = "SELECT MAX(mp), SUM(cnt) FROM (SELECT k, MAX(pad) AS mp, COUNT(*) AS cnt FROM overlap GROUP BY k) grouped";
     let nested_plan = overlap_ctx
         .physical_query_plan(&overlap_ctx.query_logical_plan(nested).unwrap())
         .unwrap();
@@ -671,10 +671,12 @@ fn credit_windowed_pipeline_overlap_zero_disk_tight_inbox() {
         sorted_canonical_rows(&expected)
     );
     assert_eq!(profile.spilled_bytes, 0);
-    assert!(budget
-        .fragment_attempts()
-        .iter()
-        .any(|a| a.committed && a.output_chunks > 0));
+    assert!(
+        budget
+            .fragment_attempts()
+            .iter()
+            .any(|a| a.committed && a.output_chunks > 0)
+    );
 
     // With one admission slot per worker the same plan must materialize before
     // starting its consumer. A bounded deadline also catches a producer/consumer deadlock.
@@ -771,14 +773,18 @@ fn short_direct_exchange_retains_its_successful_input_after_observed_overrun() {
             streams
         );
         if streams == 2 {
-            assert!(profile
-                .exchange_profiles
-                .values()
-                .any(|p| p.operator.contains("retain downstream")));
-            assert!(budget
-                .fragment_attempts()
-                .iter()
-                .any(|a| a.committed && a.output_chunks > 0));
+            assert!(
+                profile
+                    .exchange_profiles
+                    .values()
+                    .any(|p| p.operator.contains("retain downstream"))
+            );
+            assert!(
+                budget
+                    .fragment_attempts()
+                    .iter()
+                    .any(|a| a.committed && a.output_chunks > 0)
+            );
         }
     }
     a.stop();

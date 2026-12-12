@@ -14,8 +14,8 @@
 
 use std::process::Command;
 
-use crate::common::start_server;
 use crate::common::CliFixture;
+use crate::common::start_server;
 
 #[test]
 fn cli_idle_exit_secs_exits_cleanly_zero() {
@@ -94,9 +94,11 @@ fn cli_worker_direct_by_default_honors_goose_idle_exit_secs() {
         .as_u64()
         .unwrap_or(u64::MAX);
     assert_eq!(startup["stage_memory_limit_bytes"], root.min(128 << 20));
-    assert!(startup["shuffle_pool_limit_bytes"]
-        .as_u64()
-        .is_some_and(|n| n > 0 && n <= root));
+    assert!(
+        startup["shuffle_pool_limit_bytes"]
+            .as_u64()
+            .is_some_and(|n| n > 0 && n <= root)
+    );
 
     assert!(
         worker_out.status.success(),

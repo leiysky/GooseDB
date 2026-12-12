@@ -20,11 +20,11 @@ use std::io::Read;
 use std::io::{self};
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use parquet::errors::ParquetError;
@@ -100,15 +100,14 @@ impl Drop for PooledChunkBuf {
         let buf = std::mem::take(&mut self.buf);
         if buf.capacity() > 0 && buf.capacity() <= MAX_POOLED_CHUNK_BYTES {
             let _ = CHUNK_BUF_POOL.try_with(|pool| {
-                if let Ok(mut p) = pool.try_borrow_mut() {
-                    if p.len() < MAX_POOLED_CHUNKS_PER_THREAD {
-                        if let Some(charge) = goose_vector::ContainerMemory::try_retain_buffer(
-                            self.budget.take(),
-                            buf.capacity(),
-                        ) {
-                            p.push((buf, charge));
-                        }
-                    }
+                if let Ok(mut p) = pool.try_borrow_mut()
+                    && p.len() < MAX_POOLED_CHUNKS_PER_THREAD
+                    && let Some(charge) = goose_vector::ContainerMemory::try_retain_buffer(
+                        self.budget.take(),
+                        buf.capacity(),
+                    )
+                {
+                    p.push((buf, charge));
                 }
             });
         }
@@ -238,16 +237,16 @@ fn default_fd_pool_capacity() -> usize {
             goose_ir::GlobalContext::current().read_host_to_string("/proc/self/limits")
         {
             for line in contents.lines() {
-                if let Some(rest) = line.strip_prefix("Max open files") {
-                    if let Some(soft) = rest.split_whitespace().next() {
-                        if soft.eq_ignore_ascii_case("unlimited") {
-                            return 512;
-                        }
-                        if let Ok(limit) = soft.parse::<usize>() {
-                            // Reserve at least 3/4 of RLIMIT_NOFILE for io_uring rings, spill
-                            // files, shuffle sockets, and stdio.
-                            return (limit / 4).clamp(32, 512);
-                        }
+                if let Some(rest) = line.strip_prefix("Max open files")
+                    && let Some(soft) = rest.split_whitespace().next()
+                {
+                    if soft.eq_ignore_ascii_case("unlimited") {
+                        return 512;
+                    }
+                    if let Ok(limit) = soft.parse::<usize>() {
+                        // Reserve at least 3/4 of RLIMIT_NOFILE for io_uring rings, spill
+                        // files, shuffle sockets, and stdio.
+                        return (limit / 4).clamp(32, 512);
                     }
                 }
             }
@@ -690,9 +689,8 @@ impl PreadFile {
 
     pub(crate) fn read_bytes_at(&self, start: u64, len: usize) -> exn::Result<Bytes, IoError> {
         self.get_bytes(start, len).map_err(|e| {
-            if let ParquetError::External(err) = &e {
-                if let Some(io) = err.downcast_ref::<IoError>() { return io.clone(); }
-            }
+            if let ParquetError::External(err) = &e
+                && let Some(io) = err.downcast_ref::<IoError>() { return io.clone(); }
             if matches!(&e, ParquetError::EOF(_)) || matches!(&e, ParquetError::External(inner) if inner.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::UnexpectedEof)) {
                 return IoError::data_corruption(format!("Truncated file range at offset {start} (requested {len} bytes): {e}"));
             }
@@ -969,9 +967,9 @@ mod tests {
     use goose_ir::ErrorCode;
     use parquet::file::reader::ChunkReader;
 
-    use super::classify_pread_io_error;
     use super::FdPool;
     use super::PreadFile;
+    use super::classify_pread_io_error;
 
     #[test]
     fn classify_pread_io_error_separates_truncation_from_os_io() {

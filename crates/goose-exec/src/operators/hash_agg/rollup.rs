@@ -18,18 +18,18 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use goose_ir::hash::TableSet;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
+use goose_ir::hash::TableSet;
 
 use super::*;
 use crate::config::ExecutionConfig;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
-use crate::spill_buffer::try_precharge_batch;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
+use crate::spill_buffer::try_precharge_batch;
 
 pub(crate) fn prefix_chain(sets: &[Vec<Expr>], n: usize) -> bool {
     let Some(first) = sets.first() else {
@@ -356,17 +356,16 @@ pub(crate) fn execute(
             "Invalid prefix rollup layout",
         )));
     }
-    if let Some(spec) = prune {
-        if partial_result_types.is_none()
+    if let Some(spec) = prune
+        && (partial_result_types.is_none()
             || spec.final_schema.len() != n + args.len()
             || spec.complete_levels == 0
             || spec.complete_levels >= sets.len()
-            || spec.partition_limit == 0
-        {
-            return Err(exn::Exn::new(ExecError::invalid_sql(
-                "Invalid pruned prefix rollup specification",
-            )));
-        }
+            || spec.partition_limit == 0)
+    {
+        return Err(exn::Exn::new(ExecError::invalid_sql(
+            "Invalid pruned prefix rollup specification",
+        )));
     }
     let state_fields = sets[0][n..]
         .iter()
@@ -865,22 +864,26 @@ mod tests {
         assert_eq!(flat_res.get_scalar(1), ScalarValue::Null(DataType::Float64));
         assert_eq!(flat_res.get_scalar(2), ScalarValue::Float64(2.0_f64.sqrt()));
         // Negative count or null state must be rejected.
-        assert!(int_spec
-            .finalize_partial_column(&[
-                i64_col(&[ScalarValue::Int64(-1)]),
-                i64_col(&[ScalarValue::Int64(0)]),
-                f64_col(&[ScalarValue::Float64(0.0)]),
-                f64_col(&[ScalarValue::Float64(0.0)]),
-            ])
-            .is_err());
-        assert!(int_spec
-            .finalize_partial_column(&[
-                i64_col(&[ScalarValue::Null(DataType::Int64)]),
-                i64_col(&[ScalarValue::Int64(0)]),
-                f64_col(&[ScalarValue::Float64(0.0)]),
-                f64_col(&[ScalarValue::Float64(0.0)]),
-            ])
-            .is_err());
+        assert!(
+            int_spec
+                .finalize_partial_column(&[
+                    i64_col(&[ScalarValue::Int64(-1)]),
+                    i64_col(&[ScalarValue::Int64(0)]),
+                    f64_col(&[ScalarValue::Float64(0.0)]),
+                    f64_col(&[ScalarValue::Float64(0.0)]),
+                ])
+                .is_err()
+        );
+        assert!(
+            int_spec
+                .finalize_partial_column(&[
+                    i64_col(&[ScalarValue::Null(DataType::Int64)]),
+                    i64_col(&[ScalarValue::Int64(0)]),
+                    f64_col(&[ScalarValue::Float64(0.0)]),
+                    f64_col(&[ScalarValue::Float64(0.0)]),
+                ])
+                .is_err()
+        );
     }
 
     #[test]

@@ -76,21 +76,33 @@ impl Layer {
     fn apply(&self, input: &str, depth: usize) -> String {
         match self {
             Self::Filter(v) => format!("SELECT k FROM ({input}) q WHERE k >= {v} OR k IS NULL"),
-            Self::Rank(n) => format!("SELECT k FROM (SELECT k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY k) AS rn FROM ({input}) q) w WHERE rn <= {n}"),
+            Self::Rank(n) => format!(
+                "SELECT k FROM (SELECT k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY k) AS rn FROM ({input}) q) w WHERE rn <= {n}"
+            ),
             Self::Join(outer) => {
                 let join = if *outer { "LEFT JOIN" } else { "JOIN" };
                 format!("SELECT q.k FROM ({input}) q {join} t1 b ON q.k=b.k")
             }
             Self::Cte => format!("WITH c{depth} AS ({input}) SELECT k FROM c{depth}"),
-            Self::SameTableAggregates => format!("SELECT q.k FROM ({input}) q CROSS JOIN (SELECT SUM(v) AS s FROM t0 WHERE k>0) a CROSS JOIN (SELECT COUNT(*) AS n FROM t0 WHERE v<3) b WHERE q.k BETWEEN b.n-10 AND a.s"),
-            Self::Exists => format!("SELECT k FROM ({input}) q WHERE k IN (SELECT DISTINCT a.k FROM t0 a JOIN t0 b ON a.k=b.k AND a.id<>b.id)"),
-            Self::GroupedIn => format!("SELECT k FROM ({input}) q WHERE k IN (SELECT g.k FROM (SELECT d.k,SUM(f.v) AS s FROM t0 f JOIN t1 d ON f.k=d.k WHERE d.k IN (SELECT k FROM t0 GROUP BY k HAVING SUM(v)>1) GROUP BY d.k) g WHERE s>0)"),
-            Self::Group { aggregate, minimum } => format!("SELECT k FROM ({input}) q GROUP BY k HAVING {aggregate}(k) >= {minimum}"),
+            Self::SameTableAggregates => format!(
+                "SELECT q.k FROM ({input}) q CROSS JOIN (SELECT SUM(v) AS s FROM t0 WHERE k>0) a CROSS JOIN (SELECT COUNT(*) AS n FROM t0 WHERE v<3) b WHERE q.k BETWEEN b.n-10 AND a.s"
+            ),
+            Self::Exists => format!(
+                "SELECT k FROM ({input}) q WHERE k IN (SELECT DISTINCT a.k FROM t0 a JOIN t0 b ON a.k=b.k AND a.id<>b.id)"
+            ),
+            Self::GroupedIn => format!(
+                "SELECT k FROM ({input}) q WHERE k IN (SELECT g.k FROM (SELECT d.k,SUM(f.v) AS s FROM t0 f JOIN t1 d ON f.k=d.k WHERE d.k IN (SELECT k FROM t0 GROUP BY k HAVING SUM(v)>1) GROUP BY d.k) g WHERE s>0)"
+            ),
+            Self::Group { aggregate, minimum } => {
+                format!("SELECT k FROM ({input}) q GROUP BY k HAVING {aggregate}(k) >= {minimum}")
+            }
             Self::Top { count, ascending } => {
                 let order = if *ascending { "ASC" } else { "DESC" };
                 format!("SELECT k FROM ({input}) q ORDER BY k {order} NULLS LAST LIMIT {count}")
             }
-            Self::Shared { threshold } => format!("WITH c{depth} AS MATERIALIZED ({input}) SELECT k FROM c{depth} WHERE k<{threshold} UNION ALL SELECT k FROM c{depth} WHERE k>={threshold}"),
+            Self::Shared { threshold } => format!(
+                "WITH c{depth} AS MATERIALIZED ({input}) SELECT k FROM c{depth} WHERE k<{threshold} UNION ALL SELECT k FROM c{depth} WHERE k>={threshold}"
+            ),
             Self::Distinct => format!("SELECT DISTINCT k FROM ({input}) q"),
             Self::Set(op) => format!("SELECT k FROM ({input}) q {op} SELECT k FROM t1"),
         }
@@ -297,7 +309,14 @@ fn compare_random_and_coverage_guided_planning() {
             }
             count += 1;
         }
-        eprintln!("guided={guided} cpu_ns={} candidates={count} retained={} rules={} combinations={} edges={}",cpu()-start,corpus.len(),feedback.rules.len(),feedback.combinations.len(),feedback.edges.len());
+        eprintln!(
+            "guided={guided} cpu_ns={} candidates={count} retained={} rules={} combinations={} edges={}",
+            cpu() - start,
+            corpus.len(),
+            feedback.rules.len(),
+            feedback.combinations.len(),
+            feedback.edges.len()
+        );
         for (parent, child) in coverage.edges.difference(&feedback.edges) {
             eprintln!("guided={guided} only_v1_edge={parent}->{child}");
         }

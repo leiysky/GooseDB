@@ -21,33 +21,33 @@ use fastant::Instant;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 
+use super::PipelineSinkKind;
+use super::driver_source::DriverSourcePlan;
 use super::driver_source::emit_unmatched_right_rows;
 use super::driver_source::prepare_driver_source;
 use super::driver_source::run_exchange_stream_source;
-use super::driver_source::DriverSourcePlan;
 use super::run_pipeline_with_filters;
 use super::scheduling::run_sink_driver_tasks_quanta;
 use super::sink::build_driver_sink;
 use super::sink::collect_global_sink_result;
 use super::sink::needs_ordered_numbering;
 use super::table_scan::run_table_source;
-use super::PipelineSinkKind;
+use crate::engine::ExecutionContext;
 use crate::engine::grouping::partial::PartialSink;
-use crate::engine::steps::apply_steps_and_feed;
-use crate::engine::steps::pipeline_limit_exhausted;
-use crate::engine::steps::step_profile_node;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::GlobalSinkResult;
 use crate::engine::steps::PipelineResult;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
-use crate::engine::ExecutionContext;
+use crate::engine::steps::apply_steps_and_feed;
+use crate::engine::steps::pipeline_limit_exhausted;
+use crate::engine::steps::step_profile_node;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::operators::hash_join::JoinProbeScratch;
-use crate::planner::filter_lineage;
 use crate::planner::PhysicalPlan;
+use crate::planner::filter_lineage;
 
 fn union_branch_is_streaming(plan: &PhysicalPlan) -> bool {
     match plan {

@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_ir::DataType;
 use goose_ir::hash::TableMap;
 use goose_ir::properties::direct_slot;
-use goose_ir::DataType;
 use goose_vector::DictionaryVector;
 
 use super::*;

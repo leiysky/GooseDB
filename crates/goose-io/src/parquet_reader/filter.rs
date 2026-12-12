@@ -16,12 +16,12 @@ mod shifted;
 
 use std::collections::HashMap;
 
-use goose_ir::split_conjunction;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::split_conjunction;
 use parquet::file::metadata::FileMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 
@@ -229,11 +229,14 @@ fn literal_like(
         return None;
     };
     match args.as_slice() {
-        [Expr::Column {
-            name,
-            data_type: DataType::Utf8,
-            ..
-        }, Expr::Literal(ScalarValue::Utf8(pattern))] => Some((name, predicate(pattern.clone()))),
+        [
+            Expr::Column {
+                name,
+                data_type: DataType::Utf8,
+                ..
+            },
+            Expr::Literal(ScalarValue::Utf8(pattern)),
+        ] => Some((name, predicate(pattern.clone()))),
         _ => None,
     }
 }
@@ -364,17 +367,17 @@ pub(super) fn scan_runtime_filters(filters: &[RuntimeFilter]) -> Vec<&RuntimeFil
         {
             continue;
         }
-        if rf.is_exact() {
-            if let Some(prev) = kept.iter_mut().find(|p| {
+        if rf.is_exact()
+            && let Some(prev) = kept.iter_mut().find(|p| {
                 p.column_name == rf.column_name
                     && p.logical_type() == rf.logical_type()
                     && p.kind == rf.kind
-            }) {
-                if prev.is_advisory() && !rf.is_advisory() {
-                    *prev = rf;
-                }
-                continue;
+            })
+        {
+            if prev.is_advisory() && !rf.is_advisory() {
+                *prev = rf;
             }
+            continue;
         }
         kept.push(rf);
     }
@@ -477,14 +480,14 @@ fn stage_rg_selectivity(
     let mut int_range: Option<(i128, i128)> = None;
     let mut sel = 1.0;
     for pred in preds {
-        if rg_bounds.is_some() {
-            if let Some((lo, hi)) = pred_int_interval(pred, dt) {
-                int_range = Some(match int_range {
-                    Some((a, b)) => (a.max(lo), b.min(hi)),
-                    None => (lo, hi),
-                });
-                continue;
-            }
+        if rg_bounds.is_some()
+            && let Some((lo, hi)) = pred_int_interval(pred, dt)
+        {
+            int_range = Some(match int_range {
+                Some((a, b)) => (a.max(lo), b.min(hi)),
+                None => (lo, hi),
+            });
+            continue;
         }
         sel *= match pred {
             EarlyPredicate::Runtime(rf) => estimate_rf_rg_selectivity(rf, col_stats),

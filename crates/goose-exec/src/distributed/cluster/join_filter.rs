@@ -16,22 +16,22 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use goose_ir::binary;
-use goose_ir::col_ref;
-use goose_ir::lit;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Partitioning;
 use goose_ir::ScalarValue;
 use goose_ir::TableScanSpec;
+use goose_ir::binary;
+use goose_ir::col_ref;
+use goose_ir::lit;
 use goose_vector::TableSource;
 
 use crate::distributed::protocol::KeyRange;
+use crate::planner::PhysicalPlan;
+use crate::planner::properties::LineageUse;
 use crate::planner::properties::join_exprs_are_infallible;
 use crate::planner::properties::probe_columns;
-use crate::planner::properties::LineageUse;
-use crate::planner::PhysicalPlan;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FilterKind {
@@ -727,13 +727,13 @@ mod tests {
 
     #[test]
     fn grouped_filter_uses_secondary_semijoin_key_only_through_safe_measures() {
-        use goose_ir::col;
+        use PhysicalPlan as P;
         use goose_ir::Field;
         use goose_ir::Schema;
+        use goose_ir::col;
         use goose_vector::MemoryTableSource;
         use goose_vector::RowVector;
         use goose_vector::Vector;
-        use PhysicalPlan as P;
         let ints = |names: &[&str]| {
             Schema::new(
                 names
@@ -853,11 +853,11 @@ mod tests {
 
     #[test]
     fn membership_follows_projected_build_keys_to_their_completed_source() {
-        use goose_ir::col;
-        use goose_ir::lit;
         use goose_ir::Field;
         use goose_ir::JoinType;
         use goose_ir::Schema;
+        use goose_ir::col;
+        use goose_ir::lit;
         let schema = |names: &[&str]| {
             Schema::new(
                 names
@@ -1076,14 +1076,16 @@ mod tests {
             assert_eq!(spec.key_sets[0].slot, 0);
             assert_eq!(spec.key_sets[0].words, part_set.words);
             // Both committed ranges still apply.
-            assert!(spec
-                .filters
-                .iter()
-                .any(|f| f.to_string().contains("partkey")));
-            assert!(spec
-                .filters
-                .iter()
-                .any(|f| f.to_string().contains("suppkey")));
+            assert!(
+                spec.filters
+                    .iter()
+                    .any(|f| f.to_string().contains("partkey"))
+            );
+            assert!(
+                spec.filters
+                    .iter()
+                    .any(|f| f.to_string().contains("suppkey"))
+            );
         }
     }
 
@@ -1194,9 +1196,9 @@ mod tests {
 
     #[test]
     fn all_slots_and_residual_bounds_extract_multi_key_and_cast_inequality() {
-        use goose_ir::col;
         use goose_ir::Field;
         use goose_ir::Schema;
+        use goose_ir::col;
         let left_schema = Schema::new(vec![
             Field::new("inv_item_sk", DataType::Int32, false),
             Field::new("inv_date_sk", DataType::Int32, false),

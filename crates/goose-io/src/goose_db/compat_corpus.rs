@@ -33,10 +33,10 @@ use goose_ir::ScalarValue;
 use goose_vector::Vector;
 
 use super::catalog_generated::goose::format as fb;
-use super::paged::write_zstd_dict_utf8_column;
-use super::paged::PageEntry;
 use super::paged::MAX_PAGE_SUB_BLOCK_BYTES;
 use super::paged::PAGE_INDEX_MAGIC;
+use super::paged::PageEntry;
+use super::paged::write_zstd_dict_utf8_column;
 use super::stripe::write_stripe;
 use super::*;
 

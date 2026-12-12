@@ -15,8 +15,8 @@
 use std::process::Command;
 use std::process::Output;
 
-use serde_json::json;
 use serde_json::Value;
+use serde_json::json;
 
 use crate::common::CliFixture;
 
@@ -195,19 +195,23 @@ fn named_iceberg_writes_survive_independent_cli_processes() {
         json!({"n":2})
     );
     let outside = fixture.0.join("outside");
-    assert!(!query(&format!(
-        "CREATE TABLE invalid(id BIGINT) LOCATION '{}'",
-        outside.display()
-    ))
-    .status
-    .success());
+    assert!(
+        !query(&format!(
+            "CREATE TABLE invalid(id BIGINT) LOCATION '{}'",
+            outside.display()
+        ))
+        .status
+        .success()
+    );
     assert!(!outside.exists());
-    assert!(!query(&format!(
-        "CREATE TABLE overlap(id BIGINT) LOCATION '{}/child'",
-        copy.display()
-    ))
-    .status
-    .success());
+    assert!(
+        !query(&format!(
+            "CREATE TABLE overlap(id BIGINT) LOCATION '{}/child'",
+            copy.display()
+        ))
+        .status
+        .success()
+    );
     assert!(!copy.join("child").exists());
 }
 
@@ -379,7 +383,9 @@ fn project_files_catalog_and_workspace_resolve_independently() {
             &format!("CREATE TABLE sequence_ids AS SELECT i FROM range({count}) AS r(i)"),
         ]);
     }
-    rows(&["COPY (SELECT * FROM sample.telemetry.events WHERE event_id < 0) TO './events/part.parquet'"]);
+    rows(&[
+        "COPY (SELECT * FROM sample.telemetry.events WHERE event_id < 0) TO './events/part.parquet'",
+    ]);
     let sample = "CALL sample_query('telemetry', 1)";
     assert_eq!(rows(&[sample]).len(), 24);
     assert!(error(&["SELECT * FROM events"]).contains("Table 'events' not found"));
@@ -387,9 +393,11 @@ fn project_files_catalog_and_workspace_resolve_independently() {
     rows(&["COPY (SELECT i AS local_id FROM range(4) AS r(i)) TO './events/part.parquet'"]);
     assert_eq!(rows(&[sample]).len(), 24);
     rows(&["new.goose", "CREATE TABLE events AS SELECT 88 AS id"]);
-    assert!(rows(&["new.goose", "SHOW TABLES"])
-        .iter()
-        .any(|row| row["table_name"] == "events"));
+    assert!(
+        rows(&["new.goose", "SHOW TABLES"])
+            .iter()
+            .any(|row| row["table_name"] == "events")
+    );
     assert_eq!(
         rows(&["new.goose", "SELECT id FROM events"]),
         [json!({"id":88})]

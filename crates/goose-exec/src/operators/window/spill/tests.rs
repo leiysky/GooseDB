@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_ir::WindowFrame;
 use goose_ir::col;
 use goose_ir::lit;
-use goose_ir::WindowFrame;
 use goose_vector::IoError;
 
 use super::*;
@@ -976,16 +976,18 @@ fn dropping_first_batch_or_compacting_prefix_keeps_shared_slab_charged() {
         .iter()
         .map(|b| batch_unique_bytes(b, &mut single_seen))
         .sum();
-    assert!(stage
-        .compact_prefix(
-            &mut batches,
-            &mut charges,
-            &mut single_seen,
-            &mut single_bytes,
-            4,
-            WindowFunc::Rank,
-        )
-        .unwrap());
+    assert!(
+        stage
+            .compact_prefix(
+                &mut batches,
+                &mut charges,
+                &mut single_seen,
+                &mut single_bytes,
+                4,
+                WindowFunc::Rank,
+            )
+            .unwrap()
+    );
     assert_eq!(batches.iter().map(RowVector::active_rows).sum::<usize>(), 4);
     if Arc::strong_count(&labels) > 1 {
         assert!(
@@ -1013,16 +1015,18 @@ fn dropping_first_batch_or_compacting_prefix_keeps_shared_slab_charged() {
         .iter()
         .map(|b| batch_unique_bytes(b, &mut seen))
         .sum();
-    assert!(stage
-        .compact_prefix(
-            &mut multi_batches,
-            &mut multi_charges,
-            &mut seen,
-            &mut buffered_bytes,
-            4,
-            WindowFunc::Rank,
-        )
-        .unwrap());
+    assert!(
+        stage
+            .compact_prefix(
+                &mut multi_batches,
+                &mut multi_charges,
+                &mut seen,
+                &mut buffered_bytes,
+                4,
+                WindowFunc::Rank,
+            )
+            .unwrap()
+    );
     assert_eq!(
         multi_batches
             .iter()

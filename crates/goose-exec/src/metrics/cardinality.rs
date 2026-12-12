@@ -16,11 +16,11 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Write;
 
-use goose_ir::stats::cardinality::profile_cardinalities;
-use goose_ir::stats::cardinality::LogicalCardinalities;
-use goose_ir::stats::Estimate;
 use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
+use goose_ir::stats::Estimate;
+use goose_ir::stats::cardinality::LogicalCardinalities;
+use goose_ir::stats::cardinality::profile_cardinalities;
 
 use super::ExecutionProfile;
 use super::ExecutionProfileNode;
@@ -162,16 +162,14 @@ impl CardinalityProfile {
         // An exact pushed predicate can disappear from the physical pipeline. Its
         // presence in both the logical filter and the scan leaves the same domain
         // for the parent. Retain the filter's own estimate when it does execute.
-        if let L::Filter { input, predicate } = p {
-            if let L::TableScan(scan) = input.as_ref() {
-                if scans.get(scan.table_name.as_str()) == Some(&1)
-                    && goose_ir::split_conjunction(predicate.clone())
-                        .iter()
-                        .all(|e| scan.filters.contains(e))
-                {
-                    self.pushed_filters.insert(key.clone());
-                }
-            }
+        if let L::Filter { input, predicate } = p
+            && let L::TableScan(scan) = input.as_ref()
+            && scans.get(scan.table_name.as_str()) == Some(&1)
+            && goose_ir::split_conjunction(predicate.clone())
+                .iter()
+                .all(|e| scan.filters.contains(e))
+        {
+            self.pushed_filters.insert(key.clone());
         }
         let domain = if self.pushed_filters.contains(&key) {
             key.1[0]
@@ -440,13 +438,13 @@ mod tests {
                 None
             }
         }
-        use goose_ir::col;
-        use goose_ir::is_not_null;
-        use goose_ir::is_null;
         use goose_ir::DataType;
         use goose_ir::Field;
         use goose_ir::Schema;
         use goose_ir::TableScanSpec;
+        use goose_ir::col;
+        use goose_ir::is_not_null;
+        use goose_ir::is_null;
         let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
         let mut scan = TableScanSpec::new("t", schema.clone());
         let pushed = is_not_null(col("k"));
@@ -461,17 +459,21 @@ mod tests {
             1
         );
         let partial = filter(pushed.and(is_null(col("k"))));
-        assert!(CardinalityProfile::new(&partial, &Stats)
-            .pushed_filters
-            .is_empty());
+        assert!(
+            CardinalityProfile::new(&partial, &Stats)
+                .pushed_filters
+                .is_empty()
+        );
         let repeated = LogicalPlan::Union {
             inputs: vec![full, partial],
             schema,
             all: true,
         };
-        assert!(CardinalityProfile::new(&repeated, &Stats)
-            .pushed_filters
-            .is_empty());
+        assert!(
+            CardinalityProfile::new(&repeated, &Stats)
+                .pushed_filters
+                .is_empty()
+        );
     }
 
     #[test]

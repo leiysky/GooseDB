@@ -16,9 +16,9 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 use asyncband::event::ManualResetEvent;
@@ -32,15 +32,15 @@ use parquet::file::reader::ChunkReader;
 use parquet::file::reader::Length;
 use tokio::task::JoinSet;
 
-use super::io_deadline;
-use super::prepare_coalesced_requests;
-use super::reassemble_span_into_outputs;
-use super::scope_io;
 use super::BoxFuture;
 use super::ByteRange;
 use super::CoalesceOptions;
 use super::ObjectStore;
 use super::ObjectStoreMetrics;
+use super::io_deadline;
+use super::prepare_coalesced_requests;
+use super::reassemble_span_into_outputs;
+use super::scope_io;
 use crate::error::IoError;
 use crate::pread::PreadFile;
 
@@ -211,10 +211,10 @@ struct SimulatedObjectStoreInner {
 impl SimulatedObjectStoreInner {
     fn open_or_get_file(&self, path: &Path) -> exn::Result<(u64, PreadFile), IoError> {
         let (_, version) = crate::caching::file_version(path)?;
-        if let Some((stamp, f)) = self.files.read().get(path) {
-            if *stamp == version {
-                return Ok((version, f.clone()));
-            }
+        if let Some((stamp, f)) = self.files.read().get(path)
+            && *stamp == version
+        {
+            return Ok((version, f.clone()));
         }
         let mut files = self.files.write();
         if let Some((stamp, f)) = files.get(path) {

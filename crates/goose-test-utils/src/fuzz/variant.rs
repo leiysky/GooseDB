@@ -18,10 +18,10 @@ use std::cmp::Ordering;
 use std::hash::BuildHasher;
 use std::hash::RandomState;
 
-use goose_ir::variant::parse_json;
 use goose_ir::variant::VariantPath;
 use goose_ir::variant::VariantRef;
 use goose_ir::variant::VariantValue;
+use goose_ir::variant::parse_json;
 
 /// Upper bound on nodes visited per input so pathological fan-out stays cheap.
 const MAX_VISITED_NODES: usize = 4096;
@@ -50,10 +50,10 @@ pub fn fuzz_once(data: &[u8]) {
             .unwrap_or_else(|err| panic!("rendered JSON {rendered:?} does not parse: {err}"));
         assert_eq!(reparsed, value, "JSON round trip changed {rendered:?}");
     }
-    if let Ok(path) = VariantPath::parse(&text) {
-        if let Ok(value) = parse_json(r#"{"a":[1,{"b":null}],"c":"d"}"#) {
-            let _ = value.as_ref().navigate(&path);
-        }
+    if let Ok(path) = VariantPath::parse(&text)
+        && let Ok(value) = parse_json(r#"{"a":[1,{"b":null}],"c":"d"}"#)
+    {
+        let _ = value.as_ref().navigate(&path);
     }
 }
 

@@ -154,10 +154,10 @@ fn first_max_index(
 ) -> Option<usize> {
     let mut best: Option<(usize, u64)> = None;
     for (i, s) in samples.iter().enumerate() {
-        if let Some(v) = get(s) {
-            if best.is_none_or(|(_, max_v)| v > max_v) {
-                best = Some((i, v));
-            }
+        if let Some(v) = get(s)
+            && best.is_none_or(|(_, max_v)| v > max_v)
+        {
+            best = Some((i, v));
         }
     }
     best.map(|(i, _)| i)

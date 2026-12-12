@@ -164,11 +164,11 @@ impl ErrorReport {
     /// Enforce hard byte and frame caps before wire/HTTP emission.
     pub fn enforce_bounds(&mut self) {
         let cap_opt = |field: &mut Option<String>, truncated: &mut bool| {
-            if let Some(value) = field {
-                if value.len() > MAX_ERROR_CONTEXT_FIELD_BYTES {
-                    *value = truncate_utf8(value, MAX_ERROR_CONTEXT_FIELD_BYTES);
-                    *truncated = true;
-                }
+            if let Some(value) = field
+                && value.len() > MAX_ERROR_CONTEXT_FIELD_BYTES
+            {
+                *value = truncate_utf8(value, MAX_ERROR_CONTEXT_FIELD_BYTES);
+                *truncated = true;
             }
         };
         cap_opt(&mut self.context.query_id, &mut self.truncated);
@@ -649,11 +649,11 @@ mod tests {
 
     #[test]
     fn error_category_and_retryability_cover_all_codes() {
-        use super::sanitize_source_location;
         use super::ErrorCategory;
         use super::ErrorContext;
         use super::ErrorFrame;
         use super::ErrorReport;
+        use super::sanitize_source_location;
 
         assert_eq!(ErrorCode::InvalidSql.category(), ErrorCategory::User);
         assert!(!ErrorCode::InvalidSql.is_retryable());
@@ -714,11 +714,13 @@ mod tests {
         assert!(report.causes.len() <= super::MAX_ERROR_CAUSE_FRAMES);
         assert!(report.message.len() <= super::MAX_ERROR_FRAME_MESSAGE_BYTES * 4);
         assert!(report.estimated_bytes() <= super::MAX_ERROR_REPORT_BYTES);
-        assert!(report.causes.iter().all(|f| f
-            .location
-            .as_deref()
-            .unwrap_or("")
-            .starts_with("crates/")));
+        assert!(
+            report.causes.iter().all(|f| f
+                .location
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("crates/"))
+        );
         let trace = report.format_trace();
         assert!(trace.contains("query=q-42"));
         assert!(trace.contains("stage=3"));

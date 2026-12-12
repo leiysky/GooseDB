@@ -409,7 +409,7 @@ impl<'a> FastPageScanner<'a> {
                         None => {
                             return Err(FastPageError::Invalid(
                                 "Missing DictionaryPageHeader.encoding".into(),
-                            ))
+                            ));
                         }
                     }
                     kind = Some(RawPageKind::Dictionary { num_values: nv });
@@ -513,7 +513,7 @@ impl<'a> FastPageScanner<'a> {
             (0..=3, _) => {
                 return Err(FastPageError::Invalid(
                     "Page type disagrees with its header".into(),
-                ))
+                ));
             }
             _ => return Err(FastPageError::Fallback),
         };

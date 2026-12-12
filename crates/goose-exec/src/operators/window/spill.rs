@@ -25,11 +25,11 @@ mod tests;
 
 use std::sync::atomic::AtomicBool;
 
-use goose_ir::hash::TableSet;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::SortExpr;
+use goose_ir::hash::TableSet;
 use goose_vector::MutableBuffer;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
@@ -41,15 +41,15 @@ use self::ordered::*;
 use self::runs::*;
 use super::*;
 use crate::metrics::OperatorMetrics;
-use crate::operators::sort::compare_vector_row_to_scalar;
-use crate::operators::sort::finish_sort_states;
 use crate::operators::sort::FinishSortParams;
 use crate::operators::sort::LocalSortState;
-use crate::spill_buffer::charge_batch;
-use crate::spill_buffer::finish_spill_partitions;
+use crate::operators::sort::compare_vector_row_to_scalar;
+use crate::operators::sort::finish_sort_states;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::PartitionResult;
 use crate::spill_buffer::SpillableBatchBuffer;
+use crate::spill_buffer::charge_batch;
+use crate::spill_buffer::finish_spill_partitions;
 
 const MAX_SPILL_DEPTH: usize = 6;
 

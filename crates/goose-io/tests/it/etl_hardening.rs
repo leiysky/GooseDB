@@ -14,10 +14,6 @@
 
 use std::sync::Arc;
 
-use goose_io::commit_sink;
-use goose_io::discover_parquet_files;
-use goose_io::new_run_id;
-use goose_io::staging_dir_for;
 use goose_io::AdaptiveEncoderConfig;
 use goose_io::AdaptiveParquetWriter;
 use goose_io::DriverSinkOutcome;
@@ -27,6 +23,10 @@ use goose_io::SinkConfig;
 use goose_io::SinkFormat;
 use goose_io::SinkWriteMode;
 use goose_io::TableSource;
+use goose_io::commit_sink;
+use goose_io::discover_parquet_files;
+use goose_io::new_run_id;
+use goose_io::staging_dir_for;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -339,14 +339,14 @@ fn iceberg_append_rejects_dangling_default_spec_id() {
 
 #[test]
 fn iceberg_replace_keeps_next_row_id_and_append_preserves_delete_summaries() {
+    use goose_io::CompactionGroupTask;
+    use goose_io::DataCompactionConfig;
     use goose_io::commit_data_compaction;
     use goose_io::execute_compaction_group;
     use goose_io::new_run_id;
     use goose_io::plan_data_compaction;
     use goose_io::rewrite_manifests;
     use goose_io::staging_dir_for;
-    use goose_io::CompactionGroupTask;
-    use goose_io::DataCompactionConfig;
 
     let root = TestDir::new("etl-hardening");
     let table_dir = root.join("v3_replace");

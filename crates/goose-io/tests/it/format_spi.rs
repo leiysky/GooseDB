@@ -16,20 +16,20 @@
 pub(super) mod bcol;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use bcol::dataset;
-use bcol::encode_file;
 use bcol::BcolDriver;
 use bcol::BcolSource;
+use bcol::dataset;
+use bcol::encode_file;
+use goose_io::FormatRegistry;
+use goose_io::HttpUrlPolicy;
+use goose_io::LocationPolicy;
 use goose_io::credentials::StorageCredentials;
 use goose_io::open_any_location_with_registry;
 use goose_io::open_with_format;
 use goose_io::run_io;
-use goose_io::FormatRegistry;
-use goose_io::HttpUrlPolicy;
-use goose_io::LocationPolicy;
 use goose_ir::ErrorCode;
 
 use crate::common::TestDir;
@@ -51,11 +51,13 @@ fn custom_directory_commit_is_reentrant_and_preserves_unrecognized_entries() {
         .with_credentials(StorageCredentials::default().with_location_policy(
             LocationPolicy::confined(vec![dir.path().canonicalize().unwrap()]),
         ));
-    assert!(goose_io::SinkConfig {
-        target_path: dir.join("alias.PARQUET"),
-        ..config.clone()
-    }
-    .is_single_file_target());
+    assert!(
+        goose_io::SinkConfig {
+            target_path: dir.join("alias.PARQUET"),
+            ..config.clone()
+        }
+        .is_single_file_target()
+    );
     let (schema, _) = dataset(2, 5);
     let error = goose_io::commit_sink(&config, &schema, Vec::new()).unwrap_err();
     assert_eq!(error.code, ErrorCode::CasConflict);
@@ -144,10 +146,12 @@ fn builtin_priority_and_custom_extension_and_magic() {
         &registry,
     )
     .unwrap();
-    assert!(opened
-        .as_any()
-        .downcast_ref::<goose_io::ParquetTableSource>()
-        .is_some());
+    assert!(
+        opened
+            .as_any()
+            .downcast_ref::<goose_io::ParquetTableSource>()
+            .is_some()
+    );
     assert_eq!(driver.opens.load(Ordering::Relaxed), 3);
 }
 
@@ -159,10 +163,9 @@ fn confinement_and_ssrf_fail_before_driver_open() {
     let driver = Arc::new(BcolDriver::default());
     registry.register(driver.clone()).unwrap();
     let credentials =
-        StorageCredentials::default().with_location_policy(LocationPolicy::confined(vec![dir
-            .path()
-            .canonicalize()
-            .unwrap()]));
+        StorageCredentials::default().with_location_policy(LocationPolicy::confined(vec![
+            dir.path().canonicalize().unwrap(),
+        ]));
     let outside_path = outside.join("forbidden.bcol");
 
     for location in [
@@ -357,7 +360,10 @@ async fn direct_http_custom_extension_and_magic_do_not_list() {
                 let end = end.parse::<usize>().unwrap();
                 let reply = format!(
                     "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
-                    end - start + 1, start, end, bytes.len()
+                    end - start + 1,
+                    start,
+                    end,
+                    bytes.len()
                 );
                 socket.write_all(reply.as_bytes()).await.unwrap();
                 socket.write_all(&bytes[start..=end]).await.unwrap();
@@ -386,9 +392,11 @@ async fn direct_http_custom_extension_and_magic_do_not_list() {
     .await
     .unwrap();
     let requests = requests.lock().unwrap();
-    assert!(requests
-        .iter()
-        .all(|(path, _)| matches!(path.as_str(), "/file.bcol" | "/opaque?fixture=only")));
+    assert!(
+        requests
+            .iter()
+            .all(|(path, _)| matches!(path.as_str(), "/file.bcol" | "/opaque?fixture=only"))
+    );
     let opaque = requests
         .iter()
         .filter(|(path, _)| path.starts_with("/opaque"))
@@ -399,9 +407,9 @@ async fn direct_http_custom_extension_and_magic_do_not_list() {
 
 #[test]
 fn worker_applies_custom_stage_location_policy_before_decoding() {
-    use goose_io::encode_custom_stage_source;
     use goose_io::IoStorageProvider;
     use goose_io::WorkerStorageProvider;
+    use goose_io::encode_custom_stage_source;
 
     let dir = TestDir::new("bcol-worker-policy");
     let outside = TestDir::new("bcol-worker-denied").join("data.bcol");
@@ -565,10 +573,9 @@ fn local_parquet_snapshots_follow_files_and_authority() {
     assert!(Arc::ptr_eq(&single, &load(&first)));
     let restricted = credentials
         .clone()
-        .with_location_policy(LocationPolicy::confined(vec![dir
-            .path()
-            .canonicalize()
-            .unwrap()]));
+        .with_location_policy(LocationPolicy::confined(vec![
+            dir.path().canonicalize().unwrap(),
+        ]));
     assert!(!Arc::ptr_eq(&single, &open(&first, restricted).unwrap()));
     let denied = credentials
         .clone()

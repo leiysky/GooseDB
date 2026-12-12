@@ -39,19 +39,18 @@ pub(crate) fn remote_title(message: &str) -> &str {
     }
 
     let mut title = message;
-    if let Some((prefix, tail)) = title.rsplit_once(" (related expression at line ") {
-        if tail
+    if let Some((prefix, tail)) = title.rsplit_once(" (related expression at line ")
+        && tail
             .strip_suffix(')')
             .is_some_and(|pos| coordinates(pos, ", column "))
-        {
-            title = prefix;
-        }
+    {
+        title = prefix;
     }
     for (start, separator) in [(" at line ", ", column "), (" at Line: ", ", Column: ")] {
-        if let Some((prefix, pos)) = title.rsplit_once(start) {
-            if coordinates(pos, separator) {
-                return prefix;
-            }
+        if let Some((prefix, pos)) = title.rsplit_once(start)
+            && coordinates(pos, separator)
+        {
+            return prefix;
         }
     }
     message

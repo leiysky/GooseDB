@@ -16,11 +16,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::col_ref;
-use goose_ir::combine_conjunction;
-use goose_ir::next_column_id;
-use goose_ir::properties::is_substitutable_eq_type;
-use goose_ir::split_conjunction;
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -30,6 +25,11 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
+use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
+use goose_ir::next_column_id;
+use goose_ir::properties::is_substitutable_eq_type;
+use goose_ir::split_conjunction;
 
 use super::super::bindings::canonical;
 use super::super::bindings::map_columns;

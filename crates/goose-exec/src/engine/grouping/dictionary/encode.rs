@@ -14,13 +14,13 @@
 
 //! Serial and parallel UTF-8 build-payload dictionary encoding.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
-use goose_ir::hash::TableMap;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_ir::hash::TableMap;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;

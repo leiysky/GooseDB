@@ -26,12 +26,12 @@ use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
+use rustyline::ColorMode;
+use rustyline::Config;
 use rustyline::history::History;
 use rustyline::history::MemHistory;
 use rustyline::history::SearchDirection;
 use rustyline::history::SearchResult;
-use rustyline::ColorMode;
-use rustyline::Config;
 
 use crate::error::CliError;
 

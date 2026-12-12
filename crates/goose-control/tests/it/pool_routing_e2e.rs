@@ -16,12 +16,12 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use asyncband::shutdown as async_shutdown;
@@ -35,9 +35,9 @@ use goose_control::PoolConfig;
 use goose_control::RoutingMode;
 use goose_control::WorkerLifecycleState;
 use goose_control::WorkerProvisioner;
+use goose_io::BoxFuture;
 use goose_io::credentials::StorageCredentials;
 use goose_io::write_parquet_file;
-use goose_io::BoxFuture;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;

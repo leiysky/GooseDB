@@ -15,13 +15,13 @@
 //! Pull-based committed shuffle stream, coalesced object-store/TCP prefetching, and TTFF tracking.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
-use goose_vector::decode_row_vector_chunk;
 use goose_vector::RowVector;
+use goose_vector::decode_row_vector_chunk;
 use parking_lot::Mutex;
 
 use super::peer_feedback::RemoteReads;
@@ -156,28 +156,27 @@ pub(super) fn committed_chunks_for_store(
         while end < items.len() && (items[end].0.attempt, items[end].0.fragment) == key {
             end += 1;
         }
-        if end - i > 1 {
-            if let Some(seg) = segments.get(&key).filter(|s| s.inline()) {
-                let mut keyed: Option<Vec<(u64, (ChunkRun, u64))>> =
-                    Some(Vec::with_capacity(end - i));
-                for &item in &items[i..end] {
-                    match seg.extent(item.0, item.1) {
-                        Ok(ext) => {
-                            if let Some(v) = &mut keyed {
-                                v.push((ext.start, item));
-                            }
+        if end - i > 1
+            && let Some(seg) = segments.get(&key).filter(|s| s.inline())
+        {
+            let mut keyed: Option<Vec<(u64, (ChunkRun, u64))>> = Some(Vec::with_capacity(end - i));
+            for &item in &items[i..end] {
+                match seg.extent(item.0, item.1) {
+                    Ok(ext) => {
+                        if let Some(v) = &mut keyed {
+                            v.push((ext.start, item));
                         }
-                        Err(_) => {
-                            keyed = None;
-                            break;
-                        }
+                    }
+                    Err(_) => {
+                        keyed = None;
+                        break;
                     }
                 }
-                if let Some(mut v) = keyed {
-                    v.sort_unstable_by_key(|(start, _)| *start);
-                    for (dst, (_, item)) in items[i..end].iter_mut().zip(v) {
-                        *dst = item;
-                    }
+            }
+            if let Some(mut v) = keyed {
+                v.sort_unstable_by_key(|(start, _)| *start);
+                for (dst, (_, item)) in items[i..end].iter_mut().zip(v) {
+                    *dst = item;
                 }
             }
         }
@@ -835,19 +834,18 @@ pub(super) fn run_prefetch_worker(inner: Arc<CommittedInner>) {
                 }
             }
             ReadRequest::Single(run, seq) => {
-                if let ChunkSource::Worker { retained, .. } = &inner.source {
-                    if let Some(batch) =
+                if let ChunkSource::Worker { retained, .. } = &inner.source
+                    && let Some(batch) =
                         retained.local_batch(inner.job, (run.attempt, run.bucket, seq))
-                    {
-                        let mut cur = inner.cursor.lock();
-                        if inner.prefetch_stopped.load(Ordering::Acquire) {
-                            drop(cur);
-                            return;
-                        }
-                        cur.ready
-                            .push_back((batch, MemoryReservation::new(None, "LocalRetained")));
-                        continue;
+                {
+                    let mut cur = inner.cursor.lock();
+                    if inner.prefetch_stopped.load(Ordering::Acquire) {
+                        drop(cur);
+                        return;
                     }
+                    cur.ready
+                        .push_back((batch, MemoryReservation::new(None, "LocalRetained")));
+                    continue;
                 }
                 let peer = inner.peers.get(&run.fragment);
                 match inner.source.read(
@@ -1094,28 +1092,28 @@ impl CommittedStream {
         {
             return;
         }
-        if let ChunkSource::Store { segments } = &self.inner.source {
-            if let Some(first_seg) = segments.values().next() {
-                // Hold Weak refs only to cursor/cv so a late notify callback on goose-io
-                // never extends CommittedInner (or its Segment pool reservations) past Drop.
-                let weak_cursor = Arc::downgrade(&self.inner.cursor);
-                let weak_cv = Arc::downgrade(&self.inner.cv);
-                let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    if let (Some(cursor), Some(cv)) = (weak_cursor.upgrade(), weak_cv.upgrade()) {
-                        let _guard = cursor.lock();
-                        cv.notify_all();
-                    }
-                });
-                if let Some(prefetcher) = first_seg
-                    .store()
-                    .open_range_prefetcher(STORE_PREFETCH_WORKERS, notify)
-                {
-                    *runtime = PrefetchRuntime::AsyncStore(Arc::new(AsyncStorePrefetch {
-                        prefetcher,
-                        pending: Mutex::new((0, HashMap::new())),
-                    }));
-                    return;
+        if let ChunkSource::Store { segments } = &self.inner.source
+            && let Some(first_seg) = segments.values().next()
+        {
+            // Hold Weak refs only to cursor/cv so a late notify callback on goose-io
+            // never extends CommittedInner (or its Segment pool reservations) past Drop.
+            let weak_cursor = Arc::downgrade(&self.inner.cursor);
+            let weak_cv = Arc::downgrade(&self.inner.cv);
+            let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if let (Some(cursor), Some(cv)) = (weak_cursor.upgrade(), weak_cv.upgrade()) {
+                    let _guard = cursor.lock();
+                    cv.notify_all();
                 }
+            });
+            if let Some(prefetcher) = first_seg
+                .store()
+                .open_range_prefetcher(STORE_PREFETCH_WORKERS, notify)
+            {
+                *runtime = PrefetchRuntime::AsyncStore(Arc::new(AsyncStorePrefetch {
+                    prefetcher,
+                    pending: Mutex::new((0, HashMap::new())),
+                }));
+                return;
             }
         }
         let num_workers = if is_store {
@@ -1166,10 +1164,10 @@ impl ExchangeBatchStream for CommittedStream {
                         cur.delivered += 1;
                         return Ok(Some(b));
                     }
-                    if let Some(err) = cur.prefetch_error.clone() {
-                        if cur.encoded.is_empty() {
-                            return Err(exn::Exn::new(err));
-                        }
+                    if let Some(err) = cur.prefetch_error.clone()
+                        && cur.encoded.is_empty()
+                    {
+                        return Err(exn::Exn::new(err));
                     }
                     // A driver must drain ready frames before starting another decode.
                     // Small query pools share one decode window across consumer drivers.
@@ -1299,12 +1297,11 @@ fn execute_claimed_request(
             first
         }
         ReadRequest::Single(run, seq) => {
-            if let ChunkSource::Worker { retained, .. } = &inner.source {
-                if let Some(batch) = retained.local_batch(inner.job, (run.attempt, run.bucket, seq))
-                {
-                    inner.cursor.lock().delivered += 1;
-                    return Ok(Some(batch));
-                }
+            if let ChunkSource::Worker { retained, .. } = &inner.source
+                && let Some(batch) = retained.local_batch(inner.job, (run.attempt, run.bucket, seq))
+            {
+                inner.cursor.lock().delivered += 1;
+                return Ok(Some(batch));
             }
             inner.source.read(
                 inner.job,

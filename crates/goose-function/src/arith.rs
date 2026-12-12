@@ -18,9 +18,6 @@ use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
-use goose_vector::eval_abs as vec_eval_abs;
-use goose_vector::eval_binary as vec_eval_binary;
-use goose_vector::eval_unary_neg as vec_eval_unary_neg;
 use goose_vector::ConcreteVector;
 use goose_vector::Decimal128;
 use goose_vector::Decimal128Type;
@@ -29,6 +26,9 @@ use goose_vector::Int32Type;
 use goose_vector::Int64Type;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
+use goose_vector::eval_abs as vec_eval_abs;
+use goose_vector::eval_binary as vec_eval_binary;
+use goose_vector::eval_unary_neg as vec_eval_unary_neg;
 
 use crate::cast::eval_cast;
 use crate::error::FunctionError;
@@ -350,11 +350,7 @@ fn round_float(x: f64, digits: i64) -> f64 {
         } else {
             (-scaled).mul_add(factor, magnitude) < 0.
         };
-        if below {
-            scaled.floor()
-        } else {
-            scaled.ceil()
-        }
+        if below { scaled.floor() } else { scaled.ceil() }
     } else {
         scaled.round()
     };

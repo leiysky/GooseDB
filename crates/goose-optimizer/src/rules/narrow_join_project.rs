@@ -15,9 +15,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::col_ref;
-use goose_ir::next_column_id;
-use goose_ir::transform_plan_up;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -26,6 +23,9 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::col_ref;
+use goose_ir::next_column_id;
+use goose_ir::transform_plan_up;
 use stacksafe::stacksafe;
 
 use crate::OptimizerRule;
@@ -344,13 +344,14 @@ fn try_narrow_side(
         while let Some(ci) = stack.pop() {
             comp_cands.push(ci);
             for &slot in &candidates[ci].right_slots {
-                if !pinned_slots.contains(&slot) && comp_freed.insert(slot) {
-                    if let Some(neighbors) = slot_to_cands.get(&slot) {
-                        for &ni in neighbors {
-                            if !visited[ni] {
-                                visited[ni] = true;
-                                stack.push(ni);
-                            }
+                if !pinned_slots.contains(&slot)
+                    && comp_freed.insert(slot)
+                    && let Some(neighbors) = slot_to_cands.get(&slot)
+                {
+                    for &ni in neighbors {
+                        if !visited[ni] {
+                            visited[ni] = true;
+                            stack.push(ni);
                         }
                     }
                 }

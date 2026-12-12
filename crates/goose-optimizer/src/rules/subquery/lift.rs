@@ -16,16 +16,6 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::cast;
-use goose_ir::col_ref;
-use goose_ir::combine_conjunction;
-use goose_ir::is_null;
-use goose_ir::lit;
-use goose_ir::map_expr_children;
-use goose_ir::next_column_id;
-use goose_ir::split_conjunction;
-use goose_ir::transform_plan_up;
-use goose_ir::unary;
 use goose_ir::ColumnKey;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -38,7 +28,20 @@ use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::UnaryOp;
 use goose_ir::WindowExpr;
+use goose_ir::cast;
+use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
+use goose_ir::is_null;
+use goose_ir::lit;
+use goose_ir::map_expr_children;
+use goose_ir::next_column_id;
+use goose_ir::split_conjunction;
+use goose_ir::transform_plan_up;
+use goose_ir::unary;
 
+use super::Kind;
+use super::Pulled;
+use super::Rewrite;
 use super::bind_outer;
 use super::conditional;
 use super::has_outer;
@@ -48,9 +51,6 @@ use super::project;
 use super::restore;
 use super::split_correlation_predicates;
 use super::substitute;
-use super::Kind;
-use super::Pulled;
-use super::Rewrite;
 use crate::rules::bindings::unalias;
 use crate::rules::bindings::wrap_filter;
 
@@ -362,10 +362,9 @@ impl Rewrite {
             order_by,
             ..
         } = target
+            && self.guard_filtered_arguments(args, order_by, filter, input)?
         {
-            if self.guard_filtered_arguments(args, order_by, filter, input)? {
-                return Ok(e);
-            }
+            return Ok(e);
         }
         self.expr(e, input)
     }
@@ -488,26 +487,24 @@ impl Rewrite {
             args,
             ..
         } = &mut node
+            && args.iter().skip(1).any(|a| a.any_expr(&mut is_subquery))
         {
-            if args.iter().skip(1).any(|a| a.any_expr(&mut is_subquery)) {
-                // COALESCE reads an argument only where every earlier one is NULL.
-                let mut remaining = guard.cloned().unwrap_or_else(|| lit(true));
-                let last = args.len() - 1;
-                for (i, arg) in args.iter_mut().enumerate() {
-                    let scope = if i == 0 { guard } else { Some(&remaining) };
-                    let value = self.guarded_expr(arg.take(), input, scope)?;
-                    if i == last {
-                        *arg = value;
-                        break;
-                    }
-                    let null = lit(ScalarValue::Null(value.get_type()));
-                    let slot =
-                        self.guard_slot(input, conditional(remaining.clone(), value, null))?;
-                    remaining = self.guard_slot(input, remaining.and(is_null(slot.clone())))?;
-                    *arg = slot;
+            // COALESCE reads an argument only where every earlier one is NULL.
+            let mut remaining = guard.cloned().unwrap_or_else(|| lit(true));
+            let last = args.len() - 1;
+            for (i, arg) in args.iter_mut().enumerate() {
+                let scope = if i == 0 { guard } else { Some(&remaining) };
+                let value = self.guarded_expr(arg.take(), input, scope)?;
+                if i == last {
+                    *arg = value;
+                    break;
                 }
-                return Ok(node);
+                let null = lit(ScalarValue::Null(value.get_type()));
+                let slot = self.guard_slot(input, conditional(remaining.clone(), value, null))?;
+                remaining = self.guard_slot(input, remaining.and(is_null(slot.clone())))?;
+                *arg = slot;
             }
+            return Ok(node);
         }
         let mut node = map_expr_children(node, |e| {
             self.guarded_expr(e, input, guard).map(Transformed::yes)
@@ -570,10 +567,11 @@ impl Rewrite {
             }
             _ => return Ok(node),
         };
-        if kind == Kind::Scalar && guard.is_none() {
-            if let Some(value) = self.scalar_window(input, &inner) {
-                return Ok(value);
-            }
+        if kind == Kind::Scalar
+            && guard.is_none()
+            && let Some(value) = self.scalar_window(input, &inner)
+        {
+            return Ok(value);
         }
         let (join, value) =
             self.attach_selected(input.take(), inner, kind, negative, probe, (false, guard))?;

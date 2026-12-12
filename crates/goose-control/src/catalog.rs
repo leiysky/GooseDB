@@ -21,14 +21,14 @@ use std::sync::Arc;
 use goose_dataframe::SessionContext;
 use goose_dataframe::StorageCredentials;
 use goose_exec::ExecutionConfig;
-use goose_io::discover_parquet_files;
-use goose_io::iceberg::metadata::is_iceberg_table_dir;
-use goose_io::iceberg::metadata::IcebergTableMetadata;
-use goose_io::mounts::MountKind;
-use goose_io::mounts::MountSpec;
 use goose_io::IcebergTableSource;
 use goose_io::ParquetTableSource;
 use goose_io::TableSource;
+use goose_io::discover_parquet_files;
+use goose_io::iceberg::metadata::IcebergTableMetadata;
+use goose_io::iceberg::metadata::is_iceberg_table_dir;
+use goose_io::mounts::MountKind;
+use goose_io::mounts::MountSpec;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
@@ -38,9 +38,9 @@ use parking_lot::RwLock;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::catalog_refresh::FileStamp;
 use crate::ControlError;
 use crate::ControlPlane;
+use crate::catalog_refresh::FileStamp;
 #[path = "maintenance.rs"]
 mod maintenance;
 #[path = "catalog_registration.rs"]
@@ -564,10 +564,11 @@ impl CatalogState {
             plan: &LogicalPlan,
             effective: &std::collections::HashMap<String, Arc<dyn TableSource>>,
         ) -> bool {
-            if let LogicalPlan::Sink { spec, .. } = plan {
-                if spec.format != SinkFormat::Memory && is_relative_local_sink(&spec.target_path) {
-                    return false;
-                }
+            if let LogicalPlan::Sink { spec, .. } = plan
+                && spec.format != SinkFormat::Memory
+                && is_relative_local_sink(&spec.target_path)
+            {
+                return false;
             }
             if let LogicalPlan::TableScan(spec) = plan {
                 return effective

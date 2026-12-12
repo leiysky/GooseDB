@@ -24,8 +24,8 @@ use goose_ir::Schema;
 
 use super::SchemaProvider;
 use super::SqlStatement;
-use crate::sql_to_plan;
 use crate::SqlError;
+use crate::sql_to_plan;
 
 pub(super) struct TestCatalog(HashMap<String, Schema>);
 

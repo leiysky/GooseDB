@@ -189,14 +189,14 @@ pub(crate) fn to_arrow_schema_with_field_ids(
     schema: &Schema,
     field_ids: Option<&[i32]>,
 ) -> exn::Result<ArrowSchema, IoError> {
-    if let Some(ids) = field_ids {
-        if ids.len() != schema.fields.len() {
-            return Err(exn::Exn::new(IoError::data_corruption(format!(
-                "Parquet field_id count ({}) does not match schema length ({})",
-                ids.len(),
-                schema.fields.len()
-            ))));
-        }
+    if let Some(ids) = field_ids
+        && ids.len() != schema.fields.len()
+    {
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Parquet field_id count ({}) does not match schema length ({})",
+            ids.len(),
+            schema.fields.len()
+        ))));
     }
     let fields: exn::Result<Vec<ArrowField>, IoError> = schema
         .fields

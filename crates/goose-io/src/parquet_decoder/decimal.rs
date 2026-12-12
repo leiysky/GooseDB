@@ -271,7 +271,7 @@ pub(super) fn gather_plain(
         _ => {
             return Err(exn::Exn::new(IoError::data_corruption(
                 "Invalid decimal storage",
-            )))
+            )));
         }
     };
     let bytes = page
@@ -802,15 +802,17 @@ mod tests {
         assert!(
             gather_nullable_integer(&bm2, &bad[..1], 0..2, None, i32::from_le_bytes, 2, 0).is_err()
         );
-        assert!(gather_nullable_integer(
-            &bm2,
-            &bad[..1],
-            0..2,
-            Some((&[0, 1], 0, 0)),
-            i32::from_le_bytes,
-            2,
-            0
-        )
-        .is_err());
+        assert!(
+            gather_nullable_integer(
+                &bm2,
+                &bad[..1],
+                0..2,
+                Some((&[0, 1], 0, 0)),
+                i32::from_le_bytes,
+                2,
+                0
+            )
+            .is_err()
+        );
     }
 }

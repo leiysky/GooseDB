@@ -14,14 +14,14 @@
 
 use std::collections::HashMap;
 
-use goose_ir::properties::expr_numeric_bound;
-use goose_ir::properties::NumericBound;
-use goose_ir::stats::cardinality::estimate_with_evidence;
 use goose_ir::BinaryOp;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
+use goose_ir::properties::NumericBound;
+use goose_ir::properties::expr_numeric_bound;
+use goose_ir::stats::cardinality::estimate_with_evidence;
 
 use super::JoinColumns;
 use super::JoinSide;

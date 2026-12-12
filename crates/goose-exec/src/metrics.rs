@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 /// Aggregate source-read samples and scheduling time for a local scan.
 /// CPU and wall durations cover exactly the intervals with two usable CPU readings.
@@ -52,9 +52,15 @@ impl ScanTiming {
         } else {
             "unavailable".to_owned()
         };
-        format!("sampled_source_cpu_ms={cpu}, sampled_source_wall_ms={:.3}, cpu_samples={}/{}, unavailable_samples={}, claim_ms={:.3}, claims={}",
-            self.sampled_wall_ns as f64 / 1e6, self.cpu_samples, self.read_intervals,
-            self.unavailable_samples, self.claim_ns as f64 / 1e6, self.claim_calls)
+        format!(
+            "sampled_source_cpu_ms={cpu}, sampled_source_wall_ms={:.3}, cpu_samples={}/{}, unavailable_samples={}, claim_ms={:.3}, claims={}",
+            self.sampled_wall_ns as f64 / 1e6,
+            self.cpu_samples,
+            self.read_intervals,
+            self.unavailable_samples,
+            self.claim_ns as f64 / 1e6,
+            self.claim_calls
+        )
     }
 }
 
@@ -444,7 +450,10 @@ impl ExecutionProfile {
         }
         let mut out = format!(
             "Execution Profile (total_wall_ms={:.3}, peak_reserved_bytes={}, spilled_bytes={}, spill_files={}):\n",
-            self.total_wall_ns as f64 / 1_000_000.0, self.peak_memory_bytes, self.spilled_bytes, self.spill_files
+            self.total_wall_ns as f64 / 1_000_000.0,
+            self.peak_memory_bytes,
+            self.spilled_bytes,
+            self.spill_files
         );
         if let Some(root) = &self.root {
             Self::format_node(root, 0, &mut out);

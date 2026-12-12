@@ -14,13 +14,14 @@
 
 use std::sync::Arc;
 
-use goose_ir::variant::parse_json;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::variant::parse_json;
 use goose_vector::AlignedBuffer;
+use goose_vector::CACHE_LINE_ALIGN;
 use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
 use goose_vector::GooseFrame;
@@ -28,7 +29,6 @@ use goose_vector::MutableAlignedSlab;
 use goose_vector::RowVector;
 use goose_vector::StringBuffer;
 use goose_vector::Vector;
-use goose_vector::CACHE_LINE_ALIGN;
 
 #[test]
 fn goose_frame_zero_copy_alignment_pointer_identity_dedup_and_corruption() {

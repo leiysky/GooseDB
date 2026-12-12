@@ -18,40 +18,40 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
 use goose_ir::ErrorCode;
-use opendal::layers::RetryLayer;
-use opendal::layers::TailCutLayer;
-use opendal::layers::TimeoutLayer;
 use opendal::Execute;
 use opendal::Executor;
 use opendal::HttpTransporter;
 use opendal::Metadata;
 use opendal::OperationContext;
 use opendal::Operator;
+use opendal::layers::RetryLayer;
+use opendal::layers::TailCutLayer;
+use opendal::layers::TimeoutLayer;
 use opendal_http_transport_reqwest::ReqwestTransport;
 use parking_lot::Mutex;
-use reqwest::header::HeaderMap;
 use reqwest::Client;
 use reqwest::StatusCode;
+use reqwest::header::HeaderMap;
 
-use crate::caching::wrap_with_process_cache;
 use crate::caching::LocalFileStore;
+use crate::caching::wrap_with_process_cache;
 use crate::credentials::ScopedGrant;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
-use crate::object_store::before_deadline;
-use crate::object_store::io_deadline;
-use crate::object_store::validate_range_len;
 use crate::object_store::BoxFuture;
 use crate::object_store::ByteRange;
 use crate::object_store::ObjectReadMetadata;
 use crate::object_store::ObjectStore;
 use crate::object_store::ObjectStoreMetrics;
+use crate::object_store::before_deadline;
+use crate::object_store::io_deadline;
+use crate::object_store::validate_range_len;
 
 fn build_default_tail_cut_layer() -> TailCutLayer {
     build_tail_cut_layer(128, Duration::from_millis(1500))
@@ -129,6 +129,8 @@ mod tests;
 mod transport;
 mod uri;
 
+use uri::ParsedLocation;
+use uri::ParsedScheme;
 pub use uri::canonicalize_remote_uri;
 pub use uri::child_uri;
 pub(crate) use uri::http_request_error;
@@ -143,8 +145,6 @@ pub use uri::redact_uri;
 pub use uri::redact_uri_in_text;
 use uri::remote_uri_from_key;
 use uri::transient_direct_status;
-use uri::ParsedLocation;
-use uri::ParsedScheme;
 
 const DEFAULT_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(15);

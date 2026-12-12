@@ -17,26 +17,26 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub(crate) use goose_ir::properties::direct_slot as column_index;
-use goose_ir::properties::sum_bound;
-use goose_ir::properties::NumericBound;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
+use goose_ir::properties::NumericBound;
+pub(crate) use goose_ir::properties::direct_slot as column_index;
+use goose_ir::properties::sum_bound;
 use goose_vector::RuntimeFilter;
 use goose_vector::TableSource;
 
+use super::PhysicalPlan;
 use super::cardinality::estimated_filter_rows;
 use super::cardinality::plan_base_rows;
 use super::cardinality::plan_has_filter_or_reduction;
+use super::properties::LineageUse;
+use super::properties::ProbeScope;
 use super::properties::filter_origin;
 use super::properties::join_exprs_are_infallible;
 use super::properties::join_input_slots;
-use super::properties::LineageUse;
-use super::properties::ProbeScope;
-use super::PhysicalPlan;
 use crate::operators::hash_agg::HashAggMode;
 
 /// Recognized `Filter(NOT(marker), HashJoin(LeftMarkIn))` shape whose mark can be
@@ -362,10 +362,10 @@ fn grouped_layout(
         if raw.field(slot).data_type != schema.field(i).data_type {
             return None;
         }
-        if LineageUse::Filter.field(schema, i).is_some() {
-            if let Some(name) = build_scan_column(input, slot) {
-                columns.insert(schema.field(i).name.clone(), name);
-            }
+        if LineageUse::Filter.field(schema, i).is_some()
+            && let Some(name) = build_scan_column(input, slot)
+        {
+            columns.insert(schema.field(i).name.clone(), name);
         }
     }
     (!columns.is_empty()).then_some(GroupedColumns {
@@ -872,10 +872,10 @@ pub(crate) fn union_filters(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
     use goose_vector::RowVector;
     use goose_vector::Vector;
 

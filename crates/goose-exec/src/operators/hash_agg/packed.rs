@@ -506,11 +506,7 @@ impl Word for U192 {
         let hi = if width <= 64 {
             0u64
         } else if b == 0 {
-            if w + 1 < 3 {
-                self.0[w + 1]
-            } else {
-                0
-            }
+            if w + 1 < 3 { self.0[w + 1] } else { 0 }
         } else {
             let mid = if w + 1 < 3 { self.0[w + 1] >> b } else { 0 };
             let top = if w + 2 < 3 {
@@ -1459,9 +1455,11 @@ mod tests {
             })),
         ];
         let mut gids = Vec::new();
-        assert!(table
-            .dictionary_pairs(&dict_keys, &[], n, &mut gids)
-            .is_some());
+        assert!(
+            table
+                .dictionary_pairs(&dict_keys, &[], n, &mut gids)
+                .is_some()
+        );
         assert_eq!(table.num_groups, 4);
 
         let flat_keys = [

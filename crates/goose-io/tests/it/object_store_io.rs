@@ -17,8 +17,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fastant::Instant;
-use goose_io::io_runtime;
-use goose_io::write_parquet_file;
 use goose_io::ByteRange;
 use goose_io::CoalesceOptions;
 use goose_io::ObjectStore;
@@ -29,12 +27,14 @@ use goose_io::RuntimeFilter;
 use goose_io::SimulatedObjectStore;
 use goose_io::SimulatedObjectStoreConfig;
 use goose_io::TableSource;
-use goose_ir::col;
-use goose_ir::lit;
+use goose_io::io_runtime;
+use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::col;
+use goose_ir::lit;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -88,11 +88,7 @@ fn write_test_parquet(path: &std::path::Path, num_rgs: usize, rows_per_rg: usize
                 50_000i64
             } else {
                 let raw = ((g * 7919 + 13) % 49_999) as i64;
-                if raw == 12_345 {
-                    12_346
-                } else {
-                    raw
-                }
+                if raw == 12_345 { 12_346 } else { raw }
             };
             keys.push(ScalarValue::Int64(k));
             vals.push(ScalarValue::Float64((g as f64) * 1.25));
@@ -1406,11 +1402,13 @@ fn iceberg_prepares_snapshot_statistics_once_before_costing() {
         Some(Estimate::Upper { .. })
     ));
     assert_eq!(unavailable.ignored_statistics(), ["puffin-read-failed"]);
-    assert!(store
-        .reads
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|(k, _)| !k.ends_with("never-read.puffin")));
+    assert!(
+        store
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(k, _)| !k.ends_with("never-read.puffin"))
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }

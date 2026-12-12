@@ -14,11 +14,11 @@
 
 use std::collections::HashMap;
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::sync::Arc;
 use std::time::Duration;
 
 use goose_ir::DataType;
@@ -36,9 +36,9 @@ use goose_vector::TableSource;
 use goose_vector::Vector;
 use goose_vector::WorkerStorageProvider;
 
-use super::worker::handle_worker_request;
 use super::Coordinator;
 use super::WorkerNode;
+use super::worker::handle_worker_request;
 use crate::config::ExecutionConfig;
 use crate::config::ExecutionMode;
 use crate::distributed::protocol::WireMessage;

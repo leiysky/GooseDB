@@ -370,12 +370,12 @@ impl ReadState {
                 if st.compress {
                     bulk_slow += 1;
                 }
-            } else if st.kernel_rtt_confirmed {
-                if let Some(rtt_ns) = st.min_rtt_ns {
-                    kernel_rtt_sampled += 1;
-                    if rtt_ns > LINK_RTT_SEED_COMPRESS_NS {
-                        kernel_rtt_slow += 1;
-                    }
+            } else if st.kernel_rtt_confirmed
+                && let Some(rtt_ns) = st.min_rtt_ns
+            {
+                kernel_rtt_sampled += 1;
+                if rtt_ns > LINK_RTT_SEED_COMPRESS_NS {
+                    kernel_rtt_slow += 1;
                 }
             }
         }
@@ -423,10 +423,9 @@ impl RemoteReads {
         let mut s = self.0.lock();
         if !s.exchange_targets.contains_key(&(job_id, exchange_id))
             && s.exchange_targets.len() >= MAX_TRACKED_EXCHANGES
+            && let Some(&oldest_key) = s.exchange_targets.keys().min()
         {
-            if let Some(&oldest_key) = s.exchange_targets.keys().min() {
-                s.exchange_targets.remove(&oldest_key);
-            }
+            s.exchange_targets.remove(&oldest_key);
         }
         let addrs: Arc<[Arc<str>]> = target_addrs.iter().map(|a| Arc::from(a.as_str())).collect();
         s.exchange_targets.insert((job_id, exchange_id), addrs);
@@ -528,19 +527,19 @@ impl RemoteReads {
                 out.kernel_rtt_confirmed = true;
                 s.recompute_fallback();
             }
-            if confirmed_rtt_ns > 0 {
-                if let Some(peer) = s.inbound_peers.get_mut(peer_key.as_ref()) {
-                    match &mut peer.pending_feedback {
-                        Some(pf) => pf.min_rtt_ns = confirmed_rtt_ns,
-                        None => {
-                            peer.pending_feedback = Some(PendingFeedback {
-                                min_rtt_ns: confirmed_rtt_ns,
-                                wire_bytes: 0,
-                                xfer_ns: 0,
-                                completed_at_ns: now_ns,
-                                consumer_incast_bps: 0,
-                            });
-                        }
+            if confirmed_rtt_ns > 0
+                && let Some(peer) = s.inbound_peers.get_mut(peer_key.as_ref())
+            {
+                match &mut peer.pending_feedback {
+                    Some(pf) => pf.min_rtt_ns = confirmed_rtt_ns,
+                    None => {
+                        peer.pending_feedback = Some(PendingFeedback {
+                            min_rtt_ns: confirmed_rtt_ns,
+                            wire_bytes: 0,
+                            xfer_ns: 0,
+                            completed_at_ns: now_ns,
+                            consumer_incast_bps: 0,
+                        });
                     }
                 }
             }
@@ -706,10 +705,10 @@ impl RemoteReads {
             if peer.wire_bps_ewma.is_some() {
                 return peer.compress;
             }
-            if peer.rtt_seed_confirmed {
-                if let Some(rtt_ns) = peer.min_rtt_ns {
-                    return rtt_ns > LINK_RTT_SEED_COMPRESS_NS;
-                }
+            if peer.rtt_seed_confirmed
+                && let Some(rtt_ns) = peer.min_rtt_ns
+            {
+                return rtt_ns > LINK_RTT_SEED_COMPRESS_NS;
             }
         }
         s.fallback_compress
@@ -737,7 +736,7 @@ impl RemoteReads {
 }
 impl Drop for RemoteRead<'_> {
     fn drop(&mut self) {
-        let mut s = self.0 .0.lock();
+        let mut s = self.0.0.lock();
         s.readers -= 1;
         if s.readers == 0 {
             s.active_ns += s

@@ -15,9 +15,9 @@
 //! Independent half-open key ranges for the final external merge.
 
 use super::*;
+use crate::spill_buffer::PartitionResult;
 use crate::spill_buffer::finish_spill_partitions;
 use crate::spill_buffer::spill_decode_scratch;
-use crate::spill_buffer::PartitionResult;
 
 type Position = (usize, usize);
 

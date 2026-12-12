@@ -22,9 +22,9 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -347,13 +347,13 @@ impl<T> Future for IoSendFuture<'_, T> {
             this.shared.ready.notify_one();
             return Poll::Ready(Ok(()));
         }
-        if let Some(id) = this.waiter_id {
-            if let Some(existing) = state.producer_waiters.iter_mut().find(|w| w.id == id) {
-                if !existing.waker.will_wake(cx.waker()) {
-                    existing.waker.clone_from(cx.waker());
-                }
-                return Poll::Pending;
+        if let Some(id) = this.waiter_id
+            && let Some(existing) = state.producer_waiters.iter_mut().find(|w| w.id == id)
+        {
+            if !existing.waker.will_wake(cx.waker()) {
+                existing.waker.clone_from(cx.waker());
             }
+            return Poll::Pending;
         }
         let id = state.next_waiter_id;
         state.next_waiter_id = state.next_waiter_id.wrapping_add(1);

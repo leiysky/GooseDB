@@ -21,10 +21,10 @@ use std::time::UNIX_EPOCH;
 
 use fastant::Instant;
 
-use super::validate_maintenance_layout;
 use super::CompactBackend;
 use super::ExpireSnapshotsReport;
 use super::OrphanFilesReport;
+use super::validate_maintenance_layout;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
@@ -32,10 +32,10 @@ use crate::iceberg::manifest::read_manifest_file;
 use crate::iceberg::manifest::read_manifest_file_at;
 use crate::iceberg::manifest::read_manifest_list;
 use crate::iceberg::manifest::read_manifest_list_at;
-use crate::iceberg::metadata::resolve_iceberg_location;
-use crate::iceberg::metadata::resolve_iceberg_path_with_location;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::metadata::resolve_iceberg_location;
+use crate::iceberg::metadata::resolve_iceberg_path_with_location;
 use crate::iceberg::writer::current_timestamp_ms;
 use crate::iceberg::writer::write_metadata_and_hint;
 use crate::iceberg::writer::write_remote_metadata_and_hint;
@@ -659,7 +659,7 @@ fn protect_local_metadata_files(
                 return Err(exn::Exn::new(IoError::internal(format!(
                     "Could not resolve {}: {e}",
                     path.display()
-                ))))
+                ))));
             }
         }
     }
@@ -698,16 +698,15 @@ fn collect_snapshot_referenced_files(
             .ok();
         if !for_removal {
             files.insert(canonical);
-        } else if let Some(rel) = relative {
-            if (rel.starts_with("data") || rel.starts_with("metadata"))
-                && root.join(rel) == canonical
-            {
-                let md = path.symlink_metadata().map_err(|e| {
-                    IoError::internal(format!("Failed to stat {}: {e}", path.display()))
-                })?;
-                if md.is_file() {
-                    files.insert(canonical);
-                }
+        } else if let Some(rel) = relative
+            && (rel.starts_with("data") || rel.starts_with("metadata"))
+            && root.join(rel) == canonical
+        {
+            let md = path.symlink_metadata().map_err(|e| {
+                IoError::internal(format!("Failed to stat {}: {e}", path.display()))
+            })?;
+            if md.is_file() {
+                files.insert(canonical);
             }
         }
         Ok(path)
@@ -725,7 +724,7 @@ fn collect_snapshot_referenced_files(
                     _ => {
                         return Err(exn::Exn::new(IoError::data_corruption(
                             "Invalid Iceberg manifest entry status during maintenance",
-                        )))
+                        )));
                     }
                 }
             }

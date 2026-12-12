@@ -14,6 +14,9 @@
 
 use std::fmt::Write as _;
 
+use goose_ir::DataType;
+use goose_ir::ScalarValue;
+use goose_ir::VariantRef;
 use goose_ir::decimal;
 use goose_ir::types::float_to_bool;
 use goose_ir::types::parse_cast_bool;
@@ -21,9 +24,6 @@ use goose_ir::types::parse_int_text;
 use goose_ir::types::parse_iso_timestamp_micros;
 use goose_ir::types::rounded_integer;
 use goose_ir::types::write_date32;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::VariantRef;
 
 use crate::bitmap::Bitmap;
 use crate::bitmap::MutableBitmap;
@@ -232,13 +232,13 @@ pub fn cast_vector_with_active(
     try_mode: bool,
 ) -> exn::Result<Vector, VectorError> {
     let len = vec.len();
-    if let Some(mask) = active {
-        if mask.len() != len {
-            exn::bail!(VectorError::internal(format!(
-                "CAST selection has {} rows for an input of length {len}",
-                mask.len()
-            )));
-        }
+    if let Some(mask) = active
+        && mask.len() != len
+    {
+        exn::bail!(VectorError::internal(format!(
+            "CAST selection has {} rows for an input of length {len}",
+            mask.len()
+        )));
     }
     let source = vec.data_type();
     if len == 0
@@ -259,23 +259,22 @@ pub fn cast_vector_with_active(
         };
         return Vector::new_constant(value, len).with_active_rows(active);
     }
-    if let Vector::Dictionary(dict) = vec {
-        if dict.values.len() < len {
-            // Only represented, selected codes may raise a conversion error.
-            let (valid, used) = dict.active_codes(active);
-            if !used.any_set() {
-                return Ok(Vector::new_null(target.clone(), len));
-            }
-            // On failure the ordinary path reports the first failing input row,
-            // which need not have the first failing dictionary code.
-            if let Ok(values) = cast_vector_with_active(&dict.values, Some(&used), target, try_mode)
-            {
-                return Ok(Vector::Dictionary(crate::DictionaryVector {
-                    indices: dict.indices.clone(),
-                    values: std::sync::Arc::new(values),
-                    nulls: valid,
-                }));
-            }
+    if let Vector::Dictionary(dict) = vec
+        && dict.values.len() < len
+    {
+        // Only represented, selected codes may raise a conversion error.
+        let (valid, used) = dict.active_codes(active);
+        if !used.any_set() {
+            return Ok(Vector::new_null(target.clone(), len));
+        }
+        // On failure the ordinary path reports the first failing input row,
+        // which need not have the first failing dictionary code.
+        if let Ok(values) = cast_vector_with_active(&dict.values, Some(&used), target, try_mode) {
+            return Ok(Vector::Dictionary(crate::DictionaryVector {
+                indices: dict.indices.clone(),
+                values: std::sync::Arc::new(values),
+                nulls: valid,
+            }));
         }
     }
     let flat = if active.is_some() {
@@ -467,7 +466,7 @@ pub fn cast_vector_with_active(
                     CastValue::Utf8(value) => {
                         return decimal::parse_coefficient(value, p, s)
                             .map(Some)
-                            .map_err(|e| VectorError::from(e).into())
+                            .map_err(|e| VectorError::from(e).into());
                     }
                     value => {
                         format_value(value, &mut scratch);
@@ -579,7 +578,7 @@ pub fn cast_vector_with_active(
                                 "Cannot cast Variant {} to Binary",
                                 value.type_name()
                             ))
-                            .into())
+                            .into());
                         }
                         _ => return Err(unsupported(&source, target).into()),
                     }
@@ -864,8 +863,10 @@ mod typed_cast_tests {
                 .unwrap()
                 .is_null(2)
         );
-        assert!(cast_vector_with_active(&text, Some(&mask), &target, true)
-            .unwrap()
-            .is_null(2));
+        assert!(
+            cast_vector_with_active(&text, Some(&mask), &target, true)
+                .unwrap()
+                .is_null(2)
+        );
     }
 }

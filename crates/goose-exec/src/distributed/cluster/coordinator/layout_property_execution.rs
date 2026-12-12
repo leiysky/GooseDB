@@ -14,29 +14,29 @@
 
 mod cases;
 
+use cases::Table;
 use cases::arb_tables;
 use cases::operation;
-use cases::Table;
-use goose_ir::col;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::col;
 use proptest::prelude::*;
 
 use super::super::stage_layout::Layouts;
 use super::layout_test_workers;
-use super::layout_test_workers::rows;
 use super::layout_test_workers::Row;
+use super::layout_test_workers::rows;
 use super::*;
-use crate::planner::properties::Distribution;
 use crate::planner::PhysicalPlan as P;
+use crate::planner::properties::Distribution;
 use crate::testing::layout_gen;
-use crate::testing::layout_gen::columns;
 use crate::testing::layout_gen::Case;
 use crate::testing::layout_gen::Layout;
 use crate::testing::layout_gen::Operator;
+use crate::testing::layout_gen::columns;
 
 fn with_workers<T>(
     workers: usize,

@@ -34,12 +34,12 @@ use crate::planner::PhysicalPlan;
 fn disjunctive_left_semi_filter_pushes_below_hash_agg_and_guards_unsound_cases() {
     use std::collections::HashMap;
 
-    use goose_ir::col_ref;
-    use goose_ir::next_column_id;
     use goose_ir::BinaryOp;
     use goose_ir::Field;
     use goose_ir::ScalarFunc;
     use goose_ir::TableScanSpec;
+    use goose_ir::col_ref;
+    use goose_ir::next_column_id;
     use goose_vector::MemoryTableSource;
     use goose_vector::TableSource;
 

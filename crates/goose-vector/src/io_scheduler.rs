@@ -129,17 +129,16 @@ impl Drop for Waiting<'_> {
         state.clock.deactivate(self.tenant);
         // Queued cancellation removes only the request. A notification already
         // popped by the releaser owns capacity and must hand it to the next waiter.
-        if let Some(queue) = state.waiting.get_mut(self.tenant.id()) {
-            if let Some(idx) = queue
+        if let Some(queue) = state.waiting.get_mut(self.tenant.id())
+            && let Some(idx) = queue
                 .iter()
                 .position(|w| Arc::ptr_eq(&w.signal, &self.notification))
-            {
-                queue.remove(idx);
-                if queue.is_empty() {
-                    state.waiting.remove(self.tenant.id());
-                }
-                return;
+        {
+            queue.remove(idx);
+            if queue.is_empty() {
+                state.waiting.remove(self.tenant.id());
             }
+            return;
         }
         state.retire(self.tenant.id(), self.bytes);
         let next = state.release_slot();

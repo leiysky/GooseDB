@@ -15,17 +15,15 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use parking_lot::RwLock;
 
-use crate::credentials::StorageCredentials;
-use crate::sink::StagedDataFile;
 use crate::CacheHint;
 use crate::CachedObjectReader;
 use crate::IoError;
@@ -35,6 +33,8 @@ use crate::ObjectStore;
 use crate::SinkCommitSummary;
 use crate::SinkConfig;
 use crate::TableSource;
+use crate::credentials::StorageCredentials;
+use crate::sink::StagedDataFile;
 
 const MAX_MAGIC_BYTES: usize = 64;
 
@@ -91,7 +91,7 @@ pub trait FormatDriver: Send + Sync + std::fmt::Debug {
     }
 
     fn open_table(&self, ctx: &FormatOpenContext<'_>)
-        -> exn::Result<Arc<dyn TableSource>, IoError>;
+    -> exn::Result<Arc<dyn TableSource>, IoError>;
 
     fn decode_stage_source(
         &self,

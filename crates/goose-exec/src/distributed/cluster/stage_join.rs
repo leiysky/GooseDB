@@ -18,11 +18,11 @@ use goose_ir::JoinType;
 use goose_ir::Partitioning;
 use goose_ir::TableScanSpec;
 
-use super::join_filter;
 use super::TcpExecEnv;
+use super::join_filter;
 use crate::distributed::protocol::KeyRange;
-use crate::planner::properties::probe_columns;
 use crate::planner::PhysicalPlan as P;
+use crate::planner::properties::probe_columns;
 
 /// Compile-time identity of a scan occurrence. The compiler cuts each boxed
 /// fragment in place before moving it into a stage. It converts these temporary
@@ -331,12 +331,13 @@ pub(super) fn join_edge(
         JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
     );
     let can_broadcast = env.config.aqe_enabled && env.worker_addrs.len() > 1 && !keep;
-    if lh && !rh && (preserved || *join_type == JoinType::Inner) {
-        if let Some(edge) =
+    if lh
+        && !rh
+        && (preserved || *join_type == JoinType::Inner)
+        && let Some(edge) =
             join_filter::grouped_target(left, right, on, null_equals_null, env.stages.catalog)
-        {
-            return Some(edge);
-        }
+    {
+        return Some(edge);
     }
     let eq_slots = join_filter::all_slots(left, right, on, null_equals_null);
     let bounds = join_filter::residual_bounds(left, right, on, filter.as_ref());
@@ -384,8 +385,10 @@ pub(super) fn join_edge(
                 return Some(edge);
             }
         }
-        if lh && !rh && right_can_filter {
-            if let Some(edge) = selective(
+        if lh
+            && !rh
+            && right_can_filter
+            && let Some(edge) = selective(
                 right,
                 left,
                 &eq_slots,
@@ -396,9 +399,9 @@ pub(super) fn join_edge(
                 },
                 incoming,
                 env,
-            ) {
-                return Some(edge);
-            }
+            )
+        {
+            return Some(edge);
         }
     }
     // The right exchange is cut before the left side, so its committed keys reach
@@ -439,17 +442,17 @@ pub(super) fn join_edge(
             return Some(edge);
         }
     }
-    if right_can_filter {
-        if let Some((keys, targets)) = join_filter::broadcast_targets(
+    if right_can_filter
+        && let Some((keys, targets)) = join_filter::broadcast_targets(
             left,
             right,
             on,
             null_equals_null,
             filter.as_ref(),
             env.stages.catalog,
-        ) {
-            return Some(JoinEdge::new(false, keys, targets, false, keep));
-        }
+        )
+    {
+        return Some(JoinEdge::new(false, keys, targets, false, keep));
     }
     None
 }

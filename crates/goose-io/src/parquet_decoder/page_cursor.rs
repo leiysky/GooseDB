@@ -461,10 +461,10 @@ pub(super) fn flush_typed_sink(
     plain_pieces: &mut Vec<Vector>,
     dt: &DataType,
 ) {
-    if let Some(sink) = typed_sink.take() {
-        if sink.len() > 0 {
-            plain_pieces.push(sink.finish(None, dt));
-        }
+    if let Some(sink) = typed_sink.take()
+        && sink.len() > 0
+    {
+        plain_pieces.push(sink.finish(None, dt));
     }
 }
 

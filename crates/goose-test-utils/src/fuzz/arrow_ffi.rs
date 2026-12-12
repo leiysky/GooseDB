@@ -31,12 +31,12 @@ use std::ffi::CString;
 use std::os::raw::c_void;
 use std::ptr;
 
-use goose_io::arrow_ffi::import_arrow_batch;
-use goose_io::arrow_ffi::import_arrow_schema;
+use goose_io::arrow_ffi::ARROW_EXTENSION_NAME_KEY;
 use goose_io::arrow_ffi::ArrowArray;
 use goose_io::arrow_ffi::ArrowSchema;
-use goose_io::arrow_ffi::ARROW_EXTENSION_NAME_KEY;
 use goose_io::arrow_ffi::VARIANT_EXTENSION_NAME;
+use goose_io::arrow_ffi::import_arrow_batch;
+use goose_io::arrow_ffi::import_arrow_schema;
 
 /// Formats the importer understands, plus near misses it must reject.
 const FORMATS: &[&str] = &[

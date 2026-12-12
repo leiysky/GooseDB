@@ -28,35 +28,35 @@ use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 
+use super::DATA_START;
+use super::GooseColumnWriteOptions;
+use super::GooseWriteOptions;
+use super::MAX_CATALOG_BYTES;
+use super::ROOT_BYTES;
+use super::Root;
+use super::VERSION;
 use super::catalog_generated::goose::format as fb;
 use super::encoding::fixed_bytes;
 use super::paged::PagedColumnMeta;
+use super::schema::GooseSchema;
+use super::schema::MAX_SCALAR_BYTES_LEN;
+use super::schema::TableHll;
 use super::schema::decode_scalar_bound;
 use super::schema::encode_kv_map;
 use super::schema::encode_scalar_bound;
 use super::schema::physical_type_compatible_with_ir;
 use super::schema::read_kv_map;
-use super::schema::GooseSchema;
-use super::schema::TableHll;
-use super::schema::MAX_SCALAR_BYTES_LEN;
 use super::skip_index::MAX_BLOOM_FILTER_BYTES;
 use super::skip_index::MAX_PAGE_DICT_MASK_BYTES;
 use super::stripe::BlockSpan;
 use super::stripe::ColumnChunkMeta;
 use super::stripe::DistinctCount;
-use super::stripe::StripeMeta;
 use super::stripe::MAX_STRIPE_ROWS;
-use super::GooseColumnWriteOptions;
-use super::GooseWriteOptions;
-use super::Root;
-use super::DATA_START;
-use super::MAX_CATALOG_BYTES;
-use super::ROOT_BYTES;
-use super::VERSION;
+use super::stripe::StripeMeta;
+use crate::IoError;
 use crate::adaptive_encoder::EncoderProfile;
 use crate::sink::SinkWriteMode;
 use crate::stats::ColumnStats;
-use crate::IoError;
 
 pub(super) const MAX_CATALOG_DELTA_CHAIN: usize = 16;
 pub(super) const CATALOG_CODEC_NONE: u8 = 0;
@@ -483,14 +483,13 @@ impl MergedColumnSummary {
                 None => self.hll = TableHll::from_registers(regs),
             }
         }
-        if first_stripe {
-            if let Some(DistinctCount::Exact(v)) = col.distinct_count {
-                if v > 0 || !stripe_has_non_null {
-                    self.exact_distinct = Some(v);
-                    self.all_stripes_exact_const = v <= 1;
-                    return;
-                }
-            }
+        if first_stripe
+            && let Some(DistinctCount::Exact(v)) = col.distinct_count
+            && (v > 0 || !stripe_has_non_null)
+        {
+            self.exact_distinct = Some(v);
+            self.all_stripes_exact_const = v <= 1;
+            return;
         }
         self.recompute_exact_distinct();
     }
@@ -1136,20 +1135,20 @@ pub(super) fn validate_minmax_bounds(
         ScalarValue::Float64(x) => x.is_nan(),
         _ => false,
     };
-    if let Some(lo) = min {
-        if lo.data_type() != *data_type || is_nan(lo) {
-            exn::bail!(IoError::data_corruption("Invalid Goose zone-map min bound"));
-        }
+    if let Some(lo) = min
+        && (lo.data_type() != *data_type || is_nan(lo))
+    {
+        exn::bail!(IoError::data_corruption("Invalid Goose zone-map min bound"));
     }
-    if let Some(hi) = max {
-        if hi.data_type() != *data_type || is_nan(hi) {
-            exn::bail!(IoError::data_corruption("Invalid Goose zone-map max bound"));
-        }
+    if let Some(hi) = max
+        && (hi.data_type() != *data_type || is_nan(hi))
+    {
+        exn::bail!(IoError::data_corruption("Invalid Goose zone-map max bound"));
     }
-    if let (Some(lo), Some(hi)) = (min, max) {
-        if !lo.partial_cmp(hi).is_some_and(|o| o.is_le()) {
-            exn::bail!(IoError::data_corruption("Invalid Goose zone-map bounds"));
-        }
+    if let (Some(lo), Some(hi)) = (min, max)
+        && !lo.partial_cmp(hi).is_some_and(|o| o.is_le())
+    {
+        exn::bail!(IoError::data_corruption("Invalid Goose zone-map bounds"));
     }
     Ok(())
 }

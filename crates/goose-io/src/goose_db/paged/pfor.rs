@@ -47,19 +47,19 @@ use super::bitpack::pack_u64_lanes;
 use super::bitpack::read_packed_bits;
 use super::encode::IntLikeFill;
 use super::encode::IntLikeKind;
+use super::fastlanes::FlCmp;
+use super::fastlanes::FlPredicate;
+use super::fastlanes::FlSummary;
+use super::fastlanes::PackedLanes;
 use super::fastlanes::aggregate_fastlanes_1024_i64;
 use super::fastlanes::decode_fastlanes_1024;
 use super::fastlanes::eval_fastlanes_1024_cmp_bitmap;
 use super::fastlanes::fastlanes_packed_len;
 use super::fastlanes::pack_fastlanes_1024;
 use super::fastlanes::unpack_fastlanes_1024_selected;
-use super::fastlanes::FlCmp;
-use super::fastlanes::FlPredicate;
-use super::fastlanes::FlSummary;
-use super::fastlanes::PackedLanes;
-use crate::parquet_decoder::eval_early_predicates;
-use crate::parquet_decoder::EarlyPredicate;
 use crate::IoError;
+use crate::parquet_decoder::EarlyPredicate;
+use crate::parquet_decoder::eval_early_predicates;
 
 /// `base` + `bw` + `exc_count`.
 const PFOR_HEADER_BYTES: usize = 8 + 1 + 2;

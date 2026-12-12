@@ -20,13 +20,13 @@ use goose_dataframe::DataFrameError;
 use goose_dataframe::SessionContext;
 use goose_dataframe::SqlOutput;
 use goose_exec::ExecutionProfile;
-use goose_ir::variant::parse_json_into;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::VariantBuilder;
 use goose_ir::VariantValue;
+use goose_ir::variant::parse_json_into;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 

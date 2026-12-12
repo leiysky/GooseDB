@@ -16,9 +16,9 @@ use std::ffi::CString;
 use std::os::raw::c_int;
 use std::os::raw::c_void;
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -28,9 +28,9 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
+use super::export::ArrayPrivateData;
 use super::export::release_arrow_array;
 use super::export::split_arrow_batch;
-use super::export::ArrayPrivateData;
 use super::*;
 
 #[test]

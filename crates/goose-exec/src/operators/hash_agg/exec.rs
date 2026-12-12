@@ -12,11 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use fastant::Instant;
-use goose_ir::hash::TableSet;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -25,15 +24,16 @@ use goose_ir::Field;
 use goose_ir::Partitioning;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::hash_vector;
+use goose_ir::hash::TableSet;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
+use goose_vector::hash_vector;
 
-use super::adaptive::scatter_partition_rows;
 use super::adaptive::AdaptiveState;
 use super::adaptive::DriverAggState;
 use super::adaptive::TARGET_LOCAL_L2_BYTES;
+use super::adaptive::scatter_partition_rows;
 use super::filtered;
 use super::packed;
 use super::shared;
@@ -923,11 +923,11 @@ impl HashAggExec {
         self.radix_probe_budget = memory_limit_bytes
             .filter(|&l| l < usize::MAX)
             .map_or(usize::MAX, |l| (l / (num_drivers.max(1) * 8)).max(1));
-        if self.preagg_compact_bytes > 0 {
-            if let Some(limit) = memory_limit_bytes.filter(|&l| l < usize::MAX) {
-                let per_driver_soft = (limit / (num_drivers.max(1) * 4)).max(1024 * 1024);
-                self.preagg_compact_bytes = self.preagg_compact_bytes.min(per_driver_soft);
-            }
+        if self.preagg_compact_bytes > 0
+            && let Some(limit) = memory_limit_bytes.filter(|&l| l < usize::MAX)
+        {
+            let per_driver_soft = (limit / (num_drivers.max(1) * 4)).max(1024 * 1024);
+            self.preagg_compact_bytes = self.preagg_compact_bytes.min(per_driver_soft);
         }
         self.use_radix = true;
         self.keep_radix_for_spill = spill_available && self.memory_pool.is_some();
@@ -1389,14 +1389,12 @@ impl HashAggExec {
             rows_seen,
             ..
         } = adaptive
-        {
-            if table
+            && table
                 .dictionary_pairs(key_vecs, active_indices, active_n, gids_buf)
                 .is_some()
-            {
-                *rows_seen += active_n;
-                return values_in.update_accs(&mut table.accs, gids_buf, active_indices);
-            }
+        {
+            *rows_seen += active_n;
+            return values_in.update_accs(&mut table.accs, gids_buf, active_indices);
         }
         let resolved: Vec<ResolvedKeyVec<'_>> = key_vecs
             .iter()
@@ -2235,69 +2233,68 @@ impl HashAggExec {
             active_indices.extend(selected.iter_selected());
         }
 
-        if !final_stage {
-            if let Some(fused) = self
+        if !final_stage
+            && let Some(fused) = self
                 .prepared_args
                 .as_ref()
                 .and_then(|p| p.fused_decimal_plan(&self.agg_specs))
-            {
-                match state {
-                    DriverAggState::Global { accs, has_rows } => {
+        {
+            match state {
+                DriverAggState::Global { accs, has_rows } => {
+                    if super::fused_decimal::try_update(
+                        fused,
+                        accs,
+                        1,
+                        batch,
+                        None,
+                        &active_indices,
+                        active_n,
+                    ) {
+                        *has_rows = true;
+                        return Ok(());
+                    }
+                }
+                DriverAggState::Row(AdaptiveState::Local {
+                    table,
+                    gids_buf,
+                    rows_seen,
+                    ..
+                }) => {
+                    if table
+                        .dictionary_pairs(key_vecs, &active_indices, active_n, gids_buf)
+                        .is_some()
+                    {
+                        let num_groups = table.num_groups;
                         if super::fused_decimal::try_update(
                             fused,
-                            accs,
-                            1,
+                            &mut table.accs,
+                            num_groups,
                             batch,
-                            None,
+                            Some(gids_buf.as_slice()),
                             &active_indices,
                             active_n,
                         ) {
-                            *has_rows = true;
-                            return Ok(());
-                        }
-                    }
-                    DriverAggState::Row(AdaptiveState::Local {
-                        table,
-                        gids_buf,
-                        rows_seen,
-                        ..
-                    }) => {
-                        if table
-                            .dictionary_pairs(key_vecs, &active_indices, active_n, gids_buf)
-                            .is_some()
-                        {
-                            let num_groups = table.num_groups;
-                            if super::fused_decimal::try_update(
-                                fused,
-                                &mut table.accs,
-                                num_groups,
-                                batch,
-                                Some(gids_buf.as_slice()),
-                                &active_indices,
-                                active_n,
-                            ) {
-                                *rows_seen += active_n;
-                                return Ok(());
-                            }
-                            let args = filtered::arguments_for_execution(
-                                &self.agg_specs,
-                                batch,
-                                self.prepared_args.as_ref(),
-                                true,
-                            )?;
                             *rows_seen += active_n;
-                            filtered::update(
-                                &mut table.accs,
-                                active_n,
-                                Some(gids_buf),
-                                &active_indices,
-                                &args,
-                            );
                             return Ok(());
                         }
+                        let args = filtered::arguments_for_execution(
+                            &self.agg_specs,
+                            batch,
+                            self.prepared_args.as_ref(),
+                            true,
+                        )?;
+                        *rows_seen += active_n;
+                        filtered::update(
+                            &mut table.accs,
+                            active_n,
+                            Some(gids_buf),
+                            &active_indices,
+                            &args,
+                        );
+                        return Ok(());
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
 
@@ -2328,15 +2325,14 @@ impl HashAggExec {
             )?)
         };
         let mut active_n = active_n;
-        if let ([key], IngestValues::Raw(args)) = (key_vecs, &values_in) {
-            if sparse.is_none()
-                && super::runs::fold_majority(state, key, args, &mut active_indices, &mut transient)
-                    .is_some()
-            {
-                active_n = active_indices.len();
-                if active_n == 0 {
-                    return Ok(());
-                }
+        if let ([key], IngestValues::Raw(args)) = (key_vecs, &values_in)
+            && sparse.is_none()
+            && super::runs::fold_majority(state, key, args, &mut active_indices, &mut transient)
+                .is_some()
+        {
+            active_n = active_indices.len();
+            if active_n == 0 {
+                return Ok(());
             }
         }
         match state {

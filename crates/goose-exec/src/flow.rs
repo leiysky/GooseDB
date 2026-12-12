@@ -47,9 +47,9 @@ use std::io::BufWriter;
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -675,10 +675,10 @@ impl ThreadCpuTracker {
 }
 
 fn thread_sort_key(id: &str) -> (u8, usize, &str) {
-    if let Some(rest) = id.strip_prefix("goose-worker-") {
-        if let Ok(idx) = rest.parse::<usize>() {
-            return (1, idx, id);
-        }
+    if let Some(rest) = id.strip_prefix("goose-worker-")
+        && let Ok(idx) = rest.parse::<usize>()
+    {
+        return (1, idx, id);
     }
     if id == "main" {
         return (0, 0, id);
@@ -891,10 +891,10 @@ impl Drop for FlowSampler {
 }
 
 fn open_output_file(path: &Path) -> std::io::Result<File> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
     }
     File::create(path)
 }
@@ -1004,11 +1004,7 @@ fn write_worker_row(buf: &mut String, row: WorkerRow<'_>) {
     let _ = write!(
         buf,
         ",\"op\":null,\"mem_bytes\":{},\"disk_bytes\":{},\"s3_bytes_read\":{},\"prefetch_bytes\":{},\"cpu_busy\":{:.4}",
-        row.mem_bytes,
-        row.disk_bytes,
-        row.s3_bytes_read,
-        row.prefetch_bytes,
-        row.cpu_busy
+        row.mem_bytes, row.disk_bytes, row.s3_bytes_read, row.prefetch_bytes, row.cpu_busy
     );
     if !row.threads.is_empty() {
         buf.push_str(",\"threads\":[");
@@ -1100,9 +1096,6 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use goose_ir::col;
-    use goose_ir::count_star;
-    use goose_ir::lit;
     use goose_ir::BinaryOp;
     use goose_ir::DataType;
     use goose_ir::Expr;
@@ -1112,6 +1105,9 @@ mod tests {
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
+    use goose_ir::count_star;
+    use goose_ir::lit;
     use goose_vector::MemoryTableSource;
     use goose_vector::RowVector;
     use goose_vector::TableSource;
@@ -1119,9 +1115,9 @@ mod tests {
 
     use super::*;
     use crate::config::ExecutionConfig;
+    use crate::engine::ExecutionContext;
     use crate::engine::execute_physical_plan;
     use crate::engine::execute_physical_plan_stream;
-    use crate::engine::ExecutionContext;
     use crate::planner::PhysicalPlanner;
 
     static SAMPLER_TEST_LOCK: Mutex<()> = Mutex::new(());

@@ -21,10 +21,10 @@
 
 use std::sync::Arc;
 
-use s1::serve;
 use s1::Config;
 use s1::ReadFaults;
 use s1::Stats;
+use s1::serve;
 
 struct Running {
     endpoint: String,

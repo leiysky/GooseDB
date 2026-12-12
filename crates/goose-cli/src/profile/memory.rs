@@ -144,17 +144,16 @@ impl Sampler {
                     }
                     drop(stopped);
                     let s = sample_now(origin);
-                    if prof_enabled {
-                        if let Some(dir) = capture_dir.as_deref() {
-                            if let Some(info) = maybe_dump_peak_heap(
-                                dir,
-                                &s,
-                                &mut last_dump_allocated,
-                                &mut last_dump_ns,
-                            ) {
-                                heap_dump = Some(info);
-                            }
-                        }
+                    if prof_enabled
+                        && let Some(dir) = capture_dir.as_deref()
+                        && let Some(info) = maybe_dump_peak_heap(
+                            dir,
+                            &s,
+                            &mut last_dump_allocated,
+                            &mut last_dump_ns,
+                        )
+                    {
+                        heap_dump = Some(info);
                     }
                     if samples.len() < MAX_SAMPLES {
                         samples.push(s);
@@ -225,11 +224,7 @@ fn page_size() -> u64 {
         // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and returns a constant positive
         // page size on Linux.
         let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if size > 0 {
-            size as u64
-        } else {
-            4096
-        }
+        if size > 0 { size as u64 } else { 4096 }
     })
 }
 

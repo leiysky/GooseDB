@@ -24,10 +24,10 @@ use roaring::RoaringTreemap;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::CacheHint;
 use crate::error::IoError;
 use crate::local_io::AdmittedFile;
 use crate::object_store::ObjectStore;
-use crate::CacheHint;
 
 pub(super) const PUFFIN_MAGIC: &[u8; 4] = b"PFA1";
 const DV_MAGIC: [u8; 4] = [0xD1, 0xD3, 0x39, 0x64];
@@ -757,10 +757,12 @@ mod tests {
         assert!(decode_deletion_vector_v1(&bytes[..bytes.len() - 4]).is_err());
         let mut corrupted = bytes.clone();
         *corrupted.last_mut().unwrap() ^= 1;
-        assert!(decode_deletion_vector_v1(&corrupted)
-            .unwrap_err()
-            .message
-            .contains("CRC-32"));
+        assert!(
+            decode_deletion_vector_v1(&corrupted)
+                .unwrap_err()
+                .message
+                .contains("CRC-32")
+        );
         let mut extended = bytes;
         extended.push(0);
         assert!(decode_deletion_vector_v1(&extended).is_err());
@@ -832,11 +834,9 @@ mod tests {
         );
         let expected: RoaringTreemap = [50u64, 51, 52].into_iter().collect();
         assert_eq!(decoded, expected);
-        assert!(decode_roaring32_portable(
-            &bitmap[..bitmap.len() - 1],
-            0,
-            &mut RoaringTreemap::new()
-        )
-        .is_err());
+        assert!(
+            decode_roaring32_portable(&bitmap[..bitmap.len() - 1], 0, &mut RoaringTreemap::new())
+                .is_err()
+        );
     }
 }

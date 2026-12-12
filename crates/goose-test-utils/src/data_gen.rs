@@ -17,25 +17,25 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use goose_dataframe::SessionContext;
-use goose_io::write_parquet_file;
 use goose_io::IcebergTableWriter;
 use goose_io::PartitionConfig;
 use goose_io::PartitionTransform;
-use goose_ir::days_from_civil;
+use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
+use goose_ir::days_from_civil;
 use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::StringViewBuilder;
 
+use crate::TestUtilError;
+use crate::fixtures::SplitMixRng as FastRng;
 use crate::fixtures::date32_col;
 use crate::fixtures::f64_col;
 use crate::fixtures::i32_col;
 use crate::fixtures::i64_col;
 use crate::fixtures::str_col;
-use crate::fixtures::SplitMixRng as FastRng;
-use crate::TestUtilError;
 
 pub fn lineitem_schema() -> Schema {
     Schema::new(vec![
@@ -181,19 +181,21 @@ pub fn generate_orders_batches(num_orders: usize, num_customers: usize) -> Vec<R
         c_sp.push(sp);
     }
 
-    vec![RowVector::new_with_rows(
-        schema,
-        vec![
-            i64_col(c_ok),
-            i64_col(c_ck),
-            str_col(c_os),
-            f64_col(c_tp),
-            date32_col(c_od),
-            i32_col(c_sp),
-        ],
-        num_orders,
-    )
-    .unwrap()]
+    vec![
+        RowVector::new_with_rows(
+            schema,
+            vec![
+                i64_col(c_ok),
+                i64_col(c_ck),
+                str_col(c_os),
+                f64_col(c_tp),
+                date32_col(c_od),
+                i32_col(c_sp),
+            ],
+            num_orders,
+        )
+        .unwrap(),
+    ]
 }
 
 pub fn generate_customer_batches(num_customers: usize) -> Vec<RowVector> {
@@ -215,12 +217,14 @@ pub fn generate_customer_batches(num_customers: usize) -> Vec<RowVector> {
         c_seg.append_str(segs[i % segs.len()]);
     }
 
-    vec![RowVector::new_with_rows(
-        schema,
-        vec![i64_col(c_ck), str_col(c_name), str_col(c_seg)],
-        num_customers,
-    )
-    .unwrap()]
+    vec![
+        RowVector::new_with_rows(
+            schema,
+            vec![i64_col(c_ck), str_col(c_name), str_col(c_seg)],
+            num_customers,
+        )
+        .unwrap(),
+    ]
 }
 
 pub struct TpchPaths {

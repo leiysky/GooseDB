@@ -45,31 +45,31 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 use roaring::RoaringTreemap;
 
+use super::IcebergTableSource;
+use super::TrackedFile;
 use super::deletes::BoundEqualityDelete;
 use super::deletes::EqualityDeleteSet;
+use super::evolution::FileColumnSource;
 use super::evolution::build_goose_column_mapping;
 use super::evolution::planned_leaves;
 use super::evolution::promote_vector;
 use super::evolution::widen_scalar_stat;
-use super::evolution::FileColumnSource;
-use super::IcebergTableSource;
-use super::TrackedFile;
 use crate::error::IoError;
-use crate::goose_db::read_goose_morsel_streaming_with_driver;
 use crate::goose_db::GooseDb;
 use crate::goose_db::GooseTableSource;
+use crate::goose_db::read_goose_morsel_streaming_with_driver;
 use crate::local_scan::LocalUringDriver;
 use crate::object_store::ObjectStore;
-use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_decoder::EarlyPredicate;
+use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_reader::collect_table_early_predicates;
 use crate::prefetch::MorselPrefetchHub;
 use crate::prefetch::ObjectStoreScanOptions;
 use crate::prefetch::RgPrefetchPlan;
 use crate::runtime_filter::RuntimeFilter;
 use crate::runtime_filter::RuntimeFilterKind;
-use crate::stats::can_prune_with_filters;
 use crate::stats::ColumnStats;
+use crate::stats::can_prune_with_filters;
 use crate::table_source::AdaptiveFilterFeedback;
 use crate::table_source::IoMorsel;
 use crate::table_source::ScanPlanStats;
@@ -676,11 +676,11 @@ fn file_column_filters(
         })
         .map(|filter| {
             goose_ir::transform_expr_up_infallible(filter.clone(), &mut |mut expr| {
-                if let Expr::Column { name, .. } = &mut expr {
-                    if let Some(mapped) = file_name(name).filter(|mapped| *mapped != name) {
-                        *name = mapped.to_owned();
-                        return goose_ir::Transformed::yes(expr);
-                    }
+                if let Expr::Column { name, .. } = &mut expr
+                    && let Some(mapped) = file_name(name).filter(|mapped| *mapped != name)
+                {
+                    *name = mapped.to_owned();
+                    return goose_ir::Transformed::yes(expr);
                 }
                 goose_ir::Transformed::no(expr)
             })

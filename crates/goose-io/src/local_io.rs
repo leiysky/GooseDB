@@ -23,10 +23,10 @@ use std::sync::Arc;
 
 use goose_ir::TenantTag;
 
-use crate::io_scheduler::WeightedIoLimiter;
-use crate::io_scheduler::WeightedIoPermit;
 use crate::IoError;
 use crate::IoGlobalContext;
+use crate::io_scheduler::WeightedIoLimiter;
+use crate::io_scheduler::WeightedIoPermit;
 
 #[derive(Clone)]
 pub(crate) struct Device(Arc<WeightedIoLimiter>);

@@ -28,8 +28,8 @@ use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
-use parquet::column::reader::get_column_reader;
 use parquet::column::reader::ColumnReader;
+use parquet::column::reader::get_column_reader;
 use parquet::data_type::ByteArray;
 use parquet::data_type::FixedLenByteArray;
 use parquet::data_type::Int96;
@@ -42,22 +42,23 @@ use parquet::file::reader::SerializedPageReader;
 use parquet::schema::types::ColumnDescPtr;
 use parquet::schema::types::ColumnDescriptor;
 
+use super::filter::FilterStage;
 use super::filter::collect_early_stages;
 use super::filter::defer_sparse_stage;
 use super::filter::is_unprojected_advisory_stage;
 use super::filter::reorder_stages_with_feedback;
-use super::filter::FilterStage;
+use super::metadata::ScalarEncoding;
 use super::metadata::int96_to_micros;
 use super::metadata::row_group_rows;
 use super::metadata::scalar_encoding;
-use super::metadata::ScalarEncoding;
-use super::page_index::dictionary_bytes;
 use super::page_index::PageScanPlan;
+use super::page_index::dictionary_bytes;
 use crate::error::IoError;
-use crate::object_store::validate_range_batch;
-use crate::object_store::validate_range_len;
 use crate::object_store::ByteRange;
 use crate::object_store::CoalesceOptions;
+use crate::object_store::validate_range_batch;
+use crate::object_store::validate_range_len;
+use crate::parquet_decoder::CachedFilterCol;
 use crate::parquet_decoder::dictionary_may_match;
 use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_decoder::filter_column_morsel_with_loader;
@@ -65,7 +66,6 @@ use crate::parquet_decoder::gather_payload_column_with_loader;
 use crate::parquet_decoder::is_all_dictionary_encoded;
 use crate::parquet_decoder::shared_reader_properties;
 use crate::parquet_decoder::supports_native_col;
-use crate::parquet_decoder::CachedFilterCol;
 use crate::pread::ColumnChunkSlice;
 use crate::pread::PreadFile;
 use crate::prefetch::ObjectStoreScanMode;
@@ -438,19 +438,19 @@ enum NativeFilterOutcome {
 }
 
 pub(super) fn init_delete_active(morsel: &ParquetMorsel) -> ControlFlow<(), Option<Vec<u32>>> {
-    if let Some(del_set) = &morsel.delete_positions {
-        if !del_set.is_empty() {
-            let base = morsel.rg_file_row_offset + morsel.start_row_in_rg as u64;
-            if (0..morsel.num_rows).any(|i| del_set.contains(base + i as u64)) {
-                let kept: Vec<u32> = (0..morsel.num_rows)
-                    .filter(|&i| !del_set.contains(base + i as u64))
-                    .map(|i| i as u32)
-                    .collect();
-                if kept.is_empty() {
-                    return ControlFlow::Break(());
-                }
-                return ControlFlow::Continue(Some(kept));
+    if let Some(del_set) = &morsel.delete_positions
+        && !del_set.is_empty()
+    {
+        let base = morsel.rg_file_row_offset + morsel.start_row_in_rg as u64;
+        if (0..morsel.num_rows).any(|i| del_set.contains(base + i as u64)) {
+            let kept: Vec<u32> = (0..morsel.num_rows)
+                .filter(|&i| !del_set.contains(base + i as u64))
+                .map(|i| i as u32)
+                .collect();
+            if kept.is_empty() {
+                return ControlFlow::Break(());
             }
+            return ControlFlow::Continue(Some(kept));
         }
     }
     ControlFlow::Continue(None)
@@ -951,20 +951,18 @@ fn read_native_columns(
                 // A dictionary that has stopped rejecting morsels is read with its chunk.
                 if prefetched.is_none_or(|map| !map.contains_key(&idx))
                     && !feedback.is_some_and(|fb| fb.should_skip_dict_first(idx))
-                {
-                    if let Some(range) =
+                    && let Some(range) =
                         dictionary_first_range(column, dt, ctx.file_len, ctx.opts.coalesce)
-                    {
-                        let dictionary =
-                            fetch_object_chunk(ctx, &morsel.file_key, range.start, range.len)?;
-                        let matched =
-                            dictionary_may_match(column, dt, &stage.preds, dictionary.data())?;
-                        if let Some(fb) = feedback {
-                            fb.record_dict_probe(idx, !matched);
-                        }
-                        if !matched {
-                            return Ok(Some((Vec::new(), None)));
-                        }
+                {
+                    let dictionary =
+                        fetch_object_chunk(ctx, &morsel.file_key, range.start, range.len)?;
+                    let matched =
+                        dictionary_may_match(column, dt, &stage.preds, dictionary.data())?;
+                    if let Some(fb) = feedback {
+                        fb.record_dict_probe(idx, !matched);
+                    }
+                    if !matched {
+                        return Ok(Some((Vec::new(), None)));
                     }
                 }
             }

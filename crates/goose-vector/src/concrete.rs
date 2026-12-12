@@ -19,12 +19,12 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-pub use goose_ir::types::OrderedF32;
-pub use goose_ir::types::OrderedF64;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::VariantRef;
 use goose_ir::VariantValue;
+pub use goose_ir::types::OrderedF32;
+pub use goose_ir::types::OrderedF64;
 
 use crate::bitmap::Bitmap;
 use crate::bitmap::MutableBitmap;
@@ -1935,21 +1935,25 @@ mod tests {
                 .is_none()
         );
         assert!(DataRange::from_min_max(&DataType::Int16, None, Some(&small(2)), false).is_none());
-        assert!(DataRange::from_min_max(
-            &DataType::Int32,
-            Some(&ScalarValue::Date32(1)),
-            Some(&ScalarValue::Date32(2)),
-            false
-        )
-        .is_none());
+        assert!(
+            DataRange::from_min_max(
+                &DataType::Int32,
+                Some(&ScalarValue::Date32(1)),
+                Some(&ScalarValue::Date32(2)),
+                false
+            )
+            .is_none()
+        );
         let decimal = DataType::Decimal(10, 2);
-        assert!(DataRange::from_min_max(
-            &decimal,
-            Some(&ScalarValue::Decimal128(1, 10, 2)),
-            Some(&ScalarValue::Decimal128(2, 10, 3)),
-            false
-        )
-        .is_none());
+        assert!(
+            DataRange::from_min_max(
+                &decimal,
+                Some(&ScalarValue::Decimal128(1, 10, 2)),
+                Some(&ScalarValue::Decimal128(2, 10, 3)),
+                false
+            )
+            .is_none()
+        );
 
         let lo = ScalarValue::Decimal128(-5, 10, 2);
         let hi = ScalarValue::Decimal128(7, 10, 2);

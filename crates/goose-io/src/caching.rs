@@ -19,11 +19,11 @@ use std::future::Future;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use asyncband::event::ManualResetEvent;
@@ -45,19 +45,19 @@ use refill::ScanRefill;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::error::IoError;
-use crate::io_runtime;
-use crate::object_store::prepare_coalesced_requests;
-use crate::object_store::reassemble_span_into_outputs;
-use crate::object_store::verify_pinned_metadata;
-use crate::object_store::verify_pinned_ranges;
-use crate::object_store::JoinAllResults;
-use crate::object_store::ObjectReadMetadata;
 use crate::BoxFuture;
 use crate::ByteRange;
 use crate::CoalesceOptions;
 use crate::ObjectStore;
 use crate::ObjectStoreMetrics;
+use crate::error::IoError;
+use crate::io_runtime;
+use crate::object_store::JoinAllResults;
+use crate::object_store::ObjectReadMetadata;
+use crate::object_store::prepare_coalesced_requests;
+use crate::object_store::reassemble_span_into_outputs;
+use crate::object_store::verify_pinned_metadata;
+use crate::object_store::verify_pinned_ranges;
 
 mod origins;
 mod refill;
@@ -122,7 +122,7 @@ impl CacheSettings {
             match File::open(parent) {
                 Ok(file) => {
                     return (!crate::memory::memory_backed(&file).ok()?)
-                        .then(|| scratch.join("cache"))
+                        .then(|| scratch.join("cache"));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => return None,
@@ -231,12 +231,12 @@ impl CacheSettings {
             match CacheConfig::new(layout.clone(), runtime.clone()) {
                 Ok(config) => return Ok(config),
                 Err(error) => {
-                    if let cache2::IoEngineOptions::Posix(ref mut io) = runtime.io_engine {
-                        if io.read_workers > 1 || io.write_workers > 1 {
-                            io.read_workers = io.read_workers.div_ceil(2);
-                            io.write_workers = io.write_workers.div_ceil(2);
-                            continue;
-                        }
+                    if let cache2::IoEngineOptions::Posix(ref mut io) = runtime.io_engine
+                        && (io.read_workers > 1 || io.write_workers > 1)
+                    {
+                        io.read_workers = io.read_workers.div_ceil(2);
+                        io.write_workers = io.write_workers.div_ceil(2);
+                        continue;
                     }
                     exn::bail!(IoError::transport(format!("Cache configuration: {error}")));
                 }
@@ -292,10 +292,10 @@ impl LocalFileStore {
         let (_, ver) = file_version(path)?;
         {
             let guard = self.handles.lock();
-            if let Some((cached_ver, pread)) = guard.get(path) {
-                if *cached_ver == ver {
-                    return Ok(pread.clone());
-                }
+            if let Some((cached_ver, pread)) = guard.get(path)
+                && *cached_ver == ver
+            {
+                return Ok(pread.clone());
             }
         }
         let pread = crate::PreadFile::open(path)?;
@@ -2260,11 +2260,13 @@ mod tests {
             while cache.refill.slots.available_permits() == MAX_REFILL_BATCHES {
                 tokio::task::yield_now().await;
             }
-            assert!(cache
-                .flights
-                .lock()
-                .values()
-                .all(|flight| flight.result.get().is_none()));
+            assert!(
+                cache
+                    .flights
+                    .lock()
+                    .values()
+                    .all(|flight| flight.result.get().is_none())
+            );
             drop((held, publish));
         };
         let (data, ()) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2937,18 +2939,22 @@ mod tests {
 
     #[test]
     fn impossible_budgets() {
-        assert!(CacheSettings {
-            cache_disk_bytes: 4096,
-            ..Default::default()
-        }
-        .configs()
-        .is_err());
-        assert!(CacheSettings {
-            cache_memory_bytes: 4096,
-            ..Default::default()
-        }
-        .configs()
-        .is_err());
+        assert!(
+            CacheSettings {
+                cache_disk_bytes: 4096,
+                ..Default::default()
+            }
+            .configs()
+            .is_err()
+        );
+        assert!(
+            CacheSettings {
+                cache_memory_bytes: 4096,
+                ..Default::default()
+            }
+            .configs()
+            .is_err()
+        );
     }
 
     #[test]

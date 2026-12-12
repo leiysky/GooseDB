@@ -14,12 +14,12 @@
 
 use std::sync::Arc;
 
-use goose_ir::col;
-use goose_ir::lit;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::col;
+use goose_ir::lit;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -27,12 +27,12 @@ use super::IcebergTableSource;
 use crate::iceberg::writer::IcebergTableWriter;
 use crate::iceberg::writer::PartitionConfig;
 use crate::iceberg::writer::PartitionTransform;
-use crate::sink::commit_sink;
-use crate::sink::staging_dir_for;
 use crate::sink::DriverSinkWriter;
 use crate::sink::SinkConfig;
 use crate::sink::SinkFormat;
 use crate::sink::SinkWriteMode;
+use crate::sink::commit_sink;
+use crate::sink::staging_dir_for;
 use crate::table_source::TableSource;
 
 #[test]
@@ -263,9 +263,9 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
 fn legacy_calendar_year_partition_bound_does_not_falsely_prune_manifest() {
     use goose_ir::days_from_civil;
 
-    use crate::iceberg::manifest::encode_iceberg_bound;
     use crate::iceberg::manifest::ManifestListEntry;
     use crate::iceberg::manifest::PartitionFieldSummary;
+    use crate::iceberg::manifest::encode_iceberg_bound;
     use crate::iceberg::metadata::PartitionField;
     use crate::iceberg::metadata::PartitionSpec;
 
@@ -585,9 +585,9 @@ fn same_file_planned_compressed_bytes_include_filter_only_leaves() {
 /// issues no size probe: one tail read covers the footer of these small files.
 #[test]
 fn manifest_file_sizes_open_data_footers_without_size_probes() {
+    use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
     use crate::object_store::request_log::Request;
     use crate::object_store::request_log::RequestLogStore;
-    use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
 
     let dir = std::env::temp_dir().join(format!("goose_ice_sizes_{}", crate::new_run_id()));
     let schema = Schema::new(vec![
@@ -864,8 +864,8 @@ fn staged_interleaved_iceberg_planning_overlaps_manifests_footers_and_reuses_tai
 #[test]
 fn repeated_text_key_deletes_filter_parquet_and_goose_morsels() {
     use crate::iceberg::metadata::IcebergDataFormat;
-    use crate::stage_scan::decode_io_stage_scan;
     use crate::stage_scan::IoStageScanPayload;
+    use crate::stage_scan::decode_io_stage_scan;
 
     let schema = Schema::new(vec![Field::new("k", DataType::Utf8, false)]);
     let value = |i: usize| ScalarValue::Utf8(format!("out-of-line equality key {i}"));

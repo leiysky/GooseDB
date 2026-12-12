@@ -29,14 +29,14 @@ mod parquet_files {
     use goose_io::IoError;
     use goose_io::ParquetTableSource;
     use goose_io::TableSource;
-    use goose_ir::col;
-    use goose_ir::lit;
     use goose_ir::BinaryOp;
     use goose_ir::DataType;
     use goose_ir::Expr;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
+    use goose_ir::col;
+    use goose_ir::lit;
     use goose_vector::RowVector;
     use goose_vector::Vector;
     use parquet::basic::Compression;
@@ -463,14 +463,16 @@ mod parquet_files {
         assert_eq!(table.schema().fields[0].data_type, DataType::UInt64);
         assert_eq!(table.schema().fields[1].data_type, DataType::Variant);
         assert!(scan(&table, None, &[], 8).unwrap().is_empty());
-        assert!(scan(
-            &table,
-            None,
-            &[cmp("k", BinaryOp::Gt, ScalarValue::UInt64(1))],
-            8
-        )
-        .unwrap()
-        .is_empty());
+        assert!(
+            scan(
+                &table,
+                None,
+                &[cmp("k", BinaryOp::Gt, ScalarValue::UInt64(1))],
+                8
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1304,12 +1306,11 @@ mod parquet_files {
 
     #[test]
     fn embedded_arrow_type_hints_do_not_change_decoded_values() {
-        use arrow_array::types::Int32Type;
         use arrow_array::ArrayRef;
         use arrow_array::Date64Array;
-        use arrow_array::Decimal256Array;
         use arrow_array::Decimal32Array;
         use arrow_array::Decimal64Array;
+        use arrow_array::Decimal256Array;
         use arrow_array::DictionaryArray;
         use arrow_array::DurationMillisecondArray;
         use arrow_array::Int32Array;
@@ -1318,6 +1319,7 @@ mod parquet_files {
         use arrow_array::RecordBatch;
         use arrow_array::StructArray;
         use arrow_array::Time32SecondArray;
+        use arrow_array::types::Int32Type;
         use arrow_buffer::i256;
         use arrow_schema::DataType as ArrowType;
         use arrow_schema::Field as ArrowField;
@@ -2448,13 +2450,6 @@ mod text_files {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use goose_io::commit_sink;
-    use goose_io::credentials::StorageCredentials;
-    use goose_io::glob_hive::ExpandedFile;
-    use goose_io::new_run_id;
-    use goose_io::staging_dir_for;
-    use goose_io::text_source::TextFormat;
-    use goose_io::text_source::TextScanOptions;
     use goose_io::DriverSinkWriter;
     use goose_io::IoError;
     use goose_io::IoMorsel;
@@ -2462,6 +2457,13 @@ mod text_files {
     use goose_io::SinkFormat;
     use goose_io::TableSource;
     use goose_io::TextTableSource;
+    use goose_io::commit_sink;
+    use goose_io::credentials::StorageCredentials;
+    use goose_io::glob_hive::ExpandedFile;
+    use goose_io::new_run_id;
+    use goose_io::staging_dir_for;
+    use goose_io::text_source::TextFormat;
+    use goose_io::text_source::TextScanOptions;
     use goose_ir::DataType;
     use goose_ir::ErrorCode;
     use goose_ir::Field;
@@ -3466,34 +3468,34 @@ mod iceberg_tables {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use goose_io::commit_sink;
-    use goose_io::iceberg::manifest::encode_iceberg_bound;
-    use goose_io::iceberg::manifest::read_manifest_list;
-    use goose_io::iceberg::manifest::write_manifest_file_with_version;
-    use goose_io::iceberg::manifest::write_manifest_list_with_meta;
-    use goose_io::iceberg::manifest::DataFileEntry;
-    use goose_io::iceberg::manifest::ManifestEntry;
-    use goose_io::iceberg::manifest::ManifestListEntry;
-    use goose_io::iceberg::manifest::PartitionFieldSummary;
-    use goose_io::iceberg::metadata::path_to_file_uri;
-    use goose_io::iceberg::metadata::resolve_iceberg_path_with_location;
-    use goose_io::iceberg::metadata::IcebergField;
-    use goose_io::iceberg::metadata::IcebergSchema;
-    use goose_io::iceberg::metadata::IcebergSnapshot;
-    use goose_io::iceberg::metadata::IcebergTableMetadata;
-    use goose_io::iceberg::metadata::PartitionField;
-    use goose_io::iceberg::metadata::PartitionSpec;
-    use goose_io::iceberg::write_puffin_deletion_vectors;
-    use goose_io::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
-    use goose_io::iceberg::writer::POS_DELETE_POS_FIELD_ID;
-    use goose_io::staging_dir_for;
-    use goose_io::write_parquet_file_with_field_ids;
     use goose_io::DriverSinkWriter;
     use goose_io::IcebergTableSource;
     use goose_io::SinkConfig;
     use goose_io::SinkFormat;
     use goose_io::SinkWriteMode;
     use goose_io::TableSource;
+    use goose_io::commit_sink;
+    use goose_io::iceberg::manifest::DataFileEntry;
+    use goose_io::iceberg::manifest::ManifestEntry;
+    use goose_io::iceberg::manifest::ManifestListEntry;
+    use goose_io::iceberg::manifest::PartitionFieldSummary;
+    use goose_io::iceberg::manifest::encode_iceberg_bound;
+    use goose_io::iceberg::manifest::read_manifest_list;
+    use goose_io::iceberg::manifest::write_manifest_file_with_version;
+    use goose_io::iceberg::manifest::write_manifest_list_with_meta;
+    use goose_io::iceberg::metadata::IcebergField;
+    use goose_io::iceberg::metadata::IcebergSchema;
+    use goose_io::iceberg::metadata::IcebergSnapshot;
+    use goose_io::iceberg::metadata::IcebergTableMetadata;
+    use goose_io::iceberg::metadata::PartitionField;
+    use goose_io::iceberg::metadata::PartitionSpec;
+    use goose_io::iceberg::metadata::path_to_file_uri;
+    use goose_io::iceberg::metadata::resolve_iceberg_path_with_location;
+    use goose_io::iceberg::write_puffin_deletion_vectors;
+    use goose_io::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
+    use goose_io::iceberg::writer::POS_DELETE_POS_FIELD_ID;
+    use goose_io::staging_dir_for;
+    use goose_io::write_parquet_file_with_field_ids;
     use goose_ir::DataType;
     use goose_ir::Expr;
     use goose_ir::Field;
@@ -4426,8 +4428,8 @@ mod iceberg_tables {
     /// year/month/day/hour, NULL partitions, NaN identity values and two partition specs.
     #[test]
     fn partition_transforms_prune_exactly_on_boundary_values_and_evolved_specs() {
-        use goose_ir::BinaryOp::*;
         use DataType::*;
+        use goose_ir::BinaryOp::*;
         assert_eq!(murmur3_32(&34i64.to_le_bytes()), 2_017_239_379);
 
         let mut fx = Fixture::new("transforms");

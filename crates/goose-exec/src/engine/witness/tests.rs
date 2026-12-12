@@ -149,9 +149,9 @@ fn optional_membership_refuses_low_headroom_and_unselective_domains() {
 
 #[test]
 fn stacked_witness_fuses_semi_and_anti_in_one_scan_and_preserves_nulls_and_fallback() {
+    use goose_ir::Expr;
     use goose_ir::col;
     use goose_ir::lit;
-    use goose_ir::Expr;
     use goose_vector::Vector;
 
     use crate::planner::BuildSide;
@@ -413,9 +413,9 @@ fn stacked_witness_fuses_semi_and_anti_in_one_scan_and_preserves_nulls_and_fallb
 
 #[test]
 fn compact_not_eq_state_matches_single_slot_size_and_handles_int32_stacked_fusion() {
+    use goose_ir::Expr;
     use goose_ir::col;
     use goose_ir::lit;
-    use goose_ir::Expr;
     use goose_vector::Vector;
 
     use crate::planner::BuildSide;

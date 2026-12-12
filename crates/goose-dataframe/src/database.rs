@@ -14,17 +14,17 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::AtomicU8;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use goose_exec::ExecutionProfile;
-use goose_io::caching::close_process_cache;
-use goose_io::caching::install_process_cache;
 use goose_io::caching::CachingObjectStore;
 use goose_io::caching::LocalFileStore;
+use goose_io::caching::close_process_cache;
+use goose_io::caching::install_process_cache;
 use goose_io::workspace::WorkspaceMount;
 use goose_io::workspace::WorkspaceParseMode;
 use goose_io::workspace::WorkspacePosture;
@@ -41,14 +41,14 @@ use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
 use parking_lot::Mutex;
 
-use crate::stream::PlannedQuery;
-use crate::stream::RecordBatchStream;
 use crate::ArrowArrayStream;
 use crate::DataFrameError;
 use crate::ExecutionConfig;
 use crate::LocationPolicy;
 use crate::SessionContext;
 use crate::SqlOutput;
+use crate::stream::PlannedQuery;
+use crate::stream::RecordBatchStream;
 
 pub struct DatabaseOptions {
     pub workspace: Option<WorkspaceSpec>,
@@ -1020,10 +1020,12 @@ mod tests {
         assert!(bind_params(sql, &[arg.clone(), arg]).is_err());
         assert!(bind_params(sql, &[("", ScalarValue::Int64(42))]).is_err());
         for sql in ["SELECT $missing", "SELECT :missing"] {
-            assert!(bind_params(sql, &[])
-                .unwrap_err()
-                .to_string()
-                .contains("Missing parameter"));
+            assert!(
+                bind_params(sql, &[])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Missing parameter")
+            );
         }
         let session = Database::open(":memory:", Default::default())
             .unwrap()
@@ -1202,9 +1204,10 @@ mod tests {
         let err = s.query("DESCRIBE receiptz", &[]).err().unwrap();
         assert!(err.message.ends_with("Did you mean 'receipts'?"));
         let err = s.query("SELECT * FROM lineitem", &[]).err().unwrap();
-        assert!(err
-            .message
-            .ends_with("Did you mean 'sample.tpch.lineitem'?"));
+        assert!(
+            err.message
+                .ends_with("Did you mean 'sample.tpch.lineitem'?")
+        );
         let err = s.query("DROP TABLE nonexistent", &[]).err().unwrap();
         assert_eq!(err.message, "Table 'nonexistent' not found");
         s.apply_workspace_dsl("use sample.tpch").unwrap();
@@ -1295,11 +1298,13 @@ mod tests {
         };
         assert_eq!(error.code, ErrorCode::TableNotFound);
         rows(&s, "DROP TEMP TABLE pending");
-        assert!(rows(
-            &s,
-            "SELECT table_name FROM information_schema.tables WHERE table_name = 'pending'"
-        )
-        .is_empty());
+        assert!(
+            rows(
+                &s,
+                "SELECT table_name FROM information_schema.tables WHERE table_name = 'pending'"
+            )
+            .is_empty()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1452,9 +1457,10 @@ mod tests {
         drop(eager);
         assert_eq!(s.progress().phase, "running");
         assert_eq!(lazy.collect_with_profile().unwrap().0[0].num_rows, 1);
-        assert!(s
-            .query("SELECT $d", &[("d", ScalarValue::Decimal128(1, 3, -1))])
-            .is_err());
+        assert!(
+            s.query("SELECT $d", &[("d", ScalarValue::Decimal128(1, 3, -1))])
+                .is_err()
+        );
         assert!(!rows(&s, "SELECT 1").is_empty());
     }
 
@@ -1466,9 +1472,11 @@ mod tests {
             .with_read_only(true);
         let db = Database::from_context(ctx);
         let session = db.session(Default::default()).unwrap();
-        assert!(session
-            .apply_workspace_dsl(r#"mount local directory "/tmp""#)
-            .is_err());
+        assert!(
+            session
+                .apply_workspace_dsl(r#"mount local directory "/tmp""#)
+                .is_err()
+        );
         assert_eq!(session.ctx.lock().tenant(), &tenant);
         let other = db
             .session(SessionOptions {
@@ -1491,14 +1499,16 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            assert!(Database::open(
-                "",
-                DatabaseOptions {
-                    cache_settings: Some(settings),
-                    ..Default::default()
-                }
-            )
-            .is_err());
+            assert!(
+                Database::open(
+                    "",
+                    DatabaseOptions {
+                        cache_settings: Some(settings),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+            );
         }
         let root = std::env::temp_dir();
         let db = Database::open(
@@ -1510,13 +1520,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(db
-            .baseline
-            .lock()
-            .location_policy()
-            .local
-            .check_path(&root)
-            .is_err());
+        assert!(
+            db.baseline
+                .lock()
+                .location_policy()
+                .local
+                .check_path(&root)
+                .is_err()
+        );
         let db = Database::open(
             "",
             DatabaseOptions {
@@ -1525,13 +1536,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(db
-            .baseline
-            .lock()
-            .location_policy()
-            .local
-            .check_path(&root)
-            .is_ok());
+        assert!(
+            db.baseline
+                .lock()
+                .location_policy()
+                .local
+                .check_path(&root)
+                .is_ok()
+        );
     }
 
     #[test]

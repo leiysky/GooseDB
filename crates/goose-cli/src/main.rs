@@ -106,7 +106,9 @@ fn raise_file_limit() {
             )
         };
         if rc != 0 || maximum <= 0 {
-            eprintln!("Warning: could not read kern.maxfilesperproc; keeping inherited file descriptor limit {previous}");
+            eprintln!(
+                "Warning: could not read kern.maxfilesperproc; keeping inherited file descriptor limit {previous}"
+            );
             return;
         }
         desired.min(maximum as libc::rlim_t)

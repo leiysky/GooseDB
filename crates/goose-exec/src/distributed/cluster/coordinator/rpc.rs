@@ -23,8 +23,8 @@ pub(in super::super) fn send_tracked_stage(
     attempt_id: Option<u64>,
     replay: bool,
 ) -> Result<WireMessage, DistributedError> {
-    if let Some(observer) = env.config.dispatch_observer {
-        if let WireMessage::RunStage {
+    if let Some(observer) = env.config.dispatch_observer
+        && let WireMessage::RunStage {
             stage_id,
             worker_id,
             ..
@@ -34,19 +34,18 @@ pub(in super::super) fn send_tracked_stage(
             worker_id,
             ..
         } = msg
-        {
-            (observer.emit)(
-                observer.job,
-                env.job_id,
-                crate::config::DispatchEvent::Fragment {
-                    stage: *stage_id & !super::super::PREPARED_STAGE,
-                    shard: *worker_id,
-                    attempt: attempt_id,
-                    address: addr,
-                    replay,
-                },
-            );
-        }
+    {
+        (observer.emit)(
+            observer.job,
+            env.job_id,
+            crate::config::DispatchEvent::Fragment {
+                stage: *stage_id & !super::super::PREPARED_STAGE,
+                shard: *worker_id,
+                attempt: attempt_id,
+                address: addr,
+                replay,
+            },
+        );
     }
     let Some(tails) = &env.stages.task_tails else {
         return send_stage_rpc(env, addr, msg);

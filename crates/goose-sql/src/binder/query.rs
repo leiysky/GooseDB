@@ -18,32 +18,32 @@ mod set_operation;
 mod transform;
 
 pub(super) use cte::CteScope;
+use goose_function::common_type::TypeInput;
 use goose_function::common_type::coerce_literal;
 use goose_function::common_type::common_type;
-use goose_function::common_type::TypeInput;
-use goose_ir::next_column_id;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
+use goose_ir::next_column_id;
 pub(super) use transform::allocate_cte_id;
 use transform::build_aggregate_plan;
 pub(super) use transform::reject_unnest;
 pub(super) use transform::require_boolean;
 
+use super::BoundSelect;
+use super::SqlBinder;
 use super::declared_name;
-use super::expr::alias_if_renamed;
 use super::expr::SelectAliases;
+use super::expr::alias_if_renamed;
 use super::grouping::Grouping;
 use super::join::is_lateral;
+use super::scope::BindScope;
 use super::scope::assign_project_ids;
 use super::scope::build_output_scope;
 use super::scope::ident_parts;
-use super::scope::BindScope;
-use super::BoundSelect;
-use super::SqlBinder;
 use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::Expr as SqlExpr;
@@ -595,15 +595,13 @@ fn validate_select_shape(select: &Select) -> exn::Result<bool, SqlError> {
             exn::bail!(SqlError::invalid_sql("DISTINCT ON is not supported"));
         }
     };
-    if select.from.is_empty() {
-        if let Some(opts) = select.projection.iter().find_map(|item| match item {
+    if select.from.is_empty()
+        && let Some(opts) = select.projection.iter().find_map(|item| match item {
             SelectItem::Wildcard(opts) => Some(opts),
             _ => None,
-        }) {
-            exn::bail!(
-                SqlError::invalid_sql("SELECT * requires a FROM clause").with_span(opts.span)
-            );
-        }
+        })
+    {
+        exn::bail!(SqlError::invalid_sql("SELECT * requires a FROM clause").with_span(opts.span));
     }
     Ok(distinct)
 }

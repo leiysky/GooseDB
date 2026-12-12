@@ -18,13 +18,13 @@ use std::sync::Arc;
 use goose_ir::ErrorCode;
 use opendal::ErrorKind;
 
+use super::OpenDalObjectStore;
 use super::is_remote_uri;
 use super::local_path_from_location;
 use super::map_opendal_error;
 use super::redact_uri;
-use super::uri::parse_location;
 use super::uri::ParsedScheme;
-use super::OpenDalObjectStore;
+use super::uri::parse_location;
 use crate::credentials::StorageCredentials;
 use crate::object_store::ObjectStore;
 
@@ -206,9 +206,11 @@ fn mutable_goose_objects_and_signed_urls_do_not_use_version_leases() {
     ] {
         assert_eq!(store.version_lease_ttl(key), None, "{key}");
     }
-    assert!(store
-        .version_lease_ttl("s3://bucket/immutable.parquet")
-        .is_some());
+    assert!(
+        store
+            .version_lease_ttl("s3://bucket/immutable.parquet")
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -247,9 +249,11 @@ async fn conditional_failures_evict_the_cached_version() {
                 "{request}"
             );
             if method == "PUT" || method == "GET" {
-                assert!(request
-                    .to_ascii_lowercase()
-                    .contains("if-match: \"obsolete\""));
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("if-match: \"obsolete\"")
+                );
             }
             let content_len = if method == "HEAD" {
                 object_len
@@ -359,11 +363,13 @@ fn scoped_grants_preserve_endpoint_policy_across_session_and_wire_boundaries() {
     )
     .unwrap();
     let object = "s3://example/object";
-    assert!(OpenDalObjectStore::from_uri(
-        object,
-        operator.clone().with_location_policy(policy.clone())
-    )
-    .is_ok());
+    assert!(
+        OpenDalObjectStore::from_uri(
+            object,
+            operator.clone().with_location_policy(policy.clone())
+        )
+        .is_ok()
+    );
 
     let confined = operator.with_endpoint_policy(policy.http);
     let decoded = StorageCredentials::from_wire_entries(confined.to_wire_entries())
@@ -413,11 +419,10 @@ fn object_store_ignores_ambient_provider_configuration() {
     assert!(
         OpenDalObjectStore::from_uri("gs://archive/sample.parquet", Default::default()).is_ok()
     );
-    assert!(OpenDalObjectStore::from_uri(
-        "az://account@archive/sample.parquet",
-        Default::default()
-    )
-    .is_ok());
+    assert!(
+        OpenDalObjectStore::from_uri("az://account@archive/sample.parquet", Default::default())
+            .is_ok()
+    );
 }
 
 #[test]
@@ -446,9 +451,9 @@ fn storage_http_user_agent_matches_package_version() {
             .as_ref(),
         b"x"
     );
-    assert!(responder.join().unwrap().iter().any(
-        |s| s.eq_ignore_ascii_case(concat!("User-Agent: goose-io/", env!("CARGO_PKG_VERSION")))
-    ));
+    assert!(responder.join().unwrap().iter().any(|s| {
+        s.eq_ignore_ascii_case(concat!("User-Agent: goose-io/", env!("CARGO_PKG_VERSION")))
+    }));
 }
 
 #[test]
@@ -551,10 +556,12 @@ fn scoped_credentials_reject_expired_and_out_of_prefix_without_host_fallback() {
         StorageCredentials::from_properties("s3://allowed-bucket/warehouse", props).unwrap();
 
     // Percent-encoded partition path under the allowed prefix is accepted.
-    assert!(creds
-        .lookup_location_now("s3://allowed-bucket/warehouse/city=San%20Jose/part.parquet")
-        .unwrap()
-        .is_some());
+    assert!(
+        creds
+            .lookup_location_now("s3://allowed-bucket/warehouse/city=San%20Jose/part.parquet")
+            .unwrap()
+            .is_some()
+    );
     // Traversal via %2e%2e or %2f is rejected.
     assert_eq!(
         creds
@@ -722,18 +729,21 @@ fn opendal_fs_round_trip_and_version_hash() {
         let u = dir_uri.clone();
         crate::run_io(async move { st.list_entries(&u, false).await }).unwrap()
     };
-    assert!(shallow
-        .iter()
-        .any(|e| !e.is_dir && e.uri.ends_with("sample.bin")));
+    assert!(
+        shallow
+            .iter()
+            .any(|e| !e.is_dir && e.uri.ends_with("sample.bin"))
+    );
     assert!(shallow.iter().any(|e| e.is_dir && e.uri.ends_with("/sub")));
     let deep = {
         let st = store.clone();
         let u = dir_uri.clone();
         crate::run_io(async move { st.list_entries(&u, true).await }).unwrap()
     };
-    assert!(deep
-        .iter()
-        .any(|e| !e.is_dir && e.uri.ends_with("/sub/v1.metadata.json")));
+    assert!(
+        deep.iter()
+            .any(|e| !e.is_dir && e.uri.ends_with("/sub/v1.metadata.json"))
+    );
 
     {
         let st = store.clone();
@@ -869,9 +879,11 @@ async fn reopened_http_suffix_revalidates_the_etag_before_using_persisted_bytes(
             let request = read_headers(&mut BufReader::new(&socket));
             assert_eq!(request.split_whitespace().next(), Some(method));
             let (status, length) = if method == "GET" {
-                assert!(request
-                    .lines()
-                    .any(|line| line.eq_ignore_ascii_case("Range: bytes=-2")));
+                assert!(
+                    request
+                        .lines()
+                        .any(|line| line.eq_ignore_ascii_case("Range: bytes=-2"))
+                );
                 (
                     "206 Partial Content\r\nContent-Range: bytes 4-5/6",
                     body.len(),
@@ -929,7 +941,12 @@ fn scoped_gcs_credential_file_reaches_opendal_configuration() {
     let credentials = secret.storage_credentials(uri).unwrap();
     let grant = credentials.for_location_now(uri).unwrap();
     let cfg = super::gcs_config("example", Some(grant), grant.endpoint_policy()).unwrap();
-    assert_eq!(cfg.credential.as_deref(), Some("eyJ0eXBlIjoic2VydmljZV9hY2NvdW50IiwiY2xpZW50X2VtYWlsIjoiZml4dHVyZUBleGFtcGxlLmludmFsaWQifQ=="));
+    assert_eq!(
+        cfg.credential.as_deref(),
+        Some(
+            "eyJ0eXBlIjoic2VydmljZV9hY2NvdW50IiwiY2xpZW50X2VtYWlsIjoiZml4dHVyZUBleGFtcGxlLmludmFsaWQifQ=="
+        )
+    );
     assert!(cfg.disable_config_load && cfg.disable_vm_metadata && !cfg.skip_signature);
     std::fs::remove_dir_all(path).unwrap();
 }

@@ -13,9 +13,9 @@
 // limitations under the License.
 
 //! Query-scoped estimates for deciding which side of a join can be replicated.
-use goose_ir::stats::cardinality as rows;
-use goose_ir::stats::CardinalityEstimate;
 use goose_ir::StatisticsProvider;
+use goose_ir::stats::CardinalityEstimate;
+use goose_ir::stats::cardinality as rows;
 
 use super::*;
 

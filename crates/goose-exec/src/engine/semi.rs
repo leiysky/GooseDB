@@ -453,9 +453,11 @@ mod tests {
             assert_eq!(rf.is_exact(), exact);
             assert_eq!(rf.eval_on_vector(&column, None).active_count(), keys.len());
             remaining -= rf.allocated_bytes();
-            assert!(integer_filter(&stream, 0, "k", &dt, 0, &mut charge, &ctx)
-                .unwrap()
-                .is_none());
+            assert!(
+                integer_filter(&stream, 0, "k", &dt, 0, &mut charge, &ctx)
+                    .unwrap()
+                    .is_none()
+            );
         }
         assert_eq!(remaining, 0);
         assert_eq!(charge.bytes(), 520);

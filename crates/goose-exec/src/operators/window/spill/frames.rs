@@ -16,9 +16,9 @@
 
 use super::extrema::ExtremaQueue;
 use super::*;
-use crate::operators::window::frames::resolve_offset_target;
 use crate::operators::window::frames::OffsetTarget;
 use crate::operators::window::frames::SlidingNumericAcc;
+use crate::operators::window::frames::resolve_offset_target;
 
 pub(super) struct FrameState<'a> {
     expr: &'a WindowExpr,
@@ -102,7 +102,7 @@ impl<'a> FrameState<'a> {
             WindowFunc::Rank => {
                 return Ok(ScalarValue::Int64(
                     (peer.start - partition.start + 1) as i64,
-                ))
+                ));
             }
             WindowFunc::DenseRank => return Ok(ScalarValue::Int64(dense_rank as i64)),
             WindowFunc::Lag | WindowFunc::Lead => {

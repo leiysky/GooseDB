@@ -32,12 +32,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use goose_ir::stats::Estimate;
-use goose_ir::stats::Provenance;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::stats::Estimate;
+use goose_ir::stats::Provenance;
 use goose_vector::ConstantVector;
 use goose_vector::LocalScanPrefetcher;
 use goose_vector::RowVector;
@@ -47,14 +47,15 @@ use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
 
+use self::filter::SparseRowGroups;
 use self::filter::collect_early_stages;
 pub(crate) use self::filter::collect_table_early_predicates;
 use self::filter::expr_only_uses_schema;
 pub(crate) use self::filter::parquet_supports_exact_filter;
 pub(crate) use self::filter::parquet_supports_exact_runtime_filter;
 use self::filter::select_prefetch_columns;
-use self::filter::SparseRowGroups;
 pub(crate) use self::local_snapshot::Snapshots;
+pub(crate) use self::metadata::ScalarEncoding;
 use self::metadata::align_file_schema;
 use self::metadata::build_cached_parquet_file;
 pub(crate) use self::metadata::checked_timestamp_millis;
@@ -70,7 +71,6 @@ pub use self::metadata::rg_compressed_bytes;
 pub(crate) use self::metadata::row_group_rows;
 pub(crate) use self::metadata::scalar_encoding;
 pub(crate) use self::metadata::uuid_text;
-pub(crate) use self::metadata::ScalarEncoding;
 pub(crate) use self::morsel::decode_rg_column_slice;
 pub use self::morsel::read_parquet_morsel;
 pub(crate) use self::morsel::stream_planned_parquet_morsel;
@@ -78,11 +78,11 @@ use self::page_index::PageIndexCache;
 use self::page_index::PageIndexProbeState;
 use self::page_index::PageScanPlan;
 use crate::error::IoError;
+use crate::glob_hive::ExpandedFile;
+use crate::glob_hive::HivePartitionSpec;
 use crate::glob_hive::contains_glob;
 use crate::glob_hive::discover_hive_partitions;
 use crate::glob_hive::expand_with_listed_sizes;
-use crate::glob_hive::ExpandedFile;
-use crate::glob_hive::HivePartitionSpec;
 use crate::local_scan::LocalUringDriver;
 use crate::object_store::ObjectStore;
 use crate::pread::ColumnChunkSlice;
@@ -93,8 +93,8 @@ use crate::prefetch::ObjectStoreScanOptions;
 use crate::prefetch::RgPrefetchPlan;
 use crate::runtime_filter::RuntimeFilter;
 use crate::runtime_filter::RuntimeFilterKind;
-use crate::stats::can_prune_with_filters;
 use crate::stats::ColumnStats;
+use crate::stats::can_prune_with_filters;
 use crate::table_source::AdaptiveFilterFeedback;
 use crate::table_source::IoMorsel;
 use crate::table_source::ObjectStoreMorselContext;
@@ -1020,37 +1020,34 @@ impl ParquetTableSource {
             let path = PathBuf::from(&f.key);
             let cell = OnceLock::new();
             let mut decoded_from_blob = false;
-            if object_store.is_some() {
-                if let (Some(sz), Some(bidx)) = (f.file_size, f.footer_blob_idx) {
-                    if let Some(blob) = footer_blobs.get(bidx) {
-                        if (blob.len() as u64) <= sz {
-                            let footer_start = sz - blob.len() as u64;
-                            let slice =
-                                ColumnChunkSlice::from_bytes(blob.clone(), footer_start, sz);
-                            let reader = SerializedFileReader::new(slice).map_err(|e| {
-                                IoError::data_corruption(format!(
-                                    "Failed to decode stage Parquet footer for '{}': {e}",
-                                    f.key
-                                ))
-                            })?;
-                            let meta = Arc::new(reader.metadata().clone());
-                            let cf = build_cached_parquet_file(
-                                path.clone(),
-                                f.key.clone(),
-                                None,
-                                None,
-                                meta,
-                                Some((blob.clone(), blob.clone())),
-                                Some(&physical_schema),
-                                sz,
-                            )?;
-                            total_rows += cf.total_rows;
-                            total_bytes += sz;
-                            decoded_from_blob = true;
-                            let _ = cell.set(cf);
-                        }
-                    }
-                }
+            if object_store.is_some()
+                && let (Some(sz), Some(bidx)) = (f.file_size, f.footer_blob_idx)
+                && let Some(blob) = footer_blobs.get(bidx)
+                && (blob.len() as u64) <= sz
+            {
+                let footer_start = sz - blob.len() as u64;
+                let slice = ColumnChunkSlice::from_bytes(blob.clone(), footer_start, sz);
+                let reader = SerializedFileReader::new(slice).map_err(|e| {
+                    IoError::data_corruption(format!(
+                        "Failed to decode stage Parquet footer for '{}': {e}",
+                        f.key
+                    ))
+                })?;
+                let meta = Arc::new(reader.metadata().clone());
+                let cf = build_cached_parquet_file(
+                    path.clone(),
+                    f.key.clone(),
+                    None,
+                    None,
+                    meta,
+                    Some((blob.clone(), blob.clone())),
+                    Some(&physical_schema),
+                    sz,
+                )?;
+                total_rows += cf.total_rows;
+                total_bytes += sz;
+                decoded_from_blob = true;
+                let _ = cell.set(cf);
             }
             if !decoded_from_blob {
                 if f.file_rows.is_none() {
@@ -1726,13 +1723,13 @@ impl TableSource for ParquetTableSource {
     }
 
     fn encode_stage_source(&self, filters: &[Expr]) -> exn::Result<Option<Vec<u8>>, IoError> {
-        use crate::stage_scan::encode_io_stage_scan;
         use crate::stage_scan::IoStageScanPayload;
         use crate::stage_scan::ParquetStageFile;
         use crate::stage_scan::ParquetStageScan;
         use crate::stage_scan::WireField;
         use crate::stage_scan::WireScalar;
         use crate::stage_scan::WireSchema;
+        use crate::stage_scan::encode_io_stage_scan;
 
         let phys_len = self.physical_schema.len();
         let num_files = if !self.lazy_files.is_empty() {
@@ -2794,13 +2791,12 @@ impl ParquetTableSource {
                             return filter.clone();
                         }
                         goose_ir::transform_expr_up_infallible(filter.clone(), &mut |mut expr| {
-                            if let Expr::Column { name, .. } = &mut expr {
-                                if let Some(mapped) =
+                            if let Expr::Column { name, .. } = &mut expr
+                                && let Some(mapped) =
                                     file_name(name).filter(|mapped| *mapped != name)
-                                {
-                                    *name = mapped.to_owned();
-                                    return goose_ir::Transformed::yes(expr);
-                                }
+                            {
+                                *name = mapped.to_owned();
+                                return goose_ir::Transformed::yes(expr);
                             }
                             goose_ir::Transformed::no(expr)
                         })
@@ -3209,11 +3205,11 @@ mod worker_file_tests {
     use parquet::schema::parser::parse_message_type;
 
     use super::ParquetTableSource;
-    use crate::stage_scan::decode_io_stage_scan;
     use crate::stage_scan::IoStageScanPayload;
     use crate::stage_scan::ParquetStageFile;
     use crate::stage_scan::ParquetStageScan;
     use crate::stage_scan::WireSchema;
+    use crate::stage_scan::decode_io_stage_scan;
     use crate::table_source::TableSource;
 
     const FILES: i64 = 6;
@@ -3294,10 +3290,12 @@ mod worker_file_tests {
         assert_eq!(recorded, expected);
 
         // A worker that declines the listing has read no footer.
-        assert!(source
-            .plan_worker_files(None, &[], &[], 0, 4096, 4, &mut |_| None)
-            .unwrap()
-            .is_none());
+        assert!(
+            source
+                .plan_worker_files(None, &[], &[], 0, 4096, 4, &mut |_| None)
+                .unwrap()
+                .is_none()
+        );
         assert!(source.lazy_files.iter().all(|f| f.loaded.get().is_none()));
 
         let mut listings = Vec::new();

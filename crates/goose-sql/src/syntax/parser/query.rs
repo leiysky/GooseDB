@@ -86,7 +86,7 @@ fn ordering(i: Grammar<'_>) -> Parsed<'_, OrderBy> {
                 i,
                 terms.iter().map(|term| &term.expr),
                 "ORDER BY ALL cannot be combined with other sort keys",
-            ))
+            ));
         }
     };
     Ok((rest, OrderBy { kind }))
@@ -214,7 +214,7 @@ fn group_by(i: Grammar<'_>) -> Parsed<'_, GroupByExpr> {
                 i,
                 keys.iter(),
                 "GROUP BY ALL cannot be combined with other grouping keys",
-            ))
+            ));
         }
     };
     Ok((rest, group))

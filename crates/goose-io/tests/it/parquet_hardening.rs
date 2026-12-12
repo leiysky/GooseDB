@@ -16,24 +16,24 @@ use std::fs::File;
 use std::fs::{self};
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
-use goose_io::parquet_decoder::filter_column_morsel;
-use goose_io::parquet_decoder::gather_payload_column;
-use goose_io::parquet_decoder::CachedFilterCol;
-use goose_io::parquet_decoder::EarlyPredicate;
-use goose_io::pread::PreadFile;
 use goose_io::ParquetTableSource;
 use goose_io::RuntimeFilter;
 use goose_io::TableSource;
-use goose_ir::col;
-use goose_ir::lit;
+use goose_io::parquet_decoder::CachedFilterCol;
+use goose_io::parquet_decoder::EarlyPredicate;
+use goose_io::parquet_decoder::filter_column_morsel;
+use goose_io::parquet_decoder::gather_payload_column;
+use goose_io::pread::PreadFile;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
+use goose_ir::col;
+use goose_ir::lit;
 use goose_vector::Vector;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
@@ -1604,8 +1604,8 @@ fn write_sweep_file(path: &Path) -> Vec<u8> {
 
 #[test]
 fn corrupt_bloom_degrades_gracefully_and_native_parquet_mutation_sweep() {
-    use std::panic::catch_unwind;
     use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
 
     let fixture = Fixture::new("sweep.parquet");
     let clean = write_sweep_file(&fixture.0);

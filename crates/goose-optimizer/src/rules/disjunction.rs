@@ -14,14 +14,14 @@
 
 use std::collections::HashSet;
 
-use goose_ir::combine_conjunction;
-use goose_ir::split_conjunction;
-pub(crate) use goose_ir::stats::scan_bounds;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnKey;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Schema;
+use goose_ir::combine_conjunction;
+use goose_ir::split_conjunction;
+pub(crate) use goose_ir::stats::scan_bounds;
 pub(super) fn side_predicate(
     expr: &Expr,
     side: &HashSet<ColumnKey>,
@@ -102,14 +102,14 @@ pub(super) fn fold_equalities(left: &Expr, right: &Expr, schema: &Schema) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
-    use goose_ir::lit;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::JoinType;
     use goose_ir::LogicalPlan;
     use goose_ir::ScalarValue;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
+    use goose_ir::lit;
 
     use super::*;
     use crate::OptimizerRule;
@@ -215,11 +215,13 @@ mod tests {
         assert!(
             scan_bounds(&col("i").lt(lit(4i64)).or(col("v").gt(lit(3i64))), &schema).is_empty()
         );
-        assert!(scan_bounds(
-            &col("i").lt(lit(i64::MAX)).or(col("i").lt(lit(3i64))),
-            &schema
-        )
-        .is_empty());
+        assert!(
+            scan_bounds(
+                &col("i").lt(lit(i64::MAX)).or(col("i").lt(lit(3i64))),
+                &schema
+            )
+            .is_empty()
+        );
         assert_eq!(
             scan_bounds(&col("i").lt(lit(4i64)).or(lit(7i64).gt(col("i"))), &schema),
             vec![col("i").lte(lit(7i32))]

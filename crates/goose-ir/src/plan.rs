@@ -16,13 +16,13 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::ColumnKey;
 use crate::error::IrError;
 use crate::expr::Expr;
 use crate::types::DataType;
 use crate::types::Field;
 use crate::types::ScalarValue;
 use crate::types::Schema;
-use crate::ColumnKey;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum SinkFormat {
@@ -475,7 +475,7 @@ impl JoinType {
     ) -> Vec<T> {
         match self {
             Self::LeftSemi | Self::LeftAnti | Self::LeftMark | Self::LeftMarkIn | Self::Single => {
-                return left
+                return left;
             }
             Self::RightSemi => return right.into_iter().collect(),
             Self::Right | Self::Full => left.iter_mut().for_each(&make_nullable),
@@ -1011,15 +1011,14 @@ pub fn validate_unnest(
             ));
         }
     }
-    if let Some(ordinal) = fields.get(exprs.len()) {
-        if ordinal.data_type != DataType::Int64
+    if let Some(ordinal) = fields.get(exprs.len())
+        && (ordinal.data_type != DataType::Int64
             || ordinal.nullable != outer_on.is_some()
-            || !keys.insert(ordinal.key())
-        {
-            return Err(IrError::invalid_plan(
-                "Invalid or duplicate UNNEST ordinality field",
-            ));
-        }
+            || !keys.insert(ordinal.key()))
+    {
+        return Err(IrError::invalid_plan(
+            "Invalid or duplicate UNNEST ordinality field",
+        ));
     }
     Ok(())
 }
@@ -1309,7 +1308,9 @@ impl LogicalPlan {
                 match_op,
                 schema,
                 ..
-            } => binary!(AsofJoin, join_type, on, left_time, right_time, match_op, schema),
+            } => binary!(
+                AsofJoin, join_type, on, left_time, right_time, match_op, schema
+            ),
             Self::Sort { exprs, .. } => unary!(Sort, "Sort takes 1 child", exprs),
             Self::Limit { skip, fetch, .. } => unary!(Limit, "Limit takes 1 child", skip, fetch),
             Self::TopN { exprs, fetch, .. } => unary!(TopN, "TopN takes 1 child", exprs, fetch),

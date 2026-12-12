@@ -24,15 +24,15 @@ use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::TableSource;
 
-use super::cursor::open_goose_morsel_cursor;
-use super::prefetch::check_coalesce_whole_col;
 use super::GooseMorsel;
 use super::GooseTableSource;
+use super::cursor::open_goose_morsel_cursor;
+use super::prefetch::check_coalesce_whole_col;
+use crate::IoError;
 use crate::goose_db::root::LocationReader;
 use crate::local_scan::LocalUringDriver;
 use crate::pread::PreadFile;
 use crate::uring::ColumnRangeReq;
-use crate::IoError;
 
 /// A scan driver's `io_uring` reads of a local `.goose` file.
 pub(super) struct GooseLocalPrefetcher {

@@ -19,8 +19,8 @@ use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::PhysicalPlanner;
 use goose_io::ensure_wire_chunk_compression;
-use goose_sql::sql_to_plan;
 use goose_sql::SqlStatement;
+use goose_sql::sql_to_plan;
 
 use crate::common::test_dir::TestDir;
 use crate::parquet_fixture::write_aqe_join_inputs;

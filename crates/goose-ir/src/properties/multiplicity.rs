@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! Upper and lower row counts and candidate keys proven by relational multiplicity.
-use super::equal_key_slots;
 use super::LogicalProperties as Facts;
+use super::equal_key_slots;
 use crate::Expr;
 use crate::JoinType;
 use crate::LogicalPlan;
@@ -65,7 +65,7 @@ pub(super) fn join(
             return Facts {
                 min_rows: l.min_rows.max(r.min_rows),
                 ..Facts::default()
-            }
+            };
         }
         _ => {}
     }
@@ -187,12 +187,12 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::col;
     use crate::CteDef;
     use crate::DataType;
     use crate::Field;
     use crate::ScalarValue;
     use crate::SortExpr;
+    use crate::col;
 
     fn values(name: &str, keys: &[Option<i64>], distinct: bool) -> LogicalPlan {
         let input = LogicalPlan::Values {

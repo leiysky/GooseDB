@@ -14,14 +14,14 @@
 
 //! Vectorized semi-structured `Variant` & JSON scalar kernels.
 
-use goose_ir::variant::parse_json;
-use goose_ir::variant::parse_json_into;
+use goose_ir::DataType;
+use goose_ir::ScalarValue;
 use goose_ir::variant::PathSegment;
 use goose_ir::variant::VariantBuilder;
 use goose_ir::variant::VariantPath;
 use goose_ir::variant::VariantRef;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_ir::variant::parse_json;
+use goose_ir::variant::parse_json_into;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;

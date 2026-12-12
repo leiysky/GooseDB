@@ -21,11 +21,11 @@ use std::time::UNIX_EPOCH;
 
 use crate::child_uri;
 use crate::error::IoError;
-use crate::iceberg::metadata::discover_local_metadata;
 use crate::iceberg::metadata::IcebergTableMetadata;
-use crate::opendal_store::redact_uri;
+use crate::iceberg::metadata::discover_local_metadata;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
+use crate::opendal_store::redact_uri;
 use crate::sink::new_run_id;
 
 #[derive(Default)]

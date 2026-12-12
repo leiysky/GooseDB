@@ -16,12 +16,12 @@ use std::collections::BTreeMap;
 
 use stacksafe::stacksafe;
 
-use crate::split_conjunction;
 use crate::BinaryOp;
 use crate::DataType;
 use crate::Expr;
 use crate::ScalarValue;
 use crate::Schema;
+use crate::split_conjunction;
 
 #[stacksafe]
 fn arms<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -170,12 +170,11 @@ pub fn scan_bounds(expr: &Expr, schema: &Schema) -> Vec<Expr> {
                             false
                         }
                     });
-                    if bounded {
-                        if let (Some(low), Some(high)) = (values.iter().min(), values.iter().max())
-                        {
-                            add(expr, low, true, false);
-                            add(expr, high, false, true);
-                        }
+                    if bounded
+                        && let (Some(low), Some(high)) = (values.iter().min(), values.iter().max())
+                    {
+                        add(expr, low, true, false);
+                        add(expr, high, false, true);
                     }
                 }
                 _ => {}

@@ -31,21 +31,21 @@ use goose_vector::Vector;
 
 use super::join_filters::UnionSemiFilterSpec;
 use super::union::execute_filtered_union;
+use crate::ProfileOperatorKind as Kind;
+use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::config::ExecutionConfig;
+use crate::engine::ExecutionContext;
 use crate::engine::buffer_batches;
 use crate::engine::execute_node_stream;
+use crate::engine::grouping::GroupingRequest;
 use crate::engine::grouping::compute_step_needed_cols;
 use crate::engine::grouping::execute_grouping_filtered;
-use crate::engine::grouping::GroupingRequest;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
-use crate::engine::ExecutionContext;
 use crate::error::ExecError;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
-use crate::ProfileOperatorKind as Kind;
-use crate::ProfileRuntimeFilterMeta as RfMeta;
 
 /// Push join-key-only drops through the initial chain of probes to the scan.
 fn fold_elided_join_projections(
@@ -771,24 +771,32 @@ mod tests {
     #[test]
     fn whole_file_affinity_declines_uneven_listings() {
         let ring = [5, 9, 13];
-        assert!(owned_whole_files(&[], &ring, 0, false, None)
-            .unwrap()
-            .is_none());
+        assert!(
+            owned_whole_files(&[], &ring, 0, false, None)
+                .unwrap()
+                .is_none()
+        );
         let few = [("a", 10), ("b", 10)];
-        assert!(owned_whole_files(&few, &ring, 0, false, None)
-            .unwrap()
-            .is_none());
+        assert!(
+            owned_whole_files(&few, &ring, 0, false, None)
+                .unwrap()
+                .is_none()
+        );
         let names: Vec<String> = (0..64).map(|i| format!("f{i}")).collect();
         let mut skewed: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), 10)).collect();
         // 2,000 of 2,630 bytes is over twice the 877-byte share of each of three workers.
         skewed[0].1 = 2_000;
-        assert!(owned_whole_files(&skewed, &ring, 0, false, None)
-            .unwrap()
-            .is_none());
+        assert!(
+            owned_whole_files(&skewed, &ring, 0, false, None)
+                .unwrap()
+                .is_none()
+        );
         skewed[0].1 = 10;
-        assert!(owned_whole_files(&skewed, &ring, 0, false, None)
-            .unwrap()
-            .is_some());
+        assert!(
+            owned_whole_files(&skewed, &ring, 0, false, None)
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// Two equal files per worker are placed whole: 32 workers each own exactly two of 64

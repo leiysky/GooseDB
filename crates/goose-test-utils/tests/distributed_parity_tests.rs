@@ -133,11 +133,11 @@ fn nullable_not_in_observes_empty_and_null_members_across_workers() {
 
 #[test]
 fn correlated_membership_partitions_by_domain_and_keeps_null_members() {
+    use ScalarValue::Boolean;
+    use ScalarValue::Null;
     use goose_exec::PhysicalPlan;
     use goose_ir::JoinType;
     use goose_ir::Partitioning;
-    use ScalarValue::Boolean;
-    use ScalarValue::Null;
 
     let dir = TestDir::new("mark_domains");
     let schema = Arc::new(Schema::new(vec![
@@ -306,7 +306,11 @@ fn unordered_numbering_preserves_both_dense_ordinals_and_observable_source_ident
         "SELECT SUM(rn * value) FROM (SELECT ROW_NUMBER() OVER () AS rn, range AS value FROM range(20000) WHERE range % 3 <> 0) t",
         "SELECT COUNT(*), SUM(value) FROM (SELECT ROW_NUMBER() OVER () AS rn, range AS value FROM range(20000)) t WHERE rn % 5 = 0",
     ] {
-        assert_eq!(collect_formatted(&one, sql), collect_formatted(&many, sql), "{sql}");
+        assert_eq!(
+            collect_formatted(&one, sql),
+            collect_formatted(&many, sql),
+            "{sql}"
+        );
     }
 }
 
@@ -727,7 +731,7 @@ fn shared_cte_reads_once_per_query_locally_and_on_two_workers() {
     assert!(profile.exchange_profiles.is_empty());
     assert_eq!(profile.stage_telemetry.len(), 1);
     for ctx in [&local, &tcp] {
-        let sql="WITH c AS (SELECT k,COUNT(*) n FROM numbers GROUP BY k) SELECT k FROM c WHERE n=2 UNION ALL SELECT k FROM c WHERE n=1";
+        let sql = "WITH c AS (SELECT k,COUNT(*) n FROM numbers GROUP BY k) SELECT k FROM c WHERE n=2 UNION ALL SELECT k FROM c WHERE n=1";
         for _ in 0..2 {
             let previous = table.reads.load(Ordering::Relaxed);
             assert_eq!(
@@ -736,14 +740,15 @@ fn shared_cte_reads_once_per_query_locally_and_on_two_workers() {
             );
             assert_eq!(table.reads.load(Ordering::Relaxed) - previous, 1);
         }
-        let implicit="SELECT k FROM (SELECT k,COUNT(*) n FROM numbers GROUP BY k) x WHERE n=2 UNION ALL SELECT k FROM (SELECT k,COUNT(*) n FROM numbers GROUP BY k) y WHERE n=1";
-        assert!(ctx
-            .fixture_query(implicit)
-            .unwrap()
-            .optimized_plan()
-            .unwrap()
-            .display_tree()
-            .contains("CTE "));
+        let implicit = "SELECT k FROM (SELECT k,COUNT(*) n FROM numbers GROUP BY k) x WHERE n=2 UNION ALL SELECT k FROM (SELECT k,COUNT(*) n FROM numbers GROUP BY k) y WHERE n=1";
+        assert!(
+            ctx.fixture_query(implicit)
+                .unwrap()
+                .optimized_plan()
+                .unwrap()
+                .display_tree()
+                .contains("CTE ")
+        );
         let previous = table.reads.load(Ordering::Relaxed);
         assert_eq!(
             collect_formatted(ctx, implicit),
@@ -885,12 +890,14 @@ fn optimizer_reductions_keep_bags_nulls_and_scalar_errors_on_two_workers() {
     assert!(explain(16).contains("HashAggExec (Partial): keys=[fk]"));
     let grouping = explain(9);
     assert!(grouping.find("ExpandExec").unwrap() < grouping.find("HashAggExec (Partial)").unwrap());
-    assert!(local
-        .fixture_query(queries[15])
-        .unwrap()
-        .explain_analyze()
-        .unwrap()
-        .contains("build scan filtered=true"));
+    assert!(
+        local
+            .fixture_query(queries[15])
+            .unwrap()
+            .explain_analyze()
+            .unwrap()
+            .contains("build scan filtered=true")
+    );
     let plan = local
         .fixture_query(queries[0])
         .unwrap()
@@ -904,7 +911,7 @@ fn optimizer_reductions_keep_bags_nulls_and_scalar_errors_on_two_workers() {
         plan
     );
     assert!(plan.display_tree().contains("projection=[fk]"));
-    let dims="SELECT group_a,group_b,SUM(fv) FROM (SELECT x.dv+0.01 AS group_a,y.d_date AS group_b,f.fv FROM f JOIN d x ON f.fk=x.dk JOIN d y ON f.fk=y.dk) q GROUP BY group_a,group_b";
+    let dims = "SELECT group_a,group_b,SUM(fv) FROM (SELECT x.dv+0.01 AS group_a,y.d_date AS group_b,f.fv FROM f JOIN d x ON f.fk=x.dk JOIN d y ON f.fk=y.dk) q GROUP BY group_a,group_b";
     let explanation = local.fixture_query(dims).unwrap().explain().unwrap();
     assert!(
         explanation.contains("HashAggExec (Partial)"),
@@ -923,7 +930,7 @@ fn optimizer_reductions_keep_bags_nulls_and_scalar_errors_on_two_workers() {
         "{explanation}"
     );
     compare_with_oracle(&local, &[&local, &tcp], filtered_dims).unwrap();
-    let union="SELECT COUNT(*) FROM (SELECT fk AS k FROM f UNION ALL SELECT dk AS other FROM d) u JOIN (SELECT dk AS selected FROM d WHERE dv IS NULL) pick ON u.k=pick.selected";
+    let union = "SELECT COUNT(*) FROM (SELECT fk AS k FROM f UNION ALL SELECT dk AS other FROM d) u JOIN (SELECT dk AS selected FROM d WHERE dv IS NULL) pick ON u.k=pick.selected";
     let profile = local
         .fixture_query(union)
         .unwrap()
@@ -957,30 +964,34 @@ fn optimizer_reductions_keep_bags_nulls_and_scalar_errors_on_two_workers() {
         );
     }
     let wide_join = "SELECT dv,SUM(f_wide),COUNT(*) FROM f JOIN d ON fk=dk GROUP BY dv";
-    assert!(local
-        .fixture_query(wide_join)
-        .unwrap()
-        .explain()
-        .unwrap()
-        .contains("HashAggExec (Partial): keys=[fk]"));
+    assert!(
+        local
+            .fixture_query(wide_join)
+            .unwrap()
+            .explain()
+            .unwrap()
+            .contains("HashAggExec (Partial): keys=[fk]")
+    );
     for ctx in [&local, &tcp] {
         let rows = collect_formatted(ctx, wide_join);
         assert!(!rows.is_empty());
         assert!(rows.iter().all(|r| r[1] == r[2]));
-        assert!(ctx
-            .fixture_query("SELECT SUM(f_wide) FROM f")
-            .unwrap()
-            .collect()
-            .unwrap_err()
-            .message
-            .contains("overflow"));
-        assert!(ctx
-            .fixture_query("SELECT fk,fv,SUM(f_wide) FROM f GROUP BY ROLLUP(fk,fv)")
-            .unwrap()
-            .collect()
-            .unwrap_err()
-            .message
-            .contains("overflow"));
+        assert!(
+            ctx.fixture_query("SELECT SUM(f_wide) FROM f")
+                .unwrap()
+                .collect()
+                .unwrap_err()
+                .message
+                .contains("overflow")
+        );
+        assert!(
+            ctx.fixture_query("SELECT fk,fv,SUM(f_wide) FROM f GROUP BY ROLLUP(fk,fv)")
+                .unwrap()
+                .collect()
+                .unwrap_err()
+                .message
+                .contains("overflow")
+        );
         let err = ctx
             .fixture_query("SELECT dk FROM d WHERE dk=(SELECT fk FROM f WHERE fk=2)")
             .unwrap()
@@ -1050,7 +1061,7 @@ fn decimal_scans_windows_rollups_and_join_reductions_match_on_two_workers() {
     let workers = TestWorkerCluster::with_storage(4, &config, &goose_io::io_storage_provider());
     let tcp = tcp_with_catalog(&local, &workers, 2);
     let four = tcp_with_catalog(&local, &workers, 4);
-    let rollup="SELECT k,small_amt,GROUPING(k,small_amt) AS gid,SUM(large_amt) AS total,COUNT(*) AS n,AVG(medium_amt) AS av,MIN(small_amt) AS lo,MAX(large_amt) AS hi FROM t";
+    let rollup = "SELECT k,small_amt,GROUPING(k,small_amt) AS gid,SUM(large_amt) AS total,COUNT(*) AS n,AVG(medium_amt) AS av,MIN(small_amt) AS lo,MAX(large_amt) AS hi FROM t";
     let mut queries=vec![
         "SELECT id,large_amt FROM t WHERE small_amt BETWEEN -0.75 AND 1.00 AND medium_amt IN (0.25,-0.50)".to_owned(),
         "SELECT k,COUNT(DISTINCT CAST(k AS INT)),COUNT(DISTINCT k),COUNT(DISTINCT medium_amt) FROM t GROUP BY k".to_owned(),
@@ -1067,8 +1078,10 @@ fn decimal_scans_windows_rollups_and_join_reductions_match_on_two_workers() {
         "SELECT id,small_amt,medium_amt,large_amt,r FROM (SELECT t.*,RANK() OVER (PARTITION BY k ORDER BY small_amt) r FROM t) q WHERE r<=1",
         "SELECT x FROM (SELECT k x FROM t UNION ALL SELECT CAST(id AS BIGINT) z FROM t) u JOIN (SELECT k kk FROM t WHERE id<3) d ON x=kk",
         "SELECT id,small_amt FROM t WHERE small_amt IS NULL OR (large_amt IS NOT NULL AND k IS NULL)",
-    ] {queries.push(sql.into());}
-    let fused="SELECT x,y FROM (SELECT COUNT(*) x FROM t WHERE id<3) a CROSS JOIN (SELECT COUNT(DISTINCT k) y FROM t WHERE id>3) b";
+    ] {
+        queries.push(sql.into());
+    }
+    let fused = "SELECT x,y FROM (SELECT COUNT(*) x FROM t WHERE id<3) a CROSS JOIN (SELECT COUNT(DISTINCT k) y FROM t WHERE id>3) b";
     assert_eq!(
         local
             .fixture_query(fused)
@@ -1083,12 +1096,14 @@ fn decimal_scans_windows_rollups_and_join_reductions_match_on_two_workers() {
     queries.push(fused.into());
     for filter in ["", " WHERE id<0"] {
         let sql = format!("{rollup}{filter} GROUP BY ROLLUP(k,small_amt)");
-        assert!(local
-            .fixture_query(&sql)
-            .unwrap()
-            .explain()
-            .unwrap()
-            .contains("HashAggExec (Rollup)"));
+        assert!(
+            local
+                .fixture_query(&sql)
+                .unwrap()
+                .explain()
+                .unwrap()
+                .contains("HashAggExec (Rollup)")
+        );
         for ctx in [&tcp, &four] {
             let tree = ctx.fixture_query(&sql).unwrap().explain().unwrap();
             assert!(
@@ -1109,12 +1124,14 @@ fn decimal_scans_windows_rollups_and_join_reductions_match_on_two_workers() {
         let short = format!(
             "SELECT k,GROUPING(k),COUNT(*),SUM(large_amt) FROM t{filter} GROUP BY ROLLUP(k)"
         );
-        assert!(local
-            .fixture_query(&short)
-            .unwrap()
-            .explain()
-            .unwrap()
-            .contains("HashAggExec (Rollup)"));
+        assert!(
+            local
+                .fixture_query(&short)
+                .unwrap()
+                .explain()
+                .unwrap()
+                .contains("HashAggExec (Rollup)")
+        );
         queries.push(short);
     }
     for exists in ["EXISTS", "NOT EXISTS"] {
@@ -1123,13 +1140,15 @@ fn decimal_scans_windows_rollups_and_join_reductions_match_on_two_workers() {
     for sql in queries {
         compare_with_oracle(&oracle, &[&local, &tcp], &sql).unwrap();
     }
-    let deviation="SELECT k,GROUPING(k),STDDEV_SAMP(id),AVG(id),AVG(medium_amt),SUM(large_amt) FROM t WHERE id<=2 GROUP BY ROLLUP(k)";
-    assert!(local
-        .fixture_query(deviation)
-        .unwrap()
-        .explain()
-        .unwrap()
-        .contains("HashAggExec (Rollup)"));
+    let deviation = "SELECT k,GROUPING(k),STDDEV_SAMP(id),AVG(id),AVG(medium_amt),SUM(large_amt) FROM t WHERE id<=2 GROUP BY ROLLUP(k)";
+    assert!(
+        local
+            .fixture_query(deviation)
+            .unwrap()
+            .explain()
+            .unwrap()
+            .contains("HashAggExec (Rollup)")
+    );
     compare_with_oracle(&oracle, &[&local, &tcp, &four], deviation).unwrap();
     for ctx in [&local, &tcp] {
         let rows = collect_formatted(
@@ -1225,7 +1244,7 @@ fn typed_groups_frames_cases_and_membership_match_on_two_workers() {
     ] {
         compare_with_oracle(&local, &[&local, &tcp], sql).unwrap();
     }
-    let sql="SELECT SUM(amt) OVER(ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM facts WHERE id BETWEEN 1 AND 5 ORDER BY id";
+    let sql = "SELECT SUM(amt) OVER(ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM facts WHERE id BETWEEN 1 AND 5 ORDER BY id";
     let max = (10i128.pow(38) - 1).to_string();
     let mut expected = vec![vec![format!("-{max}")]];
     expected.extend(vec![vec!["0".to_string()]; 4]);
@@ -1431,12 +1450,13 @@ fn distributed_rollup_finalizes_wide_decimal_only_after_merging_workers() {
     assert!(local.fixture_query(bad).unwrap().collect().is_err());
     for w in [2, 4] {
         let tcp = tcp_with_catalog(&local, &workers, w);
-        assert!(tcp
-            .fixture_query(sql)
-            .unwrap()
-            .explain()
-            .unwrap()
-            .contains("HashAggExec (RollupPartial)"));
+        assert!(
+            tcp.fixture_query(sql)
+                .unwrap()
+                .explain()
+                .unwrap()
+                .contains("HashAggExec (RollupPartial)")
+        );
         assert_eq!(collect_formatted(&tcp, sql), good);
         assert!(tcp.fixture_query(bad).unwrap().collect().is_err());
         assert_eq!(collect_formatted(&tcp, sql), good);
@@ -1463,7 +1483,10 @@ fn shared_distributed_sink_keeps_its_root_and_writes_all_shards() {
         .unwrap();
     ctx.register_parquet("items", vec![items]).unwrap();
     let path = dir.join("copied.parquet");
-    let copy=format!("COPY (WITH c AS (SELECT id,val FROM items) SELECT * FROM c UNION ALL SELECT * FROM c) TO '{}' (FORMAT PARQUET)",path.display());
+    let copy = format!(
+        "COPY (WITH c AS (SELECT id,val FROM items) SELECT * FROM c UNION ALL SELECT * FROM c) TO '{}' (FORMAT PARQUET)",
+        path.display()
+    );
     let frame = ctx.fixture_query(&copy).unwrap();
     assert!(matches!(
         frame.optimized_plan().unwrap(),
@@ -1541,13 +1564,13 @@ fn committed_groups_prune_partial_input_without_hiding_errors_or_unmatched_rows(
 #[test]
 fn committed_broadcast_filters_only_eligible_earlier_probe_stages() {
     use goose_exec::PhysicalPlan;
-    use goose_ir::binary;
-    use goose_ir::col;
-    use goose_ir::lit;
     use goose_ir::BinaryOp;
     use goose_ir::JoinType;
     use goose_ir::Partitioning;
     use goose_ir::TableScanSpec;
+    use goose_ir::binary;
+    use goose_ir::col;
+    use goose_ir::lit;
     let cfg = ExecutionConfig::default().with_num_drivers(2);
     let local = join_domain_catalog(cfg.clone());
     let workers = TestWorkerCluster::start(2, &cfg);
@@ -1609,13 +1632,13 @@ fn committed_broadcast_filters_only_eligible_earlier_probe_stages() {
 #[test]
 fn small_probe_prunes_nested_broadcast_build_without_losing_unmatched_rows() {
     use goose_exec::PhysicalPlan;
-    use goose_ir::binary;
-    use goose_ir::col;
-    use goose_ir::lit;
     use goose_ir::BinaryOp;
     use goose_ir::JoinType;
     use goose_ir::Partitioning;
     use goose_ir::TableScanSpec;
+    use goose_ir::binary;
+    use goose_ir::col;
+    use goose_ir::lit;
     let mut cfg = ExecutionConfig::default().with_num_drivers(2);
     cfg.pipeline_overlap_enabled = false;
     cfg.aqe_target_stage_bytes_per_worker = 1024;
@@ -1692,13 +1715,13 @@ fn small_probe_prunes_nested_broadcast_build_without_losing_unmatched_rows() {
 #[test]
 fn reduced_partitioned_inputs_prune_the_peer_before_shuffle() {
     use goose_exec::PhysicalPlan;
-    use goose_ir::binary;
-    use goose_ir::col;
-    use goose_ir::lit;
     use goose_ir::BinaryOp;
     use goose_ir::JoinType;
     use goose_ir::Partitioning;
     use goose_ir::TableScanSpec;
+    use goose_ir::binary;
+    use goose_ir::col;
+    use goose_ir::lit;
 
     let mut cfg = ExecutionConfig::default().with_num_drivers(2);
     cfg.pipeline_overlap_enabled = false;
@@ -1805,11 +1828,11 @@ fn reduced_partitioned_inputs_prune_the_peer_before_shuffle() {
 #[test]
 fn committed_scan_membership_prunes_the_next_shuffle_on_a_different_key() {
     use goose_exec::PhysicalPlan;
-    use goose_ir::col;
     use goose_ir::JoinType;
     use goose_ir::Partitioning;
     use goose_ir::ScanKeySet;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
     let mut cfg = ExecutionConfig::default().with_num_drivers(2);
     cfg.pipeline_overlap_enabled = false;
     cfg.aqe_broadcast_join_threshold_bytes = 0;
@@ -2178,7 +2201,6 @@ fn eight_worker_small_dim_broadcast_and_cross_stage_rf_match_four_workers() {
 #[test]
 fn eight_worker_filter_pool_keeps_wide_exact_key_range_without_halving() {
     use goose_exec::PhysicalPlan;
-    use goose_ir::col;
     use goose_ir::DataType;
     use goose_ir::Expr;
     use goose_ir::Field;
@@ -2186,6 +2208,7 @@ fn eight_worker_filter_pool_keeps_wide_exact_key_range_without_halving() {
     use goose_ir::Partitioning;
     use goose_ir::Schema;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
 
     let mut cfg = ExecutionConfig::default().with_num_drivers(2);
     cfg.pipeline_overlap_enabled = false;
@@ -2281,13 +2304,13 @@ fn eight_worker_filter_pool_keeps_wide_exact_key_range_without_halving() {
 #[test]
 fn co_partitioned_probe_takes_a_multi_key_filter_from_its_shuffled_build() {
     use goose_exec::PhysicalPlan;
-    use goose_ir::binary;
-    use goose_ir::col;
-    use goose_ir::lit;
     use goose_ir::BinaryOp;
     use goose_ir::JoinType;
     use goose_ir::Partitioning;
     use goose_ir::TableScanSpec;
+    use goose_ir::binary;
+    use goose_ir::col;
+    use goose_ir::lit;
 
     const WORKERS: usize = 4;
     const LINEITEM_ROWS: i64 = 40_000;
@@ -2998,8 +3021,7 @@ fn distributed_partial_window_prefix_and_split_rollup_match_local_with_ties_null
     );
 
     // 3. Unpartitioned global DENSE_RANK() <= 3 over 5-key ROLLUP (stage6_positions = None).
-    let global_rollup_win_sql =
-        "SELECT k0, k1, k2, k3, k4, total, drk \
+    let global_rollup_win_sql = "SELECT k0, k1, k2, k3, k4, total, drk \
          FROM ( \
              SELECT k0, k1, k2, k3, k4, total, \
                     DENSE_RANK() OVER (ORDER BY total DESC NULLS LAST) AS drk \

@@ -23,12 +23,12 @@ pub use global::IoRuntime;
 
 pub mod caching;
 pub mod policy;
-pub use caching::wrap_with_process_cache;
 pub use caching::CacheHint;
 pub use caching::CacheSettings;
 pub use caching::CacheStats;
 pub use caching::CachingObjectStore;
 pub use caching::LocalFileStore;
+pub use caching::wrap_with_process_cache;
 pub mod adaptive_encoder;
 mod arrow_batch;
 pub mod arrow_ffi;
@@ -77,18 +77,18 @@ mod text_stream;
 mod uring;
 pub mod workspace;
 
-pub use adaptive_encoder::plan_parquet_encoding;
-pub use adaptive_encoder::write_adaptive_parquet_file;
 pub use adaptive_encoder::AdaptiveEncoderConfig;
 pub use adaptive_encoder::AdaptiveParquetWriter;
 pub use adaptive_encoder::ColumnEncodeDecision;
 pub use adaptive_encoder::EncoderProfile;
 pub use adaptive_encoder::ParquetEncodeReport;
-pub use arrow_ffi::export_arrow_stream;
-pub use arrow_ffi::import_arrow_stream;
+pub use adaptive_encoder::plan_parquet_encoding;
+pub use adaptive_encoder::write_adaptive_parquet_file;
 pub use arrow_ffi::ArrowArray;
 pub use arrow_ffi::ArrowArrayStream;
 pub use arrow_ffi::ArrowSchema;
+pub use arrow_ffi::export_arrow_stream;
+pub use arrow_ffi::import_arrow_stream;
 pub use bytes::Bytes;
 pub use cached_reader::CachedChunkReader;
 pub use cached_reader::CachedObjectReader;
@@ -108,8 +108,6 @@ pub use glob_hive::contains_glob;
 pub use glob_hive::expand_locations_with_roots;
 pub use glob_hive::is_supported_data_extension;
 pub use glob_hive::is_text_data_extension;
-pub use goose_db::compact_goose_db;
-pub use goose_db::compact_goose_db_if_needed;
 pub use goose_db::GooseAutoCompactPolicy;
 pub use goose_db::GooseColumnWriteOptions;
 pub use goose_db::GooseCompactionReport;
@@ -121,6 +119,23 @@ pub use goose_db::GooseTableSource;
 pub use goose_db::GooseTableWriter;
 pub use goose_db::GooseWriteOptions;
 pub use goose_db::GooseWriteSummary;
+pub use goose_db::compact_goose_db;
+pub use goose_db::compact_goose_db_if_needed;
+pub use iceberg::CompactionGroupOutcome;
+pub use iceberg::CompactionGroupTask;
+pub use iceberg::DEFAULT_COMPACT_MANIFEST_BYTES;
+pub use iceberg::DEFAULT_COMPACT_TARGET_FILE_BYTES;
+pub use iceberg::DataCompactionConfig;
+pub use iceberg::DataCompactionReport;
+pub use iceberg::ExpireSnapshotsReport;
+pub use iceberg::IcebergSnapshot;
+pub use iceberg::IcebergTableMetadata;
+pub use iceberg::IcebergTableSource;
+pub use iceberg::IcebergTableWriter;
+pub use iceberg::OrphanFilesReport;
+pub use iceberg::PartitionConfig;
+pub use iceberg::PartitionTransform;
+pub use iceberg::RewriteManifestsReport;
 pub use iceberg::cleanup_aborted_remote_compaction;
 pub use iceberg::commit_data_compaction;
 pub use iceberg::commit_data_compaction_location;
@@ -137,32 +152,14 @@ pub use iceberg::remove_orphan_files;
 pub use iceberg::remove_orphan_files_location;
 pub use iceberg::rewrite_manifests;
 pub use iceberg::rewrite_manifests_location;
-pub use iceberg::CompactionGroupOutcome;
-pub use iceberg::CompactionGroupTask;
-pub use iceberg::DataCompactionConfig;
-pub use iceberg::DataCompactionReport;
-pub use iceberg::ExpireSnapshotsReport;
-pub use iceberg::IcebergSnapshot;
-pub use iceberg::IcebergTableMetadata;
-pub use iceberg::IcebergTableSource;
-pub use iceberg::IcebergTableWriter;
-pub use iceberg::OrphanFilesReport;
-pub use iceberg::PartitionConfig;
-pub use iceberg::PartitionTransform;
-pub use iceberg::RewriteManifestsReport;
-pub use iceberg::DEFAULT_COMPACT_MANIFEST_BYTES;
-pub use iceberg::DEFAULT_COMPACT_TARGET_FILE_BYTES;
-pub use io_channel::io_oneshot;
 pub use io_channel::IoOneshotReceiver;
 pub use io_channel::IoOneshotSender;
+pub use io_channel::io_oneshot;
 pub use location::delete_location_directory;
 pub use location::delete_location_files;
 pub use location::is_dedicated_dir_location;
 pub use location::same_storage_location;
 pub use memory::MemoryTableSource;
-pub use object_store::io_runtime;
-pub use object_store::load_parquet_metadata_from_store;
-pub use object_store::run_io;
 pub use object_store::BoxFuture;
 pub use object_store::ByteRange;
 pub use object_store::CoalesceOptions;
@@ -176,6 +173,10 @@ pub use object_store::SimulatedObjectStore;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use object_store::SimulatedObjectStoreConfig;
+pub use object_store::io_runtime;
+pub use object_store::load_parquet_metadata_from_store;
+pub use object_store::run_io;
+pub use opendal_store::OpenDalObjectStore;
 pub use opendal_store::canonicalize_remote_uri;
 pub use opendal_store::child_uri;
 pub use opendal_store::expand_parquet_locations;
@@ -184,13 +185,12 @@ pub use opendal_store::local_path_from_location;
 pub use opendal_store::open_store_for_location;
 pub use opendal_store::redact_uri;
 pub use opendal_store::redact_uri_in_text;
-pub use opendal_store::OpenDalObjectStore;
 pub use parquet_decoder::EarlyPredicate;
-pub use parquet_reader::read_parquet_schema;
 pub use parquet_reader::ParquetTableSource;
+pub use parquet_reader::read_parquet_schema;
+pub use parquet_writer::StreamingParquetWriter;
 pub use parquet_writer::write_parquet_file;
 pub use parquet_writer::write_parquet_file_with_field_ids;
-pub use parquet_writer::StreamingParquetWriter;
 pub use policy::HttpUrlPolicy;
 pub use policy::LocalPathPolicy;
 pub use policy::LocationPolicy;
@@ -199,12 +199,18 @@ pub use prefetch::ObjectStoreScanMode;
 pub use prefetch::ObjectStoreScanOptions;
 pub use range_source::RangeTableSource;
 pub use runtime_filter::BloomFilter;
+pub use runtime_filter::EXACT_BITSET_MAX_SPAN;
 pub use runtime_filter::RuntimeFilter;
 pub use runtime_filter::RuntimeFilterKind;
-pub use runtime_filter::EXACT_BITSET_MAX_SPAN;
-pub use sample::is_sample_uri;
 pub use sample::SampleMetadataSource;
 pub use sample::SampleTableSource;
+pub use sample::is_sample_uri;
+pub use sink::DriverSinkOutcome;
+pub use sink::DriverSinkWriter;
+pub use sink::SinkCommitSummary;
+pub use sink::SinkConfig;
+pub use sink::SinkFormat;
+pub use sink::SinkWriteMode;
 pub use sink::cleanup_staging_dir;
 pub use sink::commit_custom_local_directory;
 pub use sink::commit_custom_single_file;
@@ -217,22 +223,14 @@ pub use sink::encode_sink_commit_summary_json;
 pub use sink::new_run_id;
 pub use sink::staging_dir_for;
 pub use sink::staging_dir_for_location;
-pub use sink::DriverSinkOutcome;
-pub use sink::DriverSinkWriter;
-pub use sink::SinkCommitSummary;
-pub use sink::SinkConfig;
-pub use sink::SinkFormat;
-pub use sink::SinkWriteMode;
 pub use spill::DiskSpillRuntime;
 pub use stage_scan::encode_custom_stage_source;
 pub use stage_scan::encode_custom_stage_source_with_options;
+pub use storage_provider::IoStorageProvider;
 pub use storage_provider::ensure_wire_chunk_compression;
 pub use storage_provider::io_sink_runtime;
 pub use storage_provider::io_storage_provider;
 pub use storage_provider::io_storage_provider_with_spill_dir;
-pub use storage_provider::IoStorageProvider;
-pub use table_source::source_format_name;
-pub use table_source::source_partition_columns;
 pub use table_source::CustomMorsel;
 pub use table_source::IoMorsel;
 pub use table_source::MemoryMorsel;
@@ -244,11 +242,13 @@ pub use table_source::SinkRuntime;
 pub use table_source::TableSource;
 pub use table_source::WireGrantEntry;
 pub use table_source::WorkerStorageProvider;
-pub use text_source::is_stdin_location;
+pub use table_source::source_format_name;
+pub use table_source::source_partition_columns;
 pub use text_source::StdinBuffer;
 pub use text_source::TextFormat;
 pub use text_source::TextScanOptions;
 pub use text_source::TextTableSource;
+pub use text_source::is_stdin_location;
 pub use text_stream::TextCompression;
 
 /// Converts filesystem failures without exposing authentication state.
@@ -478,15 +478,16 @@ pub fn open_any_location_with_registry(
         }
     }
 
-    if !is_dir && non_glob {
-        if let Some(driver) = candidates.by_magic(trimmed, &credentials)? {
-            return driver.open_table(&FormatOpenContext::new(
-                &table_name,
-                trimmed,
-                &Default::default(),
-                &credentials,
-            ));
-        }
+    if !is_dir
+        && non_glob
+        && let Some(driver) = candidates.by_magic(trimmed, &credentials)?
+    {
+        return driver.open_table(&FormatOpenContext::new(
+            &table_name,
+            trimmed,
+            &Default::default(),
+            &credentials,
+        ));
     }
 
     exn::bail!(IoError::table_not_found(format!(

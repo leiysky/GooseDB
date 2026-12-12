@@ -33,9 +33,9 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 use fastant::Instant;
@@ -786,13 +786,12 @@ async fn multihost_remote_s3_sinks_and_compaction_per_table_creds() {
     assert!(
         ins_puts
             .keys()
-            .any(|k| k.starts_with(&format!("{sink_prefix}/data/staged-")) && k.ends_with(".parquet")),
+            .any(|k| k.starts_with(&format!("{sink_prefix}/data/staged-"))
+                && k.ends_with(".parquet")),
         "Workers must upload staged Iceberg Parquet files directly to S3 under data/staged-<run>/; got PUTs: {ins_puts:?}"
     );
     assert!(
-        ins_puts
-            .keys()
-            .all(|k| !k.contains("/data/commit-")),
+        ins_puts.keys().all(|k| !k.contains("/data/commit-")),
         "Coordinator must not re-upload staged Iceberg Parquet files under data/commit-/; got PUTs: {ins_puts:?}"
     );
     assert_eq!(
@@ -982,9 +981,10 @@ async fn multihost_remote_s3_sinks_and_compaction_per_table_creds() {
     assert_eq!(rows_after_compact.rows, rows_before_compact.rows);
     let compact_puts = s3_state.snapshot_put_counts();
     assert!(
-        compact_puts
-            .keys()
-            .any(|k| k.starts_with(&format!("{compact_prefix}/data/compact-")) && k.ends_with(".parquet")),
+        compact_puts.keys().any(
+            |k| k.starts_with(&format!("{compact_prefix}/data/compact-"))
+                && k.ends_with(".parquet")
+        ),
         "Remote compaction workers must upload compacted Parquet files directly to S3; got PUTs: {compact_puts:?}"
     );
     assert_eq!(
@@ -1163,9 +1163,11 @@ fn attached_goose_warehouse_confines_paths_and_reopens() {
     let scan = format!("SELECT * FROM read_csv('{}')", sibling.display());
     assert!(control.execute_sql(&scan, Some(10)).is_err());
     let outside = work.join("outside.goose");
-    assert!(control
-        .execute_sql(&format!("COPY (SELECT 1) TO '{}'", outside.display()), None)
-        .is_err());
+    assert!(
+        control
+            .execute_sql(&format!("COPY (SELECT 1) TO '{}'", outside.display()), None)
+            .is_err()
+    );
     assert!(!outside.exists());
     control.execute_sql("DROP TABLE t_copy", None).unwrap();
     let result = control
@@ -1182,11 +1184,13 @@ fn attached_goose_warehouse_confines_paths_and_reopens() {
             .rows,
         vec![vec![json!(10)]]
     );
-    assert!(!reopened
-        .catalog_view()
-        .tables
-        .iter()
-        .any(|rec| rec.name == "main.t_copy"));
+    assert!(
+        !reopened
+            .catalog_view()
+            .tables
+            .iter()
+            .any(|rec| rec.name == "main.t_copy")
+    );
     drop(reopened);
     std::fs::remove_dir_all(work).unwrap();
 }
@@ -1450,9 +1454,10 @@ fn iceberg_column_options_reach_workers_and_survive_compaction_and_replace() {
             for group in meta.row_groups() {
                 assert!(group.num_rows() <= 256);
                 let id = group.column(0);
-                assert!(id
-                    .encodings()
-                    .any(|e| e.to_string() == "DELTA_BINARY_PACKED"));
+                assert!(
+                    id.encodings()
+                        .any(|e| e.to_string() == "DELTA_BINARY_PACKED")
+                );
                 assert_eq!(id.compression().to_string(), "SNAPPY");
                 assert!(id.dictionary_page_offset().is_none());
                 let label = group.column(1);
@@ -1547,9 +1552,10 @@ fn parquet_keeps_ctas_options_on_insert_after_catalog_refresh() {
         for group in meta.row_groups() {
             let id = group.column(0);
             assert_eq!(id.compression().to_string(), "SNAPPY");
-            assert!(id
-                .encodings()
-                .any(|e| e.to_string() == "DELTA_BINARY_PACKED"));
+            assert!(
+                id.encodings()
+                    .any(|e| e.to_string() == "DELTA_BINARY_PACKED")
+            );
         }
     }
     assert_eq!(

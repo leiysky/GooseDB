@@ -315,7 +315,7 @@ fn float_math(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Re
         }
         (Sqrt, [ScalarValue::Float64(x)]) if *x < 0.0 => return domain("negative argument"),
         (Ln | Log10 | Log2, [ScalarValue::Float64(x)]) if *x <= 0.0 => {
-            return domain("non-positive argument")
+            return domain("non-positive argument");
         }
         (Sqrt, [ScalarValue::Float64(x)]) => x.sqrt(),
         (Exp, [ScalarValue::Float64(x)]) => x.exp(),
@@ -758,11 +758,7 @@ fn is_leap(year: i64) -> bool {
 }
 
 fn year_days(year: i64) -> i64 {
-    if is_leap(year) {
-        366
-    } else {
-        365
-    }
+    if is_leap(year) { 366 } else { 365 }
 }
 
 fn month_days(year: i64, month: u32) -> i64 {

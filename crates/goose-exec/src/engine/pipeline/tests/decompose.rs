@@ -27,17 +27,17 @@ use goose_vector::TableSource;
 use goose_vector::Vector;
 
 use crate::config::ExecutionConfig;
+use crate::engine::ExecutionContext;
 use crate::engine::execute_node;
 use crate::engine::pipeline::decompose::enclosing_join_may_filter;
-use crate::engine::ExecutionContext;
 use crate::planner::PhysicalPlan;
 
 #[test]
 fn nested_grouped_membership_allows_unfiltered_enclosing_lookup_and_guards_selective() {
     use goose_io::MemoryTableSource;
-    use goose_ir::col;
     use goose_ir::BinaryOp;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
 
     use crate::engine::HashMap;
     use crate::planner::BuildSide;
@@ -308,11 +308,11 @@ fn preceding_build_key_fires_with_spill_runtime_and_retains_one_shot_producer_on
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use goose_io::spill::DiskSpillRuntime;
     use goose_io::MemoryTableSource;
-    use goose_ir::col;
+    use goose_io::spill::DiskSpillRuntime;
     use goose_ir::BinaryOp;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
     use goose_vector::IoError;
     use goose_vector::IoMorsel;
     use goose_vector::RuntimeFilter;
@@ -611,11 +611,11 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use goose_io::spill::DiskSpillRuntime;
     use goose_io::MemoryTableSource;
-    use goose_ir::col;
+    use goose_io::spill::DiskSpillRuntime;
     use goose_ir::BinaryOp;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
     use goose_vector::IoError;
     use goose_vector::IoMorsel;
     use goose_vector::RuntimeFilter;
@@ -926,9 +926,9 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
 #[test]
 fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
     use goose_io::MemoryTableSource;
+    use goose_ir::TableScanSpec;
     use goose_ir::col;
     use goose_ir::col_typed;
-    use goose_ir::TableScanSpec;
     use goose_vector::IoError;
     use goose_vector::IoMorsel;
     use goose_vector::RuntimeFilter;

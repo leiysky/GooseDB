@@ -17,8 +17,8 @@
 //! exhaust a worker-sized stack.
 
 use std::collections::HashMap;
-use std::panic::catch_unwind;
 use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -569,7 +569,9 @@ fn using_and_natural_joins_merge_each_column_once() {
         [("a".to_owned(), DataType::Int64)]
     );
     assert_eq!(
-        names("SELECT a FROM (SELECT 1 AS a) s1 FULL JOIN (SELECT 2 AS a) s2 USING (a) FULL JOIN (SELECT 3 AS a) s3 USING (a)"),
+        names(
+            "SELECT a FROM (SELECT 1 AS a) s1 FULL JOIN (SELECT 2 AS a) s2 USING (a) FULL JOIN (SELECT 3 AS a) s3 USING (a)"
+        ),
         ["a"]
     );
     for (sql, needle, token) in [
@@ -1007,30 +1009,61 @@ fn wildcard_modifiers_named_windows_and_qualify() {
     );
     assert_eq!(names("SELECT * RENAME (a AS z) FROM t"), ["z", "b", "c"]);
     assert_eq!(
-        names("SELECT a, row_number() OVER w AS rn FROM t WINDOW w AS (PARTITION BY b ORDER BY a NULLS FIRST) QUALIFY rn <= 2 ORDER BY a"),
+        names(
+            "SELECT a, row_number() OVER w AS rn FROM t WINDOW w AS (PARTITION BY b ORDER BY a NULLS FIRST) QUALIFY rn <= 2 ORDER BY a"
+        ),
         ["a", "rn"]
     );
     assert_eq!(
-        names("SELECT a, sum(a) OVER w2 AS s FROM t WINDOW w1 AS (PARTITION BY b), w2 AS (w1 ORDER BY a)"),
+        names(
+            "SELECT a, sum(a) OVER w2 AS s FROM t WINDOW w1 AS (PARTITION BY b), w2 AS (w1 ORDER BY a)"
+        ),
         ["a", "s"]
     );
     for (sql, needle) in [
         ("SELECT *", "SELECT * requires a FROM clause"),
-        ("SELECT a FROM t WHERE EXISTS (SELECT *)", "SELECT * requires a FROM clause"),
+        (
+            "SELECT a FROM t WHERE EXISTS (SELECT *)",
+            "SELECT * requires a FROM clause",
+        ),
         ("SELECT *, 1", "SELECT * requires a FROM clause"),
         ("SELECT * EXCLUDE (a)", "SELECT * requires a FROM clause"),
         ("SELECT t.*", "Unknown wildcard qualifier"),
         ("SELECT t.* FROM t t1", "Unknown wildcard qualifier"),
-        ("SELECT * EXCLUDE (zz) FROM t", "Unknown wildcard column 'zz'"),
+        (
+            "SELECT * EXCLUDE (zz) FROM t",
+            "Unknown wildcard column 'zz'",
+        ),
         ("SELECT * EXCLUDE (a, b, c) FROM t", "excluded every column"),
-        ("SELECT * REPLACE (1 AS zz) FROM t", "Unknown wildcard column 'zz'"),
-        ("SELECT * REPLACE (1 AS a, 2 AS a) FROM t", "Conflicting wildcard replacement"),
-        ("SELECT * EXCLUDE (a) REPLACE (1 AS a) FROM t", "Conflicting wildcard replacement"),
+        (
+            "SELECT * REPLACE (1 AS zz) FROM t",
+            "Unknown wildcard column 'zz'",
+        ),
+        (
+            "SELECT * REPLACE (1 AS a, 2 AS a) FROM t",
+            "Conflicting wildcard replacement",
+        ),
+        (
+            "SELECT * EXCLUDE (a) REPLACE (1 AS a) FROM t",
+            "Conflicting wildcard replacement",
+        ),
         ("SELECT * + 1 FROM t", "end of statement"),
-        ("SELECT a, row_number() OVER w FROM t WINDOW w AS (ORDER BY a), w AS (ORDER BY b)", "Duplicate window 'w'"),
-        ("SELECT a, row_number() OVER zz FROM t", "Unknown window 'zz'"),
-        ("SELECT sum(a) OVER w1 FROM t WINDOW w1 AS (w2), w2 AS (w1)", "Cyclic window reference"),
-        ("SELECT sum(a) OVER w1 FROM t WINDOW w1 AS (w1)", "Cyclic window reference"),
+        (
+            "SELECT a, row_number() OVER w FROM t WINDOW w AS (ORDER BY a), w AS (ORDER BY b)",
+            "Duplicate window 'w'",
+        ),
+        (
+            "SELECT a, row_number() OVER zz FROM t",
+            "Unknown window 'zz'",
+        ),
+        (
+            "SELECT sum(a) OVER w1 FROM t WINDOW w1 AS (w2), w2 AS (w1)",
+            "Cyclic window reference",
+        ),
+        (
+            "SELECT sum(a) OVER w1 FROM t WINDOW w1 AS (w1)",
+            "Cyclic window reference",
+        ),
         (
             "SELECT sum(a) OVER (w ORDER BY c) FROM t WINDOW w AS (PARTITION BY b ORDER BY a)",
             "Cannot override clauses of window 'w'",
@@ -1040,8 +1073,14 @@ fn wildcard_modifiers_named_windows_and_qualify() {
             "SELECT (SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY a) LIMIT 1), sum(a) OVER w FROM t",
             "Unknown window 'w'",
         ),
-        ("SELECT a FROM t WHERE row_number() OVER () = 1", "not allowed in WHERE"),
-        ("SELECT a FROM t GROUP BY row_number() OVER ()", "GROUP BY cannot contain"),
+        (
+            "SELECT a FROM t WHERE row_number() OVER () = 1",
+            "not allowed in WHERE",
+        ),
+        (
+            "SELECT a FROM t GROUP BY row_number() OVER ()",
+            "GROUP BY cannot contain",
+        ),
         (
             "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM t",
             "Invalid window frame endpoints",

@@ -437,17 +437,17 @@ impl Optimizer {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
-    use goose_ir::lit;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::LogicalPlan;
     use goose_ir::Schema;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
+    use goose_ir::lit;
 
     use super::*;
-    use crate::test_utils::inner_join;
     use crate::test_utils::MockStats;
+    use crate::test_utils::inner_join;
 
     fn orders_schema() -> Schema {
         Schema::new(vec![
@@ -614,14 +614,16 @@ mod tests {
             .optimize_with_trace_and_stats(root, Some(&stats))
             .unwrap();
         assert_eq!(res.join_trace, include_str!("tests/star_join.trace"));
-        assert!(res
-            .join_subsets
-            .iter()
-            .any(|s| s.cost_rows.is_none() && s.point.is_none()));
-        assert!(res
-            .join_subsets
-            .iter()
-            .any(|s| s.point.is_some() && s.mask.is_power_of_two()));
+        assert!(
+            res.join_subsets
+                .iter()
+                .any(|s| s.cost_rows.is_none() && s.point.is_none())
+        );
+        assert!(
+            res.join_subsets
+                .iter()
+                .any(|s| s.point.is_some() && s.mask.is_power_of_two())
+        );
         assert!(
             res.trace.iter().any(|step| {
                 step.rule_name == "FinalProjectionPruning"
@@ -774,8 +776,10 @@ mod tests {
                 .optimize_with_stats(plan, Some(&stats))
                 .unwrap()
                 .display_tree();
-            assert!(tree.find("TableScan: mid").unwrap() < tree.find("TableScan: huge").unwrap(),
-                "join the filtered relation before the unfiltered mid input in execution order: {tree}");
+            assert!(
+                tree.find("TableScan: mid").unwrap() < tree.find("TableScan: huge").unwrap(),
+                "join the filtered relation before the unfiltered mid input in execution order: {tree}"
+            );
             insta::assert_snapshot!(name, tree);
         }
     }

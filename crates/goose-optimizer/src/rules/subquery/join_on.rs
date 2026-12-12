@@ -13,11 +13,6 @@
 // limitations under the License.
 
 //! Evaluate subqueries in ON against candidate pairs before adding unmatched rows.
-use goose_ir::col_ref;
-use goose_ir::combine_conjunction;
-use goose_ir::lit;
-use goose_ir::next_column_id;
-use goose_ir::split_conjunction;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::IrError;
@@ -27,10 +22,15 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
+use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
+use goose_ir::lit;
+use goose_ir::next_column_id;
+use goose_ir::split_conjunction;
 
+use super::Rewrite;
 use super::is_subquery;
 use super::restore;
-use super::Rewrite;
 use crate::rules::bindings::wrap_filter;
 
 impl Rewrite {

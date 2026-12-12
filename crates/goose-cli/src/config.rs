@@ -23,11 +23,11 @@ pub(crate) mod layers;
 
 use std::collections::BTreeMap;
 
-use serde::de;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
+use serde::de;
 
 use crate::cli::ProvisionerKind;
 use crate::cli::ShuffleCompressionArg;

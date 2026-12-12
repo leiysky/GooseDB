@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::syntax::lex;
+use crate::SqlError;
 use crate::syntax::Kind;
 use crate::syntax::Token;
-use crate::SqlError;
+use crate::syntax::lex;
 
 fn positional_index(token: Token<'_>, sql: &str) -> exn::Result<Option<usize>, SqlError> {
     let Some(digits) = token
@@ -252,7 +252,10 @@ mod tests {
         let sql = "SELECT '$0', \"$7\", $$x $8$$, $tag$$9$tag$, $1-$2 -- $99\n/* $9 /* $8 */ */ WHERE $2 = $2";
         assert_eq!(max_positional_parameter(sql).unwrap(), 2);
         let bound = bind_positional_literals(sql, |i| Ok(format!("-{i}"))).unwrap();
-        assert_eq!(bound, "SELECT '$0', \"$7\", $$x $8$$, $tag$$9$tag$,  -1 - -2  -- $99\n/* $9 /* $8 */ */ WHERE  -2  =  -2 ");
+        assert_eq!(
+            bound,
+            "SELECT '$0', \"$7\", $$x $8$$, $tag$$9$tag$,  -1 - -2  -- $99\n/* $9 /* $8 */ */ WHERE  -2  =  -2 "
+        );
         assert!(max_positional_parameter("SELECT $0").is_err());
         assert!(bind_positional_literals("SELECT $0", |_| Ok("42".into())).is_err());
     }

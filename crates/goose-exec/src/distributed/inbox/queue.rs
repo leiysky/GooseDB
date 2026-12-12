@@ -319,13 +319,13 @@ pub(super) struct ExchangeQueue {
 
 impl ExchangeQueue {
     pub(super) fn available(&mut self, bucket: Option<u16>) {
-        if let Some((start, filter)) = &self.waiting_input {
-            if bucket.is_none_or(|bucket| filter.as_ref().is_none_or(|ids| ids.contains(&bucket))) {
-                if let Some(peer) = &self.input_peer {
-                    shuffle::record(peer, &[(M::InputWaitNs, start.elapsed().as_nanos() as u64)]);
-                }
-                self.waiting_input = None;
+        if let Some((start, filter)) = &self.waiting_input
+            && bucket.is_none_or(|bucket| filter.as_ref().is_none_or(|ids| ids.contains(&bucket)))
+        {
+            if let Some(peer) = &self.input_peer {
+                shuffle::record(peer, &[(M::InputWaitNs, start.elapsed().as_nanos() as u64)]);
             }
+            self.waiting_input = None;
         }
     }
 

@@ -17,16 +17,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 
-use goose_ir::col_ref;
-use goose_ir::combine_conjunction;
-use goose_ir::lit;
-use goose_ir::properties::expression_constant;
-pub(super) use goose_ir::properties::is_substitutable_eq_type;
-use goose_ir::properties::rewrite_with_properties;
-use goose_ir::properties::LogicalProperties;
-use goose_ir::split_conjunction;
-use goose_ir::transform_expr_up;
-use goose_ir::transform_plan_up;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnKey;
 use goose_ir::Expr;
@@ -36,6 +26,16 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
+use goose_ir::lit;
+use goose_ir::properties::LogicalProperties;
+use goose_ir::properties::expression_constant;
+pub(super) use goose_ir::properties::is_substitutable_eq_type;
+use goose_ir::properties::rewrite_with_properties;
+use goose_ir::split_conjunction;
+use goose_ir::transform_expr_up;
+use goose_ir::transform_plan_up;
 
 use super::bindings::column_key;
 use super::bindings::unalias;
@@ -76,14 +76,14 @@ struct Facts {
 }
 impl Facts {
     fn equality(&mut self, l: &Expr, r: &Expr) {
-        if let (Some(l), Some(r)) = (column_key(l), column_key(r)) {
-            if l != r {
-                self.neighbors
-                    .entry(l.clone())
-                    .or_default()
-                    .insert(r.clone());
-                self.neighbors.entry(r).or_default().insert(l);
-            }
+        if let (Some(l), Some(r)) = (column_key(l), column_key(r))
+            && l != r
+        {
+            self.neighbors
+                .entry(l.clone())
+                .or_default()
+                .insert(r.clone());
+            self.neighbors.entry(r).or_default().insert(l);
         }
     }
     fn record(&mut self, p: &Expr) {
@@ -125,10 +125,10 @@ impl Facts {
                         self.equality(&a, &b);
                     }
                 }
-                if let Some(p) = filter {
-                    if let Some(pred) = bound(p, &left.schema().merge(&right.schema())) {
-                        self.record(&pred);
-                    }
+                if let Some(p) = filter
+                    && let Some(pred) = bound(p, &left.schema().merge(&right.schema()))
+                {
+                    self.record(&pred);
                 }
                 self.collect(left);
                 self.collect(right);
@@ -192,23 +192,23 @@ fn constraints(plan: &LogicalPlan, key: &ColumnKey) -> Vec<Expr> {
             {
                 return out;
             }
-            if let Some(idx) = schema.index_of_key(key) {
-                if let Some(expr) = exprs.get(idx).map(unalias) {
-                    let target_field = schema.field(idx);
-                    if let Expr::Literal(val) = expr {
-                        if !val.is_null()
-                            && !target_field.data_type.is_float()
-                            && val.data_type() == target_field.data_type
-                        {
-                            out.push(col_ref(target_field).eq(lit(val.clone())));
-                        }
-                    } else if let Some(src) = column_key(expr) {
-                        out.extend(
-                            constraints(input, &src)
-                                .into_iter()
-                                .map(|p| rename_constraint(p, target_field)),
-                        );
+            if let Some(idx) = schema.index_of_key(key)
+                && let Some(expr) = exprs.get(idx).map(unalias)
+            {
+                let target_field = schema.field(idx);
+                if let Expr::Literal(val) = expr {
+                    if !val.is_null()
+                        && !target_field.data_type.is_float()
+                        && val.data_type() == target_field.data_type
+                    {
+                        out.push(col_ref(target_field).eq(lit(val.clone())));
                     }
+                } else if let Some(src) = column_key(expr) {
+                    out.extend(
+                        constraints(input, &src)
+                            .into_iter()
+                            .map(|p| rename_constraint(p, target_field)),
+                    );
                 }
             }
         }
@@ -264,14 +264,14 @@ fn substitute_constant_columns(
             let mut changed = false;
             for (expr, field) in exprs.iter_mut().zip(&schema.fields) {
                 let res = transform_expr_up(expr.take(), &mut |e| {
-                    if let Expr::Column { .. } = &e {
-                        if let Some(slot) = super::bindings::slot(&e, &in_schema) {
-                            let in_f = in_schema.field(slot);
-                            if let Some(val) = in_consts.get(&slot) {
-                                if val.data_type() == in_f.data_type {
-                                    return Ok(Transformed::yes(lit(val.clone())));
-                                }
-                            }
+                    if let Expr::Column { .. } = &e
+                        && let Some(slot) = super::bindings::slot(&e, &in_schema)
+                    {
+                        let in_f = in_schema.field(slot);
+                        if let Some(val) = in_consts.get(&slot)
+                            && val.data_type() == in_f.data_type
+                        {
+                            return Ok(Transformed::yes(lit(val.clone())));
                         }
                     }
                     Ok(Transformed::no(e))
@@ -540,12 +540,12 @@ impl OptimizerRule for EquivalencePropagation {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
-    use goose_ir::lit;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::Schema;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
+    use goose_ir::lit;
 
     use super::*;
     #[test]
@@ -591,10 +591,11 @@ mod tests {
         fn verify(plan: &LogicalPlan) {
             if let LogicalPlan::TableScan(spec) = plan {
                 assert!(spec.filters.contains(&col(&spec.table_name).gt(lit(5i64))));
-                assert!(spec
-                    .filters
-                    .iter()
-                    .any(|e| matches!(e, Expr::InList { .. })));
+                assert!(
+                    spec.filters
+                        .iter()
+                        .any(|e| matches!(e, Expr::InList { .. }))
+                );
             }
             for child in plan.children() {
                 verify(child);

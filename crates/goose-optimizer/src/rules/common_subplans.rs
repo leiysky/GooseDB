@@ -15,12 +15,6 @@
 //! Materialize repeated deterministic relational subtrees within one query.
 use std::collections::HashMap;
 
-use goose_ir::col_ref;
-use goose_ir::map_plan_children;
-use goose_ir::stats::cardinality::distinct_tuple_bound;
-use goose_ir::stats::cardinality::estimate_cardinality;
-use goose_ir::stats::cardinality::source_column;
-use goose_ir::transform_plan_up;
 use goose_ir::CteDef;
 use goose_ir::Expr;
 use goose_ir::JoinType;
@@ -28,6 +22,12 @@ use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
 use goose_ir::TableScanSpec;
 use goose_ir::Transformed;
+use goose_ir::col_ref;
+use goose_ir::map_plan_children;
+use goose_ir::stats::cardinality::distinct_tuple_bound;
+use goose_ir::stats::cardinality::estimate_cardinality;
+use goose_ir::stats::cardinality::source_column;
+use goose_ir::transform_plan_up;
 
 use super::bindings::canonical;
 use super::bindings::slot;
@@ -310,12 +310,11 @@ impl<'a> Candidates<'a> {
             }
             _ => inside,
         };
-        if let Some(lookup) = consumer {
-            if matches!(p, LogicalPlan::Join { join_type: JoinType::Inner, left, right, filter: None, .. }
+        if let Some(lookup) = consumer
+            && matches!(p, LogicalPlan::Join { join_type: JoinType::Inner, left, right, filter: None, .. }
                 if base_scan(left).is_some() && base_scan(right).is_some())
-            {
-                self.lookups.insert(pos, lookup);
-            }
+        {
+            self.lookups.insert(pos, lookup);
         }
         let mut child_shape = None;
         for (side, c) in p.children().into_iter().enumerate() {
@@ -619,12 +618,12 @@ impl OptimizerRule for PreReorderCommonSubplans {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::qualified_col;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::JoinType;
     use goose_ir::Schema;
     use goose_ir::TableScanSpec;
+    use goose_ir::qualified_col;
 
     use super::*;
     #[test]
@@ -632,9 +631,9 @@ mod tests {
         use goose_ir::col;
         use goose_ir::lit;
 
+        use crate::test_utils::MockStats;
         use crate::test_utils::inner_join;
         use crate::test_utils::scan;
-        use crate::test_utils::MockStats;
 
         let stats =
             MockStats::rows([("sales", 100_000), ("items", 100), ("days", 365)]).with_ndvs([

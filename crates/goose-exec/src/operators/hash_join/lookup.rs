@@ -15,10 +15,10 @@
 //! Shared equijoin and correlated-domain lookup. Chains retain original build
 //! row IDs so residual predicates and payload gathers see the same row.
 use std::mem::MaybeUninit;
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
 
 use goose_ir::DataType;
 use goose_vector::Bitmap;
@@ -30,11 +30,11 @@ mod pack;
 mod tests;
 
 use self::pack::*;
+use super::EMPTY_BUCKET;
+use super::PARALLEL_INIT_MIN_ELEMS;
 use super::alloc_empty_buckets;
 use super::hash_bucket_count;
 use super::hash_u64;
-use super::EMPTY_BUCKET;
-use super::PARALLEL_INIT_MIN_ELEMS;
 use crate::error::ExecError;
 use crate::pool::MorselThreadPool;
 

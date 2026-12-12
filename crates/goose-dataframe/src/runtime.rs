@@ -17,6 +17,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use goose_io::GooseDb;
+use goose_io::IcebergTableSource;
+use goose_io::IoError;
 use goose_io::child_uri;
 use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::rest_client::TableIdentifier;
@@ -29,9 +32,6 @@ use goose_io::secrets::SecretRegistry;
 use goose_io::workspace::WorkspaceParseMode;
 use goose_io::workspace::WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
-use goose_io::GooseDb;
-use goose_io::IcebergTableSource;
-use goose_io::IoError;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -970,9 +970,11 @@ mod tests {
             .edit_workspace(r#"set stage_execution_mode = "interactive""#)
             .unwrap();
         assert_eq!(child.config().stage_execution_mode, Interactive);
-        assert!(child
-            .edit_workspace(r#"set stage_execution_mode = "stream""#)
-            .is_err());
+        assert!(
+            child
+                .edit_workspace(r#"set stage_execution_mode = "stream""#)
+                .is_err()
+        );
         assert_eq!(child.config().stage_execution_mode, Interactive);
         child
             .apply_workspace(&WorkspaceSpec::default(), WorkspacePosture::RemoteUntrusted)
@@ -998,22 +1000,28 @@ mod tests {
             .unwrap();
         let runtime = session.runtime_context();
         let root = "s3://archive/root/chunk.parquet";
-        assert!(session
-            .mount_credentials(runtime.mounts().get("warehouse").unwrap(), root)
-            .unwrap()
-            .for_location_now(root)
-            .is_some());
-        assert!(session
-            .mount_credentials(runtime.mounts().get("client").unwrap(), root)
-            .unwrap()
-            .is_empty());
+        assert!(
+            session
+                .mount_credentials(runtime.mounts().get("warehouse").unwrap(), root)
+                .unwrap()
+                .for_location_now(root)
+                .is_some()
+        );
+        assert!(
+            session
+                .mount_credentials(runtime.mounts().get("client").unwrap(), root)
+                .unwrap()
+                .is_empty()
+        );
         assert!(session.credentials_for_location(root).unwrap().is_empty());
         let delegated = "s3://archive/delegated/chunk.parquet";
-        assert!(session
-            .credentials_for_location(delegated)
-            .unwrap()
-            .for_location_now(delegated)
-            .is_some());
+        assert!(
+            session
+                .credentials_for_location(delegated)
+                .unwrap()
+                .for_location_now(delegated)
+                .is_some()
+        );
     }
 
     #[test]
@@ -1050,11 +1058,13 @@ mod tests {
                 path.display()
             )
         };
-        assert!(reader
-            .fork()
-            .with_read_only(true)
-            .execute_etl_sql(&register(&table_dir))
-            .is_err());
+        assert!(
+            reader
+                .fork()
+                .with_read_only(true)
+                .execute_etl_sql(&register(&table_dir))
+                .is_err()
+        );
         assert!(catalog.lookup(&id).unwrap().is_none());
         let result = reader.execute_etl_sql(&register(&table_dir)).unwrap();
         let (entry, base) = catalog.lookup(&id).unwrap().unwrap();
@@ -1165,15 +1175,21 @@ mod tests {
             ),
             ScalarValue::Int64(4)
         );
-        assert!(session
-            .fixture_output("SELECT another.main.events.id FROM report.main.events")
-            .is_err());
-        assert!(session
-            .fixture_output("SELECT unknown.e.id FROM report.main.events AS e")
-            .is_err());
-        assert!(session
-            .fixture_output("SELECT report.main.events.id FROM report.main.events AS e")
-            .is_err());
+        assert!(
+            session
+                .fixture_output("SELECT another.main.events.id FROM report.main.events")
+                .is_err()
+        );
+        assert!(
+            session
+                .fixture_output("SELECT unknown.e.id FROM report.main.events AS e")
+                .is_err()
+        );
+        assert!(
+            session
+                .fixture_output("SELECT report.main.events.id FROM report.main.events AS e")
+                .is_err()
+        );
         session
             .execute_etl_sql("INSERT INTO report.main.events VALUES (16)")
             .unwrap();

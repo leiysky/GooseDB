@@ -507,12 +507,14 @@ mod tests {
             arithmetic(&hi, BinaryOp::Mul, &hi).unwrap(),
             checked(10i128.pow(38) - 2, 38, 38).unwrap()
         );
-        assert!(arithmetic(
-            &checked(10i128.pow(38) - 1, 38, 0).unwrap(),
-            BinaryOp::Add,
-            &V_ONE
-        )
-        .is_err());
+        assert!(
+            arithmetic(
+                &checked(10i128.pow(38) - 1, 38, 0).unwrap(),
+                BinaryOp::Add,
+                &V_ONE
+            )
+            .is_err()
+        );
         assert_eq!(parse("-1.255", 4, 2).unwrap().to_string(), "-1.26");
         assert!(checked(1, 39, 2).is_err());
         assert_eq!(parse("1e-5", 12, 6).unwrap().to_string(), "0.000010");

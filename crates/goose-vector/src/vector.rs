@@ -17,25 +17,25 @@ pub mod string_view;
 
 use std::sync::Arc;
 
-pub(crate) use flat::take_aligned;
 pub use flat::FlatVector;
-use goose_ir::hash::TableMap;
+pub(crate) use flat::take_aligned;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::VariantBuilder;
 use goose_ir::VariantRef;
-use string_view::checked_vector_u32;
+use goose_ir::hash::TableMap;
 pub use string_view::BinaryView;
 pub use string_view::BinaryViewBuilder;
 pub use string_view::StringBuffer;
 pub use string_view::StringView;
 pub use string_view::StringViewBuilder;
+use string_view::checked_vector_u32;
 
+use crate::VectorError;
 use crate::bitmap::Bitmap;
 use crate::bitmap::MutableBitmap;
 use crate::buffer::AlignedBuffer;
 use crate::buffer::MutableBuffer;
-use crate::VectorError;
 
 /// 8-byte `(offset, len)` pointer into a flat `Variant` binary arena.
 #[repr(C)]
@@ -451,39 +451,39 @@ impl Vector {
                 }
                 _ => {}
             }
-        } else if let Some(sel) = eff_selection {
-            if range.len() == self.len() {
-                match self {
-                    Self::Flat(FlatVector::Utf8 {
+        } else if let Some(sel) = eff_selection
+            && range.len() == self.len()
+        {
+            match self {
+                Self::Flat(FlatVector::Utf8 {
+                    views, nulls: None, ..
+                }) => {
+                    let vs = views.as_slice();
+                    let mut total = 0usize;
+                    for row in sel.iter_selected() {
+                        let v = &vs[row];
+                        let n = if v.is_inline() { 0 } else { v.len as usize };
+                        total = total.saturating_add(n);
+                    }
+                    return total;
+                }
+                Self::Dictionary(d) if d.nulls.is_none() => {
+                    if let Self::Flat(FlatVector::Utf8 {
                         views, nulls: None, ..
-                    }) => {
+                    }) = d.values.as_ref()
+                    {
                         let vs = views.as_slice();
+                        let idx_slice = d.indices.as_slice();
                         let mut total = 0usize;
                         for row in sel.iter_selected() {
-                            let v = &vs[row];
+                            let v = &vs[idx_slice[row] as usize];
                             let n = if v.is_inline() { 0 } else { v.len as usize };
                             total = total.saturating_add(n);
                         }
                         return total;
                     }
-                    Self::Dictionary(d) if d.nulls.is_none() => {
-                        if let Self::Flat(FlatVector::Utf8 {
-                            views, nulls: None, ..
-                        }) = d.values.as_ref()
-                        {
-                            let vs = views.as_slice();
-                            let idx_slice = d.indices.as_slice();
-                            let mut total = 0usize;
-                            for row in sel.iter_selected() {
-                                let v = &vs[idx_slice[row] as usize];
-                                let n = if v.is_inline() { 0 } else { v.len as usize };
-                                total = total.saturating_add(n);
-                            }
-                            return total;
-                        }
-                    }
-                    _ => {}
                 }
+                _ => {}
             }
         }
         let add = |bytes: usize, row| bytes.saturating_add(self.out_of_line_bytes(row));
@@ -579,10 +579,10 @@ impl Vector {
             Vector::Flat(f) => f.is_null(row),
             Vector::Constant(c) => c.value.is_null(),
             Vector::Dictionary(d) => {
-                if let Some(n) = &d.nulls {
-                    if !n.is_set(row) {
-                        return true;
-                    }
+                if let Some(n) = &d.nulls
+                    && !n.is_set(row)
+                {
+                    return true;
                 }
                 d.values.is_null(d.indices[row] as usize)
             }
@@ -615,11 +615,7 @@ impl Vector {
                     has_null |= is_null;
                     mb.push(!is_null);
                 }
-                if has_null {
-                    Some(mb.freeze())
-                } else {
-                    None
-                }
+                if has_null { Some(mb.freeze()) } else { None }
             }
         }
     }
@@ -629,10 +625,10 @@ impl Vector {
             Vector::Flat(f) => f.get_scalar(row),
             Vector::Constant(c) => c.value.clone(),
             Vector::Dictionary(d) => {
-                if let Some(n) = &d.nulls {
-                    if !n.is_set(row) {
-                        return ScalarValue::Null(self.data_type());
-                    }
+                if let Some(n) = &d.nulls
+                    && !n.is_set(row)
+                {
+                    return ScalarValue::Null(self.data_type());
                 }
                 d.values.get_scalar(d.indices[row] as usize)
             }
@@ -1035,10 +1031,8 @@ impl Vector {
                 }
             }
         }
-        if all_same_const {
-            if let Some(first) = shared_const {
-                return Ok(Vector::new_constant(first.value.clone(), total_len));
-            }
+        if all_same_const && let Some(first) = shared_const {
+            return Ok(Vector::new_constant(first.value.clone(), total_len));
         }
         // Fast path: when all non-empty inputs are Dictionary vectors sharing the exact same
         // `Arc<Vector>` values allocation (and matching `data_type`), concatenate only indices
@@ -1070,45 +1064,42 @@ impl Vector {
                 }
             }
         }
-        if all_shared_dict {
-            if let Some(shared_values) = shared_dict_values {
-                let dict_len = shared_values.len();
-                let mut out_indices = MutableBuffer::<u32>::with_capacity(total_len);
-                let any_outer_null = vectors.iter().any(|v| {
-                    matches!(
-                        v,
-                        Vector::Dictionary(d) if !d.indices.is_empty() && d.nulls.is_some()
-                    )
-                });
-                let mut out_nulls = any_outer_null.then(|| MutableBitmap::with_capacity(total_len));
-                for v in vectors {
-                    if v.is_empty() {
-                        continue;
-                    }
-                    let Vector::Dictionary(d) = *v else {
-                        unreachable!("checked shared dictionary fast path");
-                    };
-                    let indices = d.indices.as_slice();
-                    let outer_nulls = d.nulls.as_ref();
-                    for (row, &idx) in indices.iter().enumerate() {
-                        if (idx as usize) >= dict_len && outer_nulls.is_none_or(|bm| bm.is_set(row))
-                        {
-                            exn::bail!(VectorError::data_corruption(
-                                "Dictionary index out of bounds during concat"
-                            ));
-                        }
-                    }
-                    out_indices.extend_from_slice(indices);
-                    if let Some(nmb) = &mut out_nulls {
-                        nmb.append_range(outer_nulls, indices.len());
+        if all_shared_dict && let Some(shared_values) = shared_dict_values {
+            let dict_len = shared_values.len();
+            let mut out_indices = MutableBuffer::<u32>::with_capacity(total_len);
+            let any_outer_null = vectors.iter().any(|v| {
+                matches!(
+                    v,
+                    Vector::Dictionary(d) if !d.indices.is_empty() && d.nulls.is_some()
+                )
+            });
+            let mut out_nulls = any_outer_null.then(|| MutableBitmap::with_capacity(total_len));
+            for v in vectors {
+                if v.is_empty() {
+                    continue;
+                }
+                let Vector::Dictionary(d) = *v else {
+                    unreachable!("checked shared dictionary fast path");
+                };
+                let indices = d.indices.as_slice();
+                let outer_nulls = d.nulls.as_ref();
+                for (row, &idx) in indices.iter().enumerate() {
+                    if (idx as usize) >= dict_len && outer_nulls.is_none_or(|bm| bm.is_set(row)) {
+                        exn::bail!(VectorError::data_corruption(
+                            "Dictionary index out of bounds during concat"
+                        ));
                     }
                 }
-                return Ok(Vector::Dictionary(DictionaryVector {
-                    indices: out_indices.freeze(),
-                    values: Arc::clone(shared_values),
-                    nulls: out_nulls.map(|b| b.freeze()),
-                }));
+                out_indices.extend_from_slice(indices);
+                if let Some(nmb) = &mut out_nulls {
+                    nmb.append_range(outer_nulls, indices.len());
+                }
             }
+            return Ok(Vector::Dictionary(DictionaryVector {
+                indices: out_indices.freeze(),
+                values: Arc::clone(shared_values),
+                nulls: out_nulls.map(|b| b.freeze()),
+            }));
         }
         let any_null = vectors.iter().any(|v| v.may_have_nulls());
         let mut nulls_mb = if any_null {
@@ -1200,52 +1191,50 @@ impl Vector {
                     Ok(mapping)
                 };
                 for v in vectors {
-                    if let Vector::Dictionary(d) = *v {
-                        if let Vector::Flat(FlatVector::Utf8 {
+                    if let Vector::Dictionary(d) = *v
+                        && let Vector::Flat(FlatVector::Utf8 {
                             views: dict_views,
                             buffers,
                             nulls: val_nulls,
                         }) = d.values.as_ref()
-                        {
-                            let mapping = map_buffers(buffers, &mut backing, &mut known)?;
-                            let identity =
-                                mapping.iter().enumerate().all(|(i, &j)| i == j as usize);
-                            let dict_slice = dict_views.as_slice();
-                            let indices = d.indices.as_slice();
-                            let outer_nulls = d.nulls.as_ref();
-                            let inner_nulls = val_nulls.as_ref();
-                            for (row, &idx) in indices.iter().enumerate() {
-                                let outer_valid = outer_nulls.is_none_or(|bm| bm.is_set(row));
-                                let i = idx as usize;
-                                if !outer_valid {
-                                    if let Some(nmb) = &mut nulls_mb {
-                                        nmb.push(false);
-                                    }
-                                    out.push(StringView::default());
-                                    continue;
-                                }
-                                if i >= dict_slice.len() {
-                                    exn::bail!(VectorError::data_corruption(
-                                        "Dictionary index out of bounds during concat"
-                                    ));
-                                }
-                                let inner_valid = inner_nulls.is_none_or(|bm| bm.is_set(i));
+                    {
+                        let mapping = map_buffers(buffers, &mut backing, &mut known)?;
+                        let identity = mapping.iter().enumerate().all(|(i, &j)| i == j as usize);
+                        let dict_slice = dict_views.as_slice();
+                        let indices = d.indices.as_slice();
+                        let outer_nulls = d.nulls.as_ref();
+                        let inner_nulls = val_nulls.as_ref();
+                        for (row, &idx) in indices.iter().enumerate() {
+                            let outer_valid = outer_nulls.is_none_or(|bm| bm.is_set(row));
+                            let i = idx as usize;
+                            if !outer_valid {
                                 if let Some(nmb) = &mut nulls_mb {
-                                    nmb.push(inner_valid);
+                                    nmb.push(false);
                                 }
-                                if !inner_valid {
-                                    out.push(StringView::default());
-                                    continue;
-                                }
-                                let mut view = dict_slice[i];
-                                if !identity && !view.is_inline() {
-                                    let (id, _) = view.out_of_line_loc();
-                                    view.set_buf_idx(mapping[id as usize]);
-                                }
-                                out.push(view);
+                                out.push(StringView::default());
+                                continue;
                             }
-                            continue;
+                            if i >= dict_slice.len() {
+                                exn::bail!(VectorError::data_corruption(
+                                    "Dictionary index out of bounds during concat"
+                                ));
+                            }
+                            let inner_valid = inner_nulls.is_none_or(|bm| bm.is_set(i));
+                            if let Some(nmb) = &mut nulls_mb {
+                                nmb.push(inner_valid);
+                            }
+                            if !inner_valid {
+                                out.push(StringView::default());
+                                continue;
+                            }
+                            let mut view = dict_slice[i];
+                            if !identity && !view.is_inline() {
+                                let (id, _) = view.out_of_line_loc();
+                                view.set_buf_idx(mapping[id as usize]);
+                            }
+                            out.push(view);
                         }
+                        continue;
                     }
                     let FlatVector::Utf8 {
                         views,

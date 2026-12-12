@@ -19,20 +19,20 @@ use goose_ir::Schema;
 
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
-use crate::iceberg::metadata::find_latest_metadata_location_in_store;
-use crate::iceberg::metadata::iceberg_schema_to_ir;
-use crate::iceberg::metadata::iceberg_type_to_ir;
-use crate::iceberg::metadata::ir_type_to_iceberg;
-use crate::iceberg::metadata::is_iceberg_table_dir;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionField;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::find_latest_metadata_location_in_store;
+use crate::iceberg::metadata::iceberg_schema_to_ir;
+use crate::iceberg::metadata::iceberg_type_to_ir;
+use crate::iceberg::metadata::ir_type_to_iceberg;
+use crate::iceberg::metadata::is_iceberg_table_dir;
+use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
-use crate::opendal_store::OpenDalObjectStore;
 use crate::sink::SinkWriteMode;
 
 /// Computes the Iceberg `PARQUET:field_id` list that staged Parquet files should embed
@@ -291,16 +291,16 @@ pub(super) fn evolve_overwrite_partition_spec(
             field.field_id = last_partition_id;
         }
     }
-    if reuse_matching {
-        if let Some(existing) = updated.partition_specs.iter().find(|spec| {
+    if reuse_matching
+        && let Some(existing) = updated.partition_specs.iter().find(|spec| {
             spec.fields.len() == ps.fields.len()
                 && spec.fields.iter().zip(&ps.fields).all(|(a, b)| {
                     a.source_id == b.source_id && a.transform == b.transform && a.name == b.name
                 })
-        }) {
-            updated.default_spec_id = existing.spec_id;
-            return Ok(existing.clone());
-        }
+        })
+    {
+        updated.default_spec_id = existing.spec_id;
+        return Ok(existing.clone());
     }
     updated.partition_specs.push(ps.clone());
     updated.default_spec_id = next_spec_id;

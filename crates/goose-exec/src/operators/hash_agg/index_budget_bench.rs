@@ -17,12 +17,12 @@
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_ir::col;
-use goose_ir::count_star;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::col;
+use goose_ir::count_star;
 use goose_vector::DictionaryVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
@@ -85,12 +85,14 @@ fn group_by_ten_dictionary_values() {
     let mut counts = std::collections::HashMap::new();
     for batch in out {
         for row in 0..batch.num_rows {
-            assert!(counts
-                .insert(
-                    batch.column(0).get_scalar(row),
-                    batch.column(1).get_scalar(row)
-                )
-                .is_none());
+            assert!(
+                counts
+                    .insert(
+                        batch.column(0).get_scalar(row),
+                        batch.column(1).get_scalar(row)
+                    )
+                    .is_none()
+            );
         }
     }
     assert_eq!(counts.len(), keys.len());

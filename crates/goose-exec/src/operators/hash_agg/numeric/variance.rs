@@ -34,11 +34,7 @@ pub(in super::super) fn add_variance(n: &mut u64, mean: &mut f64, m2: &mut f64, 
 }
 
 pub(in super::super) fn nonnegative_variance(value: f64) -> f64 {
-    if value <= 0.0 {
-        0.0
-    } else {
-        value
-    }
+    if value <= 0.0 { 0.0 } else { value }
 }
 
 /// Apply the merge weight before forming a product that can overflow or underflow.

@@ -22,9 +22,9 @@ use parking_lot::Mutex;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
-use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
+use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::spill_arbiter::SpillConsumer;
 use crate::spill_arbiter::SpillRegistration;
 use crate::spill_arbiter::SpillWork;
@@ -217,11 +217,11 @@ impl AggregateSink {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
-    use goose_ir::count_star;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::Schema;
+    use goose_ir::col;
+    use goose_ir::count_star;
     use goose_vector::SpillRuntime;
     use goose_vector::Vector;
 
@@ -323,8 +323,10 @@ mod tests {
         while let Some(batch) = stream.next_batch().unwrap() {
             for row in 0..batch.active_rows() {
                 let values = batch.get_row(row);
-                let [goose_ir::ScalarValue::Int64(k), goose_ir::ScalarValue::Int64(1)] =
-                    values.as_slice()
+                let [
+                    goose_ir::ScalarValue::Int64(k),
+                    goose_ir::ScalarValue::Int64(1),
+                ] = values.as_slice()
                 else {
                     panic!("unexpected group {values:?}");
                 };

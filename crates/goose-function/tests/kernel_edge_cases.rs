@@ -21,7 +21,6 @@
 
 use goose_function::FuncRegistry;
 use goose_function::FunctionError;
-use goose_ir::days_from_civil;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -29,6 +28,7 @@ use goose_ir::PathSegment;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::VariantPath;
+use goose_ir::days_from_civil;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::DictionaryVector;

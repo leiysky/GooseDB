@@ -15,10 +15,10 @@
 //! OpenDAL-backed object-store shuffle implementation for NAT/WAN-safe multi-stage shuffles.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 use goose_ir::ErrorCode;
@@ -30,16 +30,16 @@ use goose_vector::ShuffleSegmentWriter;
 use goose_vector::ShuffleStore;
 use parking_lot::Mutex;
 
+use crate::ObjectStore;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
-use crate::io_channel::bounded_io_channel;
-use crate::io_channel::io_oneshot;
 use crate::io_channel::IoOneshotSender;
 use crate::io_channel::IoReceiver;
+use crate::io_channel::bounded_io_channel;
+use crate::io_channel::io_oneshot;
 use crate::object_store::BoxFuture;
 use crate::object_store::JoinAllResults;
 use crate::opendal_store::OpenDalObjectStore;
-use crate::ObjectStore;
 
 const MAX_PREFETCH_WINDOW_BYTES: usize = 8 << 20;
 
@@ -989,11 +989,12 @@ mod tests {
                 writer.append(payload.clone()).unwrap_err().code,
                 ErrorCode::Cancelled
             );
-            assert!(io
-                .weighted_io
-                .snapshot()
-                .iter()
-                .all(|s| s.active_refs == 0 && s.completed_ops == 0));
+            assert!(
+                io.weighted_io
+                    .snapshot()
+                    .iter()
+                    .all(|s| s.active_refs == 0 && s.completed_ops == 0)
+            );
         }
         writer.append(payload.clone()).unwrap();
         writer.finish().unwrap();
@@ -1093,10 +1094,12 @@ mod tests {
         assert_eq!(io.io_semaphore.available_permits(), 0);
         cancelled.store(true, Ordering::Release);
         // Keep the peer socket open; cancellation must wake a stalled backend call.
-        assert!(reader
-            .join()
-            .unwrap()
-            .contains("Object shuffle job cancelled"));
+        assert!(
+            reader
+                .join()
+                .unwrap()
+                .contains("Object shuffle job cancelled")
+        );
         assert_eq!(io.io_semaphore.available_permits(), 1);
         assert!(io.weighted_io.snapshot().iter().all(|s| s.active_refs == 0));
     }

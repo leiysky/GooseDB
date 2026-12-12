@@ -16,18 +16,19 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use goose_ir::ErrorCode;
 use parking_lot::Mutex;
 
-use super::coordinator::send_tracked_stage;
 use super::StageMembership;
 use super::TcpExecEnv;
+use super::coordinator::send_tracked_stage;
+use crate::distributed::DistributedError;
 use crate::distributed::protocol::BucketStat;
 use crate::distributed::protocol::ChunkRun;
 use crate::distributed::protocol::IncomingExchangeSpec;
@@ -35,7 +36,6 @@ use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::probe_worker;
 use crate::distributed::transport::send_rpc_typed;
 use crate::distributed::transport::spawn_rpc;
-use crate::distributed::DistributedError;
 
 struct Members {
     pinned_ring: Option<Vec<String>>,
@@ -250,7 +250,7 @@ impl<'a> StageRoster<'a> {
                     _ => {
                         return Err(DistributedError::transport(
                             "Unexpected new stage worker response",
-                        ))
+                        ));
                     }
                 }
             }
@@ -376,7 +376,17 @@ impl<'a> StageRoster<'a> {
                         self.restart_required.store(true, Ordering::Release);
                         return Err(DistributedError::new(
                             ErrorCode::CasConflict,
-                            format!("Replayed stage {} fragment {} differs from its committed contents (rows {} -> {}, first differing buckets {:?})", source.stage, attempt, source.output.iter().map(|s|s.rows).sum::<u64>(),bucket_stats.iter().map(|s|s.rows).sum::<u64>(),bag(&source.output).symmetric_difference(&bag(&bucket_stats)).take(2).collect::<Vec<_>>()),
+                            format!(
+                                "Replayed stage {} fragment {} differs from its committed contents (rows {} -> {}, first differing buckets {:?})",
+                                source.stage,
+                                attempt,
+                                source.output.iter().map(|s| s.rows).sum::<u64>(),
+                                bucket_stats.iter().map(|s| s.rows).sum::<u64>(),
+                                bag(&source.output)
+                                    .symmetric_difference(&bag(&bucket_stats))
+                                    .take(2)
+                                    .collect::<Vec<_>>()
+                            ),
                         ));
                     }
                     // Preflight may refresh this same request again before dispatch.
@@ -574,27 +584,27 @@ impl<'a> StageRoster<'a> {
     ) -> Result<(String, WireMessage), DistributedError> {
         let (holder, instance, response) =
             self.dispatch(env, stage, preferred, &request, false, pinned)?;
-        if let WireMessage::StageResult { bucket_stats, .. } = &response {
-            if let Some(ChunkRun { attempt, .. }) = bucket_stats.iter().find_map(|s| s.output) {
-                let entry = Fragment {
-                    stage,
-                    request,
-                    holder: holder.clone(),
-                    instance,
-                    // Replay uses the bucket manifest and its digest. The consumer
-                    // plan already owns the admitted membership from the first run.
-                    output: bucket_stats
-                        .iter()
-                        .map(|s| BucketStat {
-                            key_ranges: Vec::new(),
-                            ..*s
-                        })
-                        .collect(),
-                };
-                self.fragments
-                    .lock()
-                    .insert(attempt, Arc::new(Mutex::new(entry)));
-            }
+        if let WireMessage::StageResult { bucket_stats, .. } = &response
+            && let Some(ChunkRun { attempt, .. }) = bucket_stats.iter().find_map(|s| s.output)
+        {
+            let entry = Fragment {
+                stage,
+                request,
+                holder: holder.clone(),
+                instance,
+                // Replay uses the bucket manifest and its digest. The consumer
+                // plan already owns the admitted membership from the first run.
+                output: bucket_stats
+                    .iter()
+                    .map(|s| BucketStat {
+                        key_ranges: Vec::new(),
+                        ..*s
+                    })
+                    .collect(),
+            };
+            self.fragments
+                .lock()
+                .insert(attempt, Arc::new(Mutex::new(entry)));
         }
         Ok((holder, response))
     }
@@ -604,8 +614,8 @@ impl<'a> StageRoster<'a> {
 mod tests {
     use super::StageMembership;
     use super::StageRoster;
-    use crate::distributed::cluster::WorkerNode;
     use crate::ExecutionConfig;
+    use crate::distributed::cluster::WorkerNode;
 
     #[test]
     fn health_check_contacts_every_member_before_waiting_for_replies() {
@@ -736,9 +746,9 @@ mod tests {
 
     #[test]
     fn auto_root_pair_does_not_restart_after_output() {
+        use std::sync::Arc;
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
-        use std::sync::Arc;
 
         let workers: [_; 2] = std::array::from_fn(|_| {
             WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap()
@@ -784,10 +794,10 @@ mod tests {
 
     #[test]
     fn auto_root_pair_restarts_on_survivor_before_output() {
+        use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
         use std::sync::atomic::AtomicU64;
         use std::sync::atomic::Ordering;
-        use std::sync::Arc;
 
         use crate::distributed::protocol::WireMessage;
         let budget = goose_vector::ScanByteBudget::tracked(Some(100));
@@ -914,17 +924,16 @@ mod tests {
         let _scope = budget.enter();
         let replacement = OnceLock::new();
         let discover = || {
-            if replacement.get().is_none() {
-                if let Some(attempt) = budget
+            if replacement.get().is_none()
+                && let Some(attempt) = budget
                     .fragment_attempts()
                     .into_iter()
                     .find(|a| a.committed && a.output_chunks > 0)
-                {
-                    replacement.get_or_init(|| {
-                        budget.charge(9).unwrap();
-                        (attempt.worker, budget.distributed_execution_id().unwrap())
-                    });
-                }
+            {
+                replacement.get_or_init(|| {
+                    budget.charge(9).unwrap();
+                    (attempt.worker, budget.distributed_execution_id().unwrap())
+                });
             }
             workers
                 .iter()

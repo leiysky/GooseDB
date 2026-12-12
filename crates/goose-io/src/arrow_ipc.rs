@@ -28,12 +28,12 @@ use goose_ir::Field;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 
+use crate::IoError;
 use crate::arrow_batch::arrow_field;
 use crate::arrow_batch::to_record_batch;
 use crate::arrow_ffi::ARROW_EXTENSION_NAME_KEY;
 use crate::arrow_ffi::VARIANT_EXTENSION_NAME;
 use crate::parquet_variant::ipc_array_to_vector;
-use crate::IoError;
 
 const MAX_META: usize = 16 << 20;
 const MAX_DATA: usize = i32::MAX as usize;

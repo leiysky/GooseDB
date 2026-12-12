@@ -19,8 +19,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::http_request_with_timeout;
 use crate::ControlError;
+use crate::http_request_with_timeout;
 
 /// Response payload for the authenticated worker discovery endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,14 +70,12 @@ pub fn detect_advertise_host(bound_ip: Option<std::net::IpAddr>) -> String {
         };
     }
     for probe in ["8.8.8.8:80", "1.1.1.1:80"] {
-        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-            if sock.connect(probe).is_ok() {
-                if let Ok(local) = sock.local_addr() {
-                    if is_usable_advertise_ip(local.ip()) {
-                        return local.ip().to_string();
-                    }
-                }
-            }
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(probe).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && is_usable_advertise_ip(local.ip())
+        {
+            return local.ip().to_string();
         }
     }
     "127.0.0.1".to_owned()
@@ -149,7 +147,10 @@ pub async fn discover_worker_bootstrap(
                 }
             }
             Ok(resp) if matches!(resp.status, 401 | 403) => {
-                let message = format!("Worker bootstrap returned HTTP {}. Check --cluster-token-file against the coordinator's cluster credential.", resp.status);
+                let message = format!(
+                    "Worker bootstrap returned HTTP {}. Check --cluster-token-file against the coordinator's cluster credential.",
+                    resp.status
+                );
                 return Err(if resp.status == 401 {
                     ControlError::auth_required(message)
                 } else {

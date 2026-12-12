@@ -39,9 +39,9 @@ use parking_lot::Mutex;
 use super::ExecutionContext;
 use crate::error::ExecError;
 use crate::metrics::ExecutionProfileNode;
-use crate::planner::cardinality;
 use crate::planner::BuildSide;
 use crate::planner::PhysicalPlan;
+use crate::planner::cardinality;
 use crate::pool::MorselThreadPool;
 
 /// Maximum incremental working-memory overhead permitted for concurrently executing
@@ -266,8 +266,9 @@ pub(super) fn run_parallel_union_branches(
     ctx: &ExecutionContext<'_>,
     done: &(dyn Fn() -> bool + Sync),
     flush: &(dyn Fn() -> exn::Result<(), ExecError> + Sync),
-    run_branch: &(dyn Fn(usize, &AtomicBool) -> exn::Result<ExecutionProfileNode, ExecError>
-          + Sync),
+    run_branch: &(
+         dyn Fn(usize, &AtomicBool) -> exn::Result<ExecutionProfileNode, ExecError> + Sync
+     ),
 ) -> exn::Result<Vec<ExecutionProfileNode>, ExecError> {
     let num_inputs = schedule.ordered.len();
     let outcomes: Vec<Mutex<Option<exn::Result<ExecutionProfileNode, ExecError>>>> =
@@ -635,12 +636,14 @@ mod tests {
         assert_eq!(s.ordered[0].idx, 2);
 
         // Multiple heavy branches (> 64 MiB each): sequential (None).
-        assert!(schedule_from_estimates(
-            vec![branch(0, Some(200 * MIB)), branch(1, Some(300 * MIB))],
-            8,
-            64 * MIB,
-        )
-        .is_none());
+        assert!(
+            schedule_from_estimates(
+                vec![branch(0, Some(200 * MIB)), branch(1, Some(300 * MIB))],
+                8,
+                64 * MIB,
+            )
+            .is_none()
+        );
 
         // Multiple unknown-memory branches: sequential (None).
         assert!(
@@ -814,10 +817,10 @@ mod tests {
     fn union_passes_filters_through_nested_membership_joins() {
         use std::sync::Arc;
 
-        use goose_ir::col;
         use goose_ir::Field;
         use goose_ir::ScalarValue;
         use goose_ir::TableScanSpec;
+        use goose_ir::col;
         use goose_vector::MemoryTableSource;
         use goose_vector::RowVector;
         use goose_vector::RuntimeFilter;
@@ -885,10 +888,10 @@ mod tests {
                 panic!("missing preserved-side filters")
             };
             assert_eq!(keys.as_slice(), [(0, "text".into()), (1, "ts".into())]);
-            use crate::distributed::protocol::decode_physical_plan;
-            use crate::distributed::protocol::encode_physical_plan;
             use crate::distributed::protocol::BufReader;
             use crate::distributed::protocol::BufWriter;
+            use crate::distributed::protocol::decode_physical_plan;
+            use crate::distributed::protocol::encode_physical_plan;
             let mut wire = BufWriter::new();
             encode_physical_plan(&mut wire, &plan);
             let mut restored = decode_physical_plan(&mut BufReader::new(&wire.buf)).unwrap();

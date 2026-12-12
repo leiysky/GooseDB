@@ -342,9 +342,10 @@ fn signed_sum_partial_emits_constant_high_and_validates_null_consistency() {
     let err = dst
         .merge_partials(&[0, 1], &[], &[bad_low, const_high])
         .unwrap_err();
-    assert!(err
-        .message
-        .contains("Inconsistent signed SUM partial validity"));
+    assert!(
+        err.message
+            .contains("Inconsistent signed SUM partial validity")
+    );
 }
 
 #[test]

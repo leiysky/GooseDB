@@ -30,10 +30,10 @@ use goose_ir::SinkSpec;
 use goose_ir::StatisticsProvider;
 use goose_ir::TableStatistics;
 use goose_optimizer::Optimizer;
-use goose_sql::sql_to_plan;
 use goose_sql::SchemaProvider;
 use goose_sql::SinkTableTarget;
 use goose_sql::SqlStatement;
+use goose_sql::sql_to_plan;
 use goose_vector::RowVector;
 
 use self::ddl::build_ddl_status_batch;
@@ -64,16 +64,16 @@ mod scan_uri;
 #[path = "temporary.rs"]
 mod temporary;
 
-pub use information_schema::is_information_schema_table;
 use information_schema::InformationView;
-pub use optimize::optimize_output;
+pub use information_schema::is_information_schema_table;
 pub use optimize::MaintenanceCounts;
 pub use optimize::OptimizeLocation;
 pub use optimize::OptimizeOptions;
+pub use optimize::optimize_output;
 pub use runtime::MountedTable;
 pub use runtime::RuntimeContext;
-pub use sample_load::sample_load_output;
 pub use sample_load::SampleLoadTable;
+pub use sample_load::sample_load_output;
 
 struct PhysicalResources {
     catalog: HashMap<String, Arc<dyn TableSource>>,
@@ -1016,14 +1016,13 @@ impl SessionContext {
             } => Some(spec),
             _ => None,
         };
-        if let Some(spec) = sink.filter(|spec| spec.format == SinkFormat::Goose) {
-            if let Some(table) = spec
+        if let Some(spec) = sink.filter(|spec| spec.format == SinkFormat::Goose)
+            && let Some(table) = spec
                 .table_name
                 .as_deref()
                 .and_then(|name| self.mounted_goose_table_name(name, &spec.target_path))
-            {
-                spec.options.goose_table = Some(table.to_owned());
-            }
+        {
+            spec.options.goose_table = Some(table.to_owned());
         }
         statement
     }

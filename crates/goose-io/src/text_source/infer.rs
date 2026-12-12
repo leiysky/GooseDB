@@ -16,18 +16,18 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use chrono::Timelike;
-use goose_ir::parse_date32;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
+use goose_ir::parse_date32;
 use serde::de::DeserializeSeed;
 
-use super::csv::csv_columns;
-use super::csv::valid_csv_width;
-use super::csv::CsvCursor;
-use super::jsonl::json_objects;
 use super::TextFormat;
 use super::TextScanOptions;
+use super::csv::CsvCursor;
+use super::csv::csv_columns;
+use super::csv::valid_csv_width;
+use super::jsonl::json_objects;
 use crate::error::IoError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,24 +200,26 @@ pub(super) fn infer_schema_from_sample(
             let mut document = super::document::DocumentRecords::new(sample, json_document);
             let mut bytes = Vec::new();
             let objects: Box<dyn Iterator<Item = _>> = if json_document {
-                Box::new(std::iter::from_fn(|| loop {
-                    match document.next(
-                        &mut bytes,
-                        crate::text_stream::MAX_TEXT_RECORD_BYTES,
-                        truncated,
-                    ) {
-                        Ok(true) => match serde_json::from_slice(&bytes) {
-                            Ok(obj) => return Some(Ok(obj)),
-                            Err(_) if options.ignore_errors => continue,
-                            Err(e) => {
-                                return Some(Err(IoError::data_corruption(format!(
-                                    "Invalid JSON object: {e}"
-                                ))
-                                .into()))
-                            }
-                        },
-                        Ok(false) => return None,
-                        Err(e) => return Some(Err(e)),
+                Box::new(std::iter::from_fn(|| {
+                    loop {
+                        match document.next(
+                            &mut bytes,
+                            crate::text_stream::MAX_TEXT_RECORD_BYTES,
+                            truncated,
+                        ) {
+                            Ok(true) => match serde_json::from_slice(&bytes) {
+                                Ok(obj) => return Some(Ok(obj)),
+                                Err(_) if options.ignore_errors => continue,
+                                Err(e) => {
+                                    return Some(Err(IoError::data_corruption(format!(
+                                        "Invalid JSON object: {e}"
+                                    ))
+                                    .into()));
+                                }
+                            },
+                            Ok(false) => return None,
+                            Err(e) => return Some(Err(e)),
+                        }
                     }
                 }))
             } else {

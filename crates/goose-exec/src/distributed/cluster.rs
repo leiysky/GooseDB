@@ -30,16 +30,16 @@ mod stage_recovery;
 mod tests;
 mod worker;
 
-use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::sync::LazyLock;
 
 pub use coordinator::Coordinator;
 pub use coordinator::StageMembership;
@@ -47,20 +47,20 @@ use exchange_stream::StageExchanges;
 use goose_ir::ErrorCode;
 use goose_ir::Partitioning;
 use goose_vector::MemoryTableSource;
-use goose_vector::TableSource;
-use goose_vector::WorkerStorageProvider;
 use goose_vector::STAGE_SOURCE_KIND_IO;
 use goose_vector::STAGE_SOURCE_KIND_MEMORY;
+use goose_vector::TableSource;
+use goose_vector::WorkerStorageProvider;
 pub use worker::FragmentObserver;
 pub use worker::WorkerNode;
 
+use super::DistributedError;
 use super::protocol::EncodedStageScan;
 use super::protocol::IncomingExchangeSpec;
 use super::protocol::ObjectStoreShuffleSpec;
 use super::protocol::WireMessage;
 use super::transport::send_rpc;
 use super::transport::spawn_rpc;
-use super::DistributedError;
 use crate::config::ExecutionConfig;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::WorkerStageSample;
@@ -456,10 +456,10 @@ fn merge_profile_trees(dst: &mut ExecutionProfileNode, src: &ExecutionProfileNod
         let remote = &src.rf_meta;
         local.elided_exact_rf |= remote.elided_exact_rf;
         for producer in &remote.applied_producer_join_ids {
-            if let Some((_, id)) = joins.iter().rev().find(|(remote, _)| remote == producer) {
-                if !local.applied_producer_join_ids.contains(id) {
-                    local.applied_producer_join_ids.push(*id);
-                }
+            if let Some((_, id)) = joins.iter().rev().find(|(remote, _)| remote == producer)
+                && !local.applied_producer_join_ids.contains(id)
+            {
+                local.applied_producer_join_ids.push(*id);
             }
         }
         let join = remote.join_id != 0 && local.join_id != 0;

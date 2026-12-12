@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::properties::is_substitutable_eq_type;
-use goose_ir::properties::rewrite_with_properties;
-use goose_ir::transform_expr_up_opt;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::properties::is_substitutable_eq_type;
+use goose_ir::properties::rewrite_with_properties;
+use goose_ir::transform_expr_up_opt;
 
 use super::bindings::slot;
 use super::bindings::total;
@@ -445,11 +445,11 @@ mod tests {
 
     #[test]
     fn merges_safe_adjacent_projects_and_guards_fallible_or_duplicated_exprs() {
+        use goose_ir::BinaryOp;
+        use goose_ir::TableScanSpec;
         use goose_ir::col_with_id;
         use goose_ir::lit;
         use goose_ir::next_column_id;
-        use goose_ir::BinaryOp;
-        use goose_ir::TableScanSpec;
 
         let a_id = next_column_id();
         let b_id = next_column_id();
@@ -481,14 +481,16 @@ mod tests {
         let outer_y = next_column_id();
         let outer = LogicalPlan::Project {
             input: Box::new(inner),
-            exprs: vec![goose_ir::binary(
-                col_with_id(inner_x, None, "x", DataType::Float64),
-                BinaryOp::Mul,
-                lit(2.0f64),
-            )
-            .alias("y")],
+            exprs: vec![
+                goose_ir::binary(
+                    col_with_id(inner_x, None, "x", DataType::Float64),
+                    BinaryOp::Mul,
+                    lit(2.0f64),
+                )
+                .alias("y"),
+            ],
             schema: Schema::new(vec![
-                Field::new("y", DataType::Float64, true).with_id(outer_y)
+                Field::new("y", DataType::Float64, true).with_id(outer_y),
             ]),
         };
         let (fused, changed) = RedundantElimination.optimize(outer).unwrap();
@@ -507,19 +509,21 @@ mod tests {
         let div_id = next_column_id();
         let fallible_inner = LogicalPlan::Project {
             input: Box::new(int_scan),
-            exprs: vec![goose_ir::binary(
-                lit(10i64),
-                BinaryOp::Div,
-                col_with_id(i_id, None, "i", DataType::Int64),
-            )
-            .alias("q")],
+            exprs: vec![
+                goose_ir::binary(
+                    lit(10i64),
+                    BinaryOp::Div,
+                    col_with_id(i_id, None, "i", DataType::Int64),
+                )
+                .alias("q"),
+            ],
             schema: Schema::new(vec![Field::new("q", DataType::Int64, true).with_id(div_id)]),
         };
         let fallible_outer = LogicalPlan::Project {
             input: Box::new(fallible_inner),
             exprs: vec![lit(1i64).alias("c")],
             schema: Schema::new(vec![
-                Field::new("c", DataType::Int64, false).with_id(next_column_id())
+                Field::new("c", DataType::Int64, false).with_id(next_column_id()),
             ]),
         };
         let (kept, changed) = RedundantElimination.optimize(fallible_outer).unwrap();

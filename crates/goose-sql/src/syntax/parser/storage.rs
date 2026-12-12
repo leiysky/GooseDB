@@ -234,7 +234,10 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
     }
     .parse(i)?;
     if let Some(token) = storage.filter(|t| t.word("EXTERNAL")) {
-        return Err(nom::Err::Failure(SyntaxError::at_span(token.span,"CREATE EXTERNAL TABLE is not supported; use ATTACH, CREATE VIEW, or read_<format>(...)")));
+        return Err(nom::Err::Failure(SyntaxError::at_span(
+            token.span,
+            "CREATE EXTERNAL TABLE is not supported; use ATTACH, CREATE VIEW, or read_<format>(...)",
+        )));
     }
     let cols = rule! {"(" ~ ^#comma1(column,true) ~ ^")"}.map(|(_, v, _)| v);
     let body = query::query;
@@ -267,7 +270,7 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
         (None, None) => {
             return Err(nom::Err::Failure(
                 rest.error("CREATE TABLE expects columns or AS query"),
-            ))
+            ));
         }
     };
     Ok((

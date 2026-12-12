@@ -16,17 +16,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
-use goose_control::http_request;
-use goose_control::jobs::Authenticator;
 use goose_control::ControlPlane;
 use goose_control::JobOptions;
 use goose_control::MemoryJobStore;
+use goose_control::http_request;
+use goose_control::jobs::Authenticator;
 use goose_io::auth::JwtClaimsPolicy;
 use goose_io::auth::JwtVerifier;
 use goose_io::auth::Principal;
 use goose_io::auth::StaticTokens;
-use serde_json::json;
 use serde_json::Value;
+use serde_json::json;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncWriteExt;
 
@@ -387,7 +387,11 @@ async fn signed_hmac_claims_and_rotating_public_jwks() {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 .min(1);
             let body = json!({"keys":[keys[idx]]}).to_string();
-            let reply=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
             tcp.write_all(reply.as_bytes()).await.unwrap();
         }
     });
@@ -671,15 +675,19 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
                 }
                 "/v1/config" => "{}".into(),
                 "/v1/namespaces/default/tables" => {
-                    assert!(headers
-                        .get("authorization")
-                        .is_some_and(|s| s.strip_prefix("Bearer ") == Some(incoming.as_str())));
+                    assert!(
+                        headers
+                            .get("authorization")
+                            .is_some_and(|s| s.strip_prefix("Bearer ") == Some(incoming.as_str()))
+                    );
                     json!({"identifiers":[{"name":"events","namespace":["default"]}]}).to_string()
                 }
                 "/v1/namespaces/default/tables/events" => {
-                    assert!(headers
-                        .get("authorization")
-                        .is_some_and(|s| s == "Bearer catalog-fixture"));
+                    assert!(
+                        headers
+                            .get("authorization")
+                            .is_some_and(|s| s == "Bearer catalog-fixture")
+                    );
                     assert_eq!(headers["x-iceberg-access-delegation"], "vended-credentials");
                     json!({"metadata-location":"s3://bucket/events/metadata/v1.json","metadata":{"location":"s3://bucket/events"},
                         "storage-credentials":[{"prefix":"s3://bucket","config":{"s3.access-key-id":"table-fixture","s3.secret-access-key":"storage-fixture"}}]}).to_string()
@@ -817,13 +825,15 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
                 .unwrap();
             assert_eq!(assumes.load(Ordering::SeqCst), 3);
 
-            assert!(spec.mounts["cloud"]
-                .compile(
-                    "cloud",
-                    WorkspacePosture::RemoteUntrusted,
-                    &Default::default()
-                )
-                .is_err());
+            assert!(
+                spec.mounts["cloud"]
+                    .compile(
+                        "cloud",
+                        WorkspacePosture::RemoteUntrusted,
+                        &Default::default()
+                    )
+                    .is_err()
+            );
         })
         .await;
     http_server.stop().await;

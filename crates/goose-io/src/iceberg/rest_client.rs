@@ -24,9 +24,9 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::IoError;
 use crate::http_client::catalog_request;
 use crate::http_client::validate_http_url;
-use crate::IoError;
 
 const OAUTH_EXPIRY_SKEW: Duration = Duration::from_secs(30);
 
@@ -516,10 +516,10 @@ fn derive_table_prefix(location: &str) -> Option<String> {
     if crate::is_remote_uri(location) {
         let trimmed = location.trim_end_matches('/');
         if let Some((parent, _file)) = trimmed.rsplit_once('/') {
-            if let Some((table_root, last)) = parent.rsplit_once('/') {
-                if last == "metadata" {
-                    return Some(table_root.to_owned());
-                }
+            if let Some((table_root, last)) = parent.rsplit_once('/')
+                && last == "metadata"
+            {
+                return Some(table_root.to_owned());
             }
             return Some(parent.to_owned());
         }
@@ -666,8 +666,10 @@ mod tests {
             ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let request = read_headers(&mut socket).await;
-                assert!(request
-                    .starts_with(&format!("GET /v1/catalog/namespaces/sales/tables{suffix} ")));
+                assert!(
+                    request
+                        .starts_with(&format!("GET /v1/catalog/namespaces/sales/tables{suffix} "))
+                );
                 send_json(&mut socket, body).await;
             }
         });
@@ -691,9 +693,9 @@ mod tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let request = read_headers(&mut socket).await;
                 assert!(request.starts_with("GET /v1/catalog/namespaces "));
-                assert!(request.lines().any(
-                    |line| line.eq_ignore_ascii_case(&format!("Authorization: Bearer {token}"))
-                ));
+                assert!(request.lines().any(|line| {
+                    line.eq_ignore_ascii_case(&format!("Authorization: Bearer {token}"))
+                }));
                 send_json(&mut socket, r#"{"namespaces":[]}"#).await;
             }
         });

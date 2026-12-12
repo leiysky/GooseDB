@@ -21,12 +21,12 @@ use std::time::Duration;
 
 use goose_control::http_post_json;
 use goose_control::http_request;
-use serde_json::json;
 use serde_json::Value;
+use serde_json::json;
 
-use crate::common::start_server;
 use crate::common::CliFixture;
 use crate::common::ServerGuard;
+use crate::common::start_server;
 
 fn command(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_goose"));
@@ -144,11 +144,13 @@ async fn detached_job_can_be_observed_and_read_from_another_client() {
     .unwrap();
     assert_eq!(status["job_id"], numeric);
     let list: Value = serde_json::from_str(&run(&["job", "ls"])).unwrap();
-    assert!(list["jobs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|j| j["job_id"] == numeric));
+    assert!(
+        list["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["job_id"] == numeric)
+    );
     assert_eq!(
         run(&["job", "result", id, "--format", "jsonl"]).trim(),
         r#"{"n":42}"#
@@ -188,9 +190,11 @@ async fn detached_job_can_be_observed_and_read_from_another_client() {
             .output()
             .unwrap();
         assert!(!output.status.success());
-        assert!(String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("coordinator"));
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("coordinator")
+        );
     }
 }
 
@@ -342,13 +346,15 @@ async fn remote_sql_sends_workspace_with_each_job() {
     )
     .await
     .unwrap();
-    assert!(!result_rows(
-        &format!("{endpoint}/api/v1/jobs"),
-        &serde_json::from_slice(&global.body).unwrap()
-    )
-    .await
-    .to_string()
-    .contains("example"));
+    assert!(
+        !result_rows(
+            &format!("{endpoint}/api/v1/jobs"),
+            &serde_json::from_slice(&global.body).unwrap()
+        )
+        .await
+        .to_string()
+        .contains("example")
+    );
     let local = checked_output(
         command(&home.0)
             .env("GOOSE_WORKSPACE", &startup)
@@ -361,11 +367,13 @@ async fn remote_sql_sends_workspace_with_each_job() {
 
 #[cfg(unix)]
 fn signal(child: &ServerGuard, signal: &str) {
-    assert!(Command::new("kill")
-        .args([signal, &child.0.id().to_string()])
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        Command::new("kill")
+            .args([signal, &child.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 #[cfg(unix)]
@@ -558,8 +566,10 @@ fn remote_sql_loads_only_an_explicit_workspace() {
         .output()
         .unwrap();
     assert!(banner.status.success());
-    assert!(String::from_utf8_lossy(&banner.stderr)
-        .contains("Workspace Hint     : ./Goosefile detected (pass -w Goosefile to load it)"));
+    assert!(
+        String::from_utf8_lossy(&banner.stderr)
+            .contains("Workspace Hint     : ./Goosefile detected (pass -w Goosefile to load it)")
+    );
 }
 
 #[tokio::test]

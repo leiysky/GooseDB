@@ -24,18 +24,18 @@ use goose_ir::JoinType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 
+use super::GroupingRequest;
 use super::bare_column_index;
 use super::deferred_keys::single_integer_inner_keys;
-use super::GroupingRequest;
+use crate::ProfileHashAggMode as AggProfile;
+use crate::ProfileOperatorKind as Kind;
+use crate::engine::ExecutionContext;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
-use crate::engine::ExecutionContext;
 use crate::error::ExecError;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_join::HashJoinTable;
 use crate::planner::PhysicalPlan;
-use crate::ProfileHashAggMode as AggProfile;
-use crate::ProfileOperatorKind as Kind;
 
 pub(in crate::engine) fn partial_agg_group_count(mut plan: &PhysicalPlan) -> Option<usize> {
     loop {
@@ -510,10 +510,10 @@ pub(super) fn build_speculative_pruned_unique_input(
                 let mut keys = HashSet::new();
                 predicate.referenced_keys_in(&s, &mut keys);
                 for k in keys {
-                    if let Some(idx) = s.index_of_key(&k) {
-                        if let Some(slot) = live_slots.get_mut(idx) {
-                            *slot = true;
-                        }
+                    if let Some(idx) = s.index_of_key(&k)
+                        && let Some(slot) = live_slots.get_mut(idx)
+                    {
+                        *slot = true;
                     }
                 }
                 cur = input;

@@ -119,11 +119,7 @@ impl DataType {
             } else {
                 (r, l)
             };
-            if u >= s {
-                u * 2
-            } else {
-                s
-            }
+            if u >= s { u * 2 } else { s }
         } else {
             l.max(r)
         };
@@ -493,12 +489,12 @@ impl Schema {
     }
 
     /// Returns a copy of this schema where every field is stamped with a fresh [`ColumnId`] from
-    /// `gen`.
-    pub fn with_fresh_ids(&self, gen: &ColumnIdGenerator) -> Self {
+    /// `generator`.
+    pub fn with_fresh_ids(&self, generator: &ColumnIdGenerator) -> Self {
         Self::new(
             self.fields
                 .iter()
-                .map(|f| f.clone().with_id(gen.next_id()))
+                .map(|f| f.clone().with_id(generator.next_id()))
                 .collect(),
         )
     }

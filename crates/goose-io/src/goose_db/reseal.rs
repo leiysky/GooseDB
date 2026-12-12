@@ -27,12 +27,12 @@ use super::catalog::encode_snapshot_fb;
 use super::catalog::read_catalog;
 use super::paged::PageIndex;
 use super::paged::PagedColumnMeta;
-use super::root::write_footer;
-use super::root::write_slot;
-use super::root::RootDecode;
-use super::root::RootLayout;
 use super::root::FOOTER;
 use super::root::HEADER;
+use super::root::RootDecode;
+use super::root::RootLayout;
+use super::root::write_footer;
+use super::root::write_slot;
 use super::stripe::BlockSpan;
 use super::*;
 
@@ -113,34 +113,33 @@ fn reseal_paged(image: &mut [u8], paged: &mut PagedColumnMeta) {
         image,
         index_span.offset,
         u64::from(index_span.compressed_len),
-    ) {
-        if let Ok(mut index) = PageIndex::decode(raw, paged.page_count, paged.data_len) {
-            for page in &mut index.pages {
-                let Some(bytes) = paged
-                    .data_offset
-                    .checked_add(u64::from(page.rel_offset))
-                    .and_then(|start| span(image, start, u64::from(page.compressed_len)))
-                else {
-                    continue;
-                };
-                page.crc32 = crc32fast::hash(bytes);
-                for block in &mut page.sub_blocks {
-                    let sub = span(
-                        bytes,
-                        u64::from(block.rel_offset),
-                        u64::from(block.compressed_len),
-                    );
-                    if let Some(sub) = sub {
-                        block.crc32 = crc32fast::hash(sub);
-                    }
+    ) && let Ok(mut index) = PageIndex::decode(raw, paged.page_count, paged.data_len)
+    {
+        for page in &mut index.pages {
+            let Some(bytes) = paged
+                .data_offset
+                .checked_add(u64::from(page.rel_offset))
+                .and_then(|start| span(image, start, u64::from(page.compressed_len)))
+            else {
+                continue;
+            };
+            page.crc32 = crc32fast::hash(bytes);
+            for block in &mut page.sub_blocks {
+                let sub = span(
+                    bytes,
+                    u64::from(block.rel_offset),
+                    u64::from(block.compressed_len),
+                );
+                if let Some(sub) = sub {
+                    block.crc32 = crc32fast::hash(sub);
                 }
             }
-            if let Ok(encoded) = index.encode() {
-                if encoded.len() == raw.len() {
-                    let start = index_span.offset as usize;
-                    image[start..start + encoded.len()].copy_from_slice(&encoded);
-                }
-            }
+        }
+        if let Ok(encoded) = index.encode()
+            && encoded.len() == raw.len()
+        {
+            let start = index_span.offset as usize;
+            image[start..start + encoded.len()].copy_from_slice(&encoded);
         }
     }
     for block in [

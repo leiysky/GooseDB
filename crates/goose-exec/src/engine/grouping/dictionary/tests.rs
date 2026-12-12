@@ -544,15 +544,15 @@ fn drain_and_unify_rollup_input_handles_multi_dict_flat_tail_nulls_and_tight_poo
 fn row_filters_after_the_join_encode_only_unread_payloads() {
     use std::collections::BTreeMap;
 
+    use goose_ir::BinaryOp;
+    use goose_ir::Field;
+    use goose_ir::UnaryOp;
     use goose_ir::binary;
     use goose_ir::col_ref;
     use goose_ir::lit;
     use goose_ir::next_column_id;
     use goose_ir::sum;
     use goose_ir::unary;
-    use goose_ir::BinaryOp;
-    use goose_ir::Field;
-    use goose_ir::UnaryOp;
 
     let field = |name: &str, dt: DataType| Field::new(name, dt, true).with_id(next_column_id());
     let fk = field("fk", DataType::Int32);

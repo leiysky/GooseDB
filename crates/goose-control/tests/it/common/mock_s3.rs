@@ -15,11 +15,11 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::RwLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::sync::RwLock;
 use std::time::Duration;
 
 use asyncband::shutdown as async_shutdown;
@@ -403,11 +403,11 @@ async fn handle_s3_conn(
                 let mut common_prefixes = BTreeSet::new();
                 for k in matching {
                     let rest = &k[prefix.len()..];
-                    if !delimiter.is_empty() {
-                        if let Some(pos) = rest.find(&delimiter) {
-                            common_prefixes.insert(format!("{prefix}{}", &rest[..=pos]));
-                            continue;
-                        }
+                    if !delimiter.is_empty()
+                        && let Some(pos) = rest.find(&delimiter)
+                    {
+                        common_prefixes.insert(format!("{prefix}{}", &rest[..=pos]));
+                        continue;
                     }
                     let sz = objs[k].len();
                     let etag = state.etag(&objs[k]);
@@ -492,36 +492,36 @@ async fn handle_s3_conn(
                 .unwrap()
                 .entry(obj_key)
                 .or_insert(0) += 1;
-            if let Some(range) = headers.get("range").and_then(|r| r.strip_prefix("bytes=")) {
-                if let Some((s, e)) = range.split_once('-') {
-                    let start = s.parse::<usize>().unwrap_or(0);
-                    let end = if e.is_empty() {
-                        data.len().saturating_sub(1)
-                    } else {
-                        e.parse::<usize>()
-                            .unwrap_or(data.len().saturating_sub(1))
-                            .min(data.len().saturating_sub(1))
-                    };
-                    let slice = if start <= end && start < data.len() {
-                        &data[start..=end]
-                    } else {
-                        &[]
-                    };
-                    state
-                        .bytes_served
-                        .fetch_add(slice.len() as u64, Ordering::Relaxed);
-                    let hdr = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: {etag}\r\n\r\n",
-                        slice.len(),
-                        data.len()
-                    );
-                    if sock.write_all(hdr.as_bytes()).await.is_err()
-                        || sock.write_all(slice).await.is_err()
-                    {
-                        return;
-                    }
-                    continue;
+            if let Some(range) = headers.get("range").and_then(|r| r.strip_prefix("bytes="))
+                && let Some((s, e)) = range.split_once('-')
+            {
+                let start = s.parse::<usize>().unwrap_or(0);
+                let end = if e.is_empty() {
+                    data.len().saturating_sub(1)
+                } else {
+                    e.parse::<usize>()
+                        .unwrap_or(data.len().saturating_sub(1))
+                        .min(data.len().saturating_sub(1))
+                };
+                let slice = if start <= end && start < data.len() {
+                    &data[start..=end]
+                } else {
+                    &[]
+                };
+                state
+                    .bytes_served
+                    .fetch_add(slice.len() as u64, Ordering::Relaxed);
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: {etag}\r\n\r\n",
+                    slice.len(),
+                    data.len()
+                );
+                if sock.write_all(hdr.as_bytes()).await.is_err()
+                    || sock.write_all(slice).await.is_err()
+                {
+                    return;
                 }
+                continue;
             }
             state
                 .bytes_served

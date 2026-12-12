@@ -27,11 +27,11 @@ use goose_vector::TableSource;
 use goose_vector::Vector;
 
 use crate::config::ExecutionConfig;
+use crate::engine::ExecutionContext;
+use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::decompose::decompose_pipeline;
 use crate::engine::pipeline::stage::run_decomposed_pipeline;
-use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::steps::GlobalSinkResult;
-use crate::engine::ExecutionContext;
 use crate::planner::PhysicalPlan;
 
 #[test]

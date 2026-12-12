@@ -19,22 +19,22 @@
 //! `GrantResolver`, and direct `SELECT * FROM 's3://...'` remote Parquet scans.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::RoutingMode;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
-use goose_io::caching::close_process_cache;
-use goose_io::caching::install_process_cache;
-use goose_io::caching::process_cache;
 use goose_io::caching::CacheSettings;
 use goose_io::caching::CachingObjectStore;
 use goose_io::caching::LocalFileStore;
+use goose_io::caching::close_process_cache;
+use goose_io::caching::install_process_cache;
+use goose_io::caching::process_cache;
 use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::rest_client::IcebergRestClient;
 use goose_io::write_parquet_file;
@@ -132,10 +132,11 @@ async fn orphan_removal_preserves_canonical_version_hint_and_checks_age() {
                 "s3://{TEST_BUCKET}/retention/metadata/unreferenced.txt"
             )]
         );
-        assert!(bg
-            .keys_with_prefix("retention/metadata/")
-            .iter()
-            .any(|key| key.ends_with("/version-hint.text")));
+        assert!(
+            bg.keys_with_prefix("retention/metadata/")
+                .iter()
+                .any(|key| key.ends_with("/version-hint.text"))
+        );
     })
     .await
     .unwrap();
@@ -250,9 +251,10 @@ async fn check_isolated_remote_cache() {
                 json!({"identifiers": [{"namespace": ["lake"], "name": "orders"}]}).to_string(),
             ),
             ("GET", "/v1/namespaces/lake/tables/orders") => {
-                assert!(req
-                    .to_ascii_lowercase()
-                    .contains("x-iceberg-access-delegation: vended-credentials"));
+                assert!(
+                    req.to_ascii_lowercase()
+                        .contains("x-iceberg-access-delegation: vended-credentials")
+                );
                 let cur_tok = rest_sts_token_bg.read().unwrap().clone();
                 (
                     200,

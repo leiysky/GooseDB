@@ -16,21 +16,21 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use goose_ir::DataType;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
 use goose_ir::types::cmp_i64_f64;
 use goose_ir::types::cmp_u64_f64;
 use goose_ir::types::parse_cast_bool;
 use goose_ir::types::parse_date32;
 use goose_ir::types::parse_iso_timestamp_micros;
-use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 use goose_vector::RowVector;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::CHUNK_ROWS;
 use super::results::PageError;
 use super::results::ResultData;
-use super::CHUNK_ROWS;
 use crate::ControlError;
 
 const MAX_RESULT_FILTERS: usize = 64;
@@ -147,10 +147,10 @@ impl ViewCache {
         if entry.bytes > self.max_bytes || self.max_entries == 0 {
             return;
         }
-        if let Some(pos) = self.entries.iter().position(|e| e.key == entry.key) {
-            if let Some(old) = self.entries.remove(pos) {
-                self.bytes = self.bytes.saturating_sub(old.bytes);
-            }
+        if let Some(pos) = self.entries.iter().position(|e| e.key == entry.key)
+            && let Some(old) = self.entries.remove(pos)
+        {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
         }
         while !self.entries.is_empty()
             && (self.bytes.saturating_add(entry.bytes) > self.max_bytes
@@ -586,12 +586,12 @@ pub(super) fn execute_view(
         )));
     }
     let estimated_bytes = source_bytes.or_else(|| data.actual_bytes());
-    if let Some(bytes) = estimated_bytes {
-        if bytes > max_bytes {
-            exn::bail!(ControlError::invalid_sql(format!(
-                "Result size ({bytes} bytes) exceeds the server-side sort/filter byte limit ({max_bytes} bytes). Add a LIMIT or filter in SQL, or raise --max-cell-input-bytes."
-            )));
-        }
+    if let Some(bytes) = estimated_bytes
+        && bytes > max_bytes
+    {
+        exn::bail!(ControlError::invalid_sql(format!(
+            "Result size ({bytes} bytes) exceeds the server-side sort/filter byte limit ({max_bytes} bytes). Add a LIMIT or filter in SQL, or raise --max-cell-input-bytes."
+        )));
     }
 
     let schema = Arc::clone(&data.schema);

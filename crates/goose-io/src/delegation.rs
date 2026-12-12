@@ -19,13 +19,13 @@ use std::collections::HashMap;
 use parking_lot::Mutex;
 use serde::Deserialize;
 
+use crate::HttpUrlPolicy;
+use crate::IoError;
+use crate::IoGlobalContext;
 use crate::auth::CallerIdentity;
 use crate::credentials::StorageCredentials;
 use crate::mounts::MountSpec;
 use crate::workspace::AuthMode;
-use crate::HttpUrlPolicy;
-use crate::IoError;
-use crate::IoGlobalContext;
 
 fn epoch() -> u64 {
     goose_ir::GlobalContext::current()

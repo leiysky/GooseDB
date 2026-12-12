@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::col;
-use goose_ir::lit;
 use goose_ir::AsofJoinType;
 use goose_ir::AsofMatchOp;
 use goose_ir::DataType;
@@ -22,16 +20,18 @@ use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
+use goose_ir::col;
+use goose_ir::lit;
 use proptest::prelude::*;
 
 use super::*;
+use crate::testing::layout_gen::Case;
+use crate::testing::layout_gen::Layout;
+use crate::testing::layout_gen::Operator;
 use crate::testing::layout_gen::arb_case;
 use crate::testing::layout_gen::columns;
 use crate::testing::layout_gen::compatible_schema;
 use crate::testing::layout_gen::config;
-use crate::testing::layout_gen::Case;
-use crate::testing::layout_gen::Layout;
-use crate::testing::layout_gen::Operator;
 
 fn source(id: u64, schema: &Schema) -> P {
     P::ExchangeSource {

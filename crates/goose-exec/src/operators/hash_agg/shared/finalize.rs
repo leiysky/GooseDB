@@ -797,10 +797,11 @@ pub(in super::super) fn finalize_radix(
                 radix_partitions,
                 p1_unique_ratio,
                 |tbl, stages| {
-                    if tbl.num_groups == 0 && tbl.keys.packed.is_none() {
-                        if let Some(layout) = static_layout.as_ref() {
-                            tbl.keys.packed = Some(packed::Packed::empty_static(layout.clone()));
-                        }
+                    if tbl.num_groups == 0
+                        && tbl.keys.packed.is_none()
+                        && let Some(layout) = static_layout.as_ref()
+                    {
+                        tbl.keys.packed = Some(packed::Packed::empty_static(layout.clone()));
                     }
                     for (ci, col) in tbl.keys.key_cols.iter_mut().enumerate() {
                         if let StoredKeyCol::Bytes { arena, .. } = col {

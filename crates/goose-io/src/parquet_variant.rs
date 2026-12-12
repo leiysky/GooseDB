@@ -25,28 +25,6 @@ use std::fs::File;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use arrow_array::cast::AsArray;
-use arrow_array::types::Date32Type;
-use arrow_array::types::Decimal128Type;
-use arrow_array::types::Float16Type;
-use arrow_array::types::Float32Type;
-use arrow_array::types::Float64Type;
-use arrow_array::types::Int16Type;
-use arrow_array::types::Int32Type;
-use arrow_array::types::Int64Type;
-use arrow_array::types::Int8Type;
-use arrow_array::types::Time32MillisecondType;
-use arrow_array::types::Time32SecondType;
-use arrow_array::types::Time64MicrosecondType;
-use arrow_array::types::Time64NanosecondType;
-use arrow_array::types::TimestampMicrosecondType;
-use arrow_array::types::TimestampMillisecondType;
-use arrow_array::types::TimestampNanosecondType;
-use arrow_array::types::TimestampSecondType;
-use arrow_array::types::UInt16Type;
-use arrow_array::types::UInt32Type;
-use arrow_array::types::UInt64Type;
-use arrow_array::types::UInt8Type;
 use arrow_array::Array;
 use arrow_array::ArrayRef;
 use arrow_array::BooleanArray;
@@ -57,13 +35,35 @@ use arrow_array::MapArray;
 use arrow_array::RecordBatch;
 use arrow_array::RecordBatchReader;
 use arrow_array::StructArray;
+use arrow_array::cast::AsArray;
+use arrow_array::types::Date32Type;
+use arrow_array::types::Decimal128Type;
+use arrow_array::types::Float16Type;
+use arrow_array::types::Float32Type;
+use arrow_array::types::Float64Type;
+use arrow_array::types::Int8Type;
+use arrow_array::types::Int16Type;
+use arrow_array::types::Int32Type;
+use arrow_array::types::Int64Type;
+use arrow_array::types::Time32MillisecondType;
+use arrow_array::types::Time32SecondType;
+use arrow_array::types::Time64MicrosecondType;
+use arrow_array::types::Time64NanosecondType;
+use arrow_array::types::TimestampMicrosecondType;
+use arrow_array::types::TimestampMillisecondType;
+use arrow_array::types::TimestampNanosecondType;
+use arrow_array::types::TimestampSecondType;
+use arrow_array::types::UInt8Type;
+use arrow_array::types::UInt16Type;
+use arrow_array::types::UInt32Type;
+use arrow_array::types::UInt64Type;
 use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::TimeUnit;
-use goose_ir::variant::parse_json_into;
-use goose_ir::variant::VariantBuilder;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
+use goose_ir::variant::VariantBuilder;
+use goose_ir::variant::parse_json_into;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
@@ -1518,13 +1518,13 @@ fn encode_serde_json(
 /// end-to-end integration tests.
 #[cfg(test)]
 fn write_nested_parquet_fixture(path: &std::path::Path) -> exn::Result<(), IoError> {
+    use arrow_array::BooleanArray;
+    use arrow_array::Int64Array;
+    use arrow_array::StringArray;
     use arrow_array::builder::Int64Builder;
     use arrow_array::builder::ListBuilder;
     use arrow_array::builder::MapBuilder;
     use arrow_array::builder::StringBuilder;
-    use arrow_array::BooleanArray;
-    use arrow_array::Int64Array;
-    use arrow_array::StringArray;
     use arrow_schema::Field as ArrowField;
     use arrow_schema::Fields as ArrowFields;
     use arrow_schema::Schema as ArrowSchema;
@@ -1685,9 +1685,11 @@ mod tests {
         write_nested_parquet_fixture(&path).unwrap();
         let source = crate::ParquetTableSource::open("nested", vec![path.clone()]).unwrap();
         assert_eq!(source.schema().len(), 4);
-        assert!(source.schema().fields()[1..]
-            .iter()
-            .all(|field| field.data_type == goose_ir::DataType::Variant));
+        assert!(
+            source.schema().fields()[1..]
+                .iter()
+                .all(|field| field.data_type == goose_ir::DataType::Variant)
+        );
         std::fs::remove_file(path).unwrap();
     }
 

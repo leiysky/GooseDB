@@ -398,12 +398,12 @@ pub(super) fn infer_storage_ownership(
         };
     }
     if source.as_any().is::<IcebergTableSource>() {
-        if let Some(t) = sink {
-            if !t.path.trim_end_matches('/').ends_with(".json") {
-                return TableStorageOwnership::Directory {
-                    location: t.path.clone(),
-                };
-            }
+        if let Some(t) = sink
+            && !t.path.trim_end_matches('/').ends_with(".json")
+        {
+            return TableStorageOwnership::Directory {
+                location: t.path.clone(),
+            };
         }
         return TableStorageOwnership::PinnedOrExternal {
             reason: "pinned snapshot or external Iceberg tables",

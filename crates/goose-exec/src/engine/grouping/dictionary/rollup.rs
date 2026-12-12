@@ -16,21 +16,21 @@
 
 use std::sync::Arc;
 
-use goose_ir::hash::TableMap;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::hash::TableMap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::bare_column_index;
-use super::table::ArenaStringTable;
 use super::ExecutionContext;
 use super::MAX_UNIQUE_BUILD_DICT_ROWS;
+use super::bare_column_index;
+use super::table::ArenaStringTable;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;

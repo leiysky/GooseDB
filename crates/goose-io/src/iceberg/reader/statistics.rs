@@ -21,20 +21,20 @@ use std::sync::OnceLock;
 
 use datasketches::common::NumStdDev;
 use datasketches::theta::CompactThetaSketch;
-use goose_ir::stats::Estimate;
-use goose_ir::stats::Provenance;
 use goose_ir::ColumnStatistics;
 use goose_ir::ErrorCode;
+use goose_ir::stats::Estimate;
+use goose_ir::stats::Provenance;
 use parking_lot::Mutex;
 use serde_json::Value;
 
 use self::ReadError::Ignored;
-use super::super::deletion_vector::validate_puffin_tail;
 use super::super::deletion_vector::PUFFIN_MAGIC;
+use super::super::deletion_vector::validate_puffin_tail;
 use super::IcebergTableSource;
-use crate::iceberg::metadata::resolve_iceberg_location;
-use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::IoError;
+use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::metadata::resolve_iceberg_location;
 
 const THETA: &str = "apache-datasketches-theta-v1";
 // Limit each compressed and decompressed metadata allocation during preparation.

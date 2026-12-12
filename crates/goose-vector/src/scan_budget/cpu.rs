@@ -15,10 +15,10 @@
 //! CPU time charged to a query, including drivers still executing at poll time.
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
 
 use goose_ir::ThreadCpuClock;
 

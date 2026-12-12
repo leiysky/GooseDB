@@ -28,6 +28,10 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use bytes::Bytes;
+use compiled_pred::CompiledFloat;
+use compiled_pred::CompiledI32;
+use compiled_pred::CompiledI64;
+use compiled_pred::CompiledPreds;
 use compiled_pred::cmp_ord;
 use compiled_pred::dict_word_is_set;
 use compiled_pred::dict_word_is_set_checked;
@@ -35,10 +39,6 @@ use compiled_pred::eval_compiled_on_raw_dict;
 use compiled_pred::eval_inset_fast;
 use compiled_pred::rf_bitset_i32;
 use compiled_pred::rf_bitset_i64;
-use compiled_pred::CompiledFloat;
-use compiled_pred::CompiledI32;
-use compiled_pred::CompiledI64;
-use compiled_pred::CompiledPreds;
 pub(crate) use filter::dictionary_may_match;
 pub use filter::filter_column_morsel;
 pub use filter::filter_column_morsel_with_loader;
@@ -48,11 +48,11 @@ pub use gather::gather_payload_column;
 pub use gather::gather_payload_column_with_loader;
 #[cfg(test)]
 use gather::gather_rle_raw_dict_dense;
-use goose_ir::hash::hash_u64;
-use goose_ir::hash::TableSet;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_ir::hash::TableSet;
+use goose_ir::hash::hash_u64;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
@@ -62,12 +62,6 @@ use goose_vector::MutableBuffer;
 use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
-use page_cursor::check_plain_fixed_len;
-use page_cursor::concat_pieces;
-use page_cursor::decode_plain_or_rle_page;
-use page_cursor::flush_typed_sink;
-use page_cursor::load_column_chunk_slice;
-use page_cursor::validate_raw_fixed_dict;
 use page_cursor::ChunkPageCursor;
 use page_cursor::DictBytes;
 use page_cursor::DictMode;
@@ -76,12 +70,20 @@ use page_cursor::FilterDictState;
 use page_cursor::GatherDictState;
 use page_cursor::PageStep;
 use page_cursor::PendingDict;
+use page_cursor::check_plain_fixed_len;
+use page_cursor::concat_pieces;
+use page_cursor::decode_plain_or_rle_page;
+use page_cursor::flush_typed_sink;
+use page_cursor::load_column_chunk_slice;
+use page_cursor::validate_raw_fixed_dict;
 use parquet::basic::Compression;
 use parquet::basic::Encoding;
 use parquet::basic::Type as PhysicalType;
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::properties::ReaderProperties;
+use rle_bitpack::IdBlock;
+use rle_bitpack::ParsedDataPage;
 use rle_bitpack::attach_nulls_if_any;
 use rle_bitpack::check_dict_id;
 use rle_bitpack::decode_def_levels_1;
@@ -92,11 +94,12 @@ pub use rle_bitpack::decode_rle_hybrid_u32;
 use rle_bitpack::expand_plain_with_nulls;
 use rle_bitpack::visit_dict_range;
 use rle_bitpack::visit_rle_sparse;
-use rle_bitpack::IdBlock;
-use rle_bitpack::ParsedDataPage;
 use sink::BufferedSink;
 use sink::FixedLe;
 use sink::TypedSink;
+use thrift_scan::FastPageError;
+use thrift_scan::FastPageScanner;
+use thrift_scan::RawPageKind;
 use thrift_scan::decompress_raw_page;
 use thrift_scan::parse_raw_data_page;
 #[cfg(test)]
@@ -109,9 +112,6 @@ use thrift_scan::read_thrift_i32;
 use thrift_scan::skip_thrift_value;
 #[cfg(test)]
 use thrift_scan::snappy_decompress_into;
-use thrift_scan::FastPageError;
-use thrift_scan::FastPageScanner;
-use thrift_scan::RawPageKind;
 
 use crate::error::IoError;
 use crate::pread::ColumnChunkSlice;
@@ -489,10 +489,10 @@ pub fn eval_early_predicates(
         return Ok(SelectivityVector::all(0));
     }
     let mut sel: Option<SelectivityVector> = initial_active.cloned();
-    if let Some(s) = &sel {
-        if s.active_count() == 0 {
-            return Ok(SelectivityVector::empty(len));
-        }
+    if let Some(s) = &sel
+        && s.active_count() == 0
+    {
+        return Ok(SelectivityVector::empty(len));
     }
 
     for pred in preds {

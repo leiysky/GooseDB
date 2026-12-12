@@ -17,15 +17,15 @@ use std::ffi::CString;
 use std::path::Path;
 use std::sync::Arc;
 
+use goose_dataframe::SessionContext;
 use goose_dataframe::goose_session_close;
 use goose_dataframe::goose_session_import_arrow_stream;
 use goose_dataframe::goose_session_last_error;
 use goose_dataframe::goose_session_open;
 use goose_dataframe::goose_session_query_arrow_stream;
-use goose_dataframe::SessionContext;
+use goose_io::ArrowArrayStream;
 use goose_io::export_arrow_stream;
 use goose_io::import_arrow_stream;
-use goose_io::ArrowArrayStream;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;

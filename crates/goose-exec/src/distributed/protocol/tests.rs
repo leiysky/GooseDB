@@ -13,12 +13,12 @@
 // limitations under the License.
 
 use super::*;
-use crate::config::StageSplitPolicy;
-use crate::metrics::ExecutionProfileNode;
-use crate::planner::PhysicalPlan;
 use crate::ProfileHashAggMode;
 use crate::ProfileOperatorKind;
 use crate::ProfileRuntimeFilterMeta;
+use crate::config::StageSplitPolicy;
+use crate::metrics::ExecutionProfileNode;
+use crate::planner::PhysicalPlan;
 
 #[test]
 fn optional_fields_reject_invalid_presence_bytes() {
@@ -449,10 +449,12 @@ mod scan_projection_tests {
                         } => assert_eq!(actual, &split_policy),
                         _ => panic!("unexpected stage request"),
                     }
-                    assert!(decoded
-                        .stage_deadline()
-                        .remaining_ms()
-                        .is_some_and(|ms| ms <= 37));
+                    assert!(
+                        decoded
+                            .stage_deadline()
+                            .remaining_ms()
+                            .is_some_and(|ms| ms <= 37)
+                    );
                 }
             }
         }
@@ -479,11 +481,11 @@ mod scan_projection_tests {
 
     #[test]
     fn hash_join_uses_one_tag_for_all_null_equality_modes() {
-        use goose_ir::binary;
-        use goose_ir::lit;
         use goose_ir::BinaryOp;
         use goose_ir::Expr;
         use goose_ir::JoinType;
+        use goose_ir::binary;
+        use goose_ir::lit;
 
         let empty = || {
             Box::new(PhysicalPlan::EmptyRelation {
@@ -535,9 +537,9 @@ mod scan_projection_tests {
 
     #[test]
     fn builtin_scalar_functions_roundtrip_with_stable_tags() {
-        use goose_ir::lit;
         use goose_ir::Expr;
         use goose_ir::ScalarFunc;
+        use goose_ir::lit;
 
         for (func, tag, args, data_type) in [
             (
@@ -574,9 +576,9 @@ mod scan_projection_tests {
 
     #[test]
     fn asof_join_wire_preserves_match_direction_and_rejects_invalid_projection() {
-        use goose_ir::lit;
         use goose_ir::AsofJoinType;
         use goose_ir::AsofMatchOp;
+        use goose_ir::lit;
 
         let left = Field::new("left", DataType::Int64, false);
         let right = Field::new("right", DataType::Int64, false);
@@ -1358,32 +1360,36 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
     let too_many_ranges: Vec<_> = (0..=(KeyRange::MAX_FILTER_KEYS as u32))
         .map(|s| (s, k5.clone()))
         .collect();
-    assert!(WireMessage::decode(
-        &wrap_stats(vec![BucketStat {
-            key_ranges: too_many_ranges,
-            bucket_id: 0,
-            rows: 1,
-            bytes: 8,
-            digest: 0,
-            output: None,
-        }])
-        .encode()
-    )
-    .is_err());
+    assert!(
+        WireMessage::decode(
+            &wrap_stats(vec![BucketStat {
+                key_ranges: too_many_ranges,
+                bucket_id: 0,
+                rows: 1,
+                bytes: 8,
+                digest: 0,
+                output: None,
+            }])
+            .encode()
+        )
+        .is_err()
+    );
 
     // read_bucket_stats rejects duplicate slots.
-    assert!(WireMessage::decode(
-        &wrap_stats(vec![BucketStat {
-            key_ranges: vec![(0, k5.clone()), (0, k5.clone())],
-            bucket_id: 0,
-            rows: 1,
-            bytes: 8,
-            digest: 0,
-            output: None,
-        }])
-        .encode()
-    )
-    .is_err());
+    assert!(
+        WireMessage::decode(
+            &wrap_stats(vec![BucketStat {
+                key_ranges: vec![(0, k5.clone()), (0, k5.clone())],
+                bucket_id: 0,
+                rows: 1,
+                bytes: 8,
+                digest: 0,
+                output: None,
+            }])
+            .encode()
+        )
+        .is_err()
+    );
 
     // read_bucket_stats rejects total non-empty ring capacity > MAX_WORDS.
     let mut big = KeyRange {
@@ -1391,42 +1397,46 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         ..Default::default()
     };
     big.insert(1, None);
-    assert!(WireMessage::decode(
-        &wrap_stats(vec![BucketStat {
-            key_ranges: vec![(0, big.clone()), (1, big)],
-            bucket_id: 0,
-            rows: 1,
-            bytes: 8,
-            digest: 0,
-            output: None,
-        }])
-        .encode()
-    )
-    .is_err());
-
-    // read_bucket_stats rejects non-empty key_ranges on more than one BucketStat.
-    assert!(WireMessage::decode(
-        &wrap_stats(vec![
-            BucketStat {
-                key_ranges: vec![(0, k0)],
+    assert!(
+        WireMessage::decode(
+            &wrap_stats(vec![BucketStat {
+                key_ranges: vec![(0, big.clone()), (1, big)],
                 bucket_id: 0,
                 rows: 1,
                 bytes: 8,
                 digest: 0,
                 output: None,
-            },
-            BucketStat {
-                key_ranges: vec![(1, k5)],
-                bucket_id: 1,
-                rows: 1,
-                bytes: 8,
-                digest: 0,
-                output: None,
-            },
-        ])
-        .encode()
-    )
-    .is_err());
+            }])
+            .encode()
+        )
+        .is_err()
+    );
+
+    // read_bucket_stats rejects non-empty key_ranges on more than one BucketStat.
+    assert!(
+        WireMessage::decode(
+            &wrap_stats(vec![
+                BucketStat {
+                    key_ranges: vec![(0, k0)],
+                    bucket_id: 0,
+                    rows: 1,
+                    bytes: 8,
+                    digest: 0,
+                    output: None,
+                },
+                BucketStat {
+                    key_ranges: vec![(1, k5)],
+                    bucket_id: 1,
+                    rows: 1,
+                    bytes: 8,
+                    digest: 0,
+                    output: None,
+                },
+            ])
+            .encode()
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -1611,15 +1621,17 @@ fn pruned_partial_rollup_roundtrips_and_rejects_invalid_specs() {
     assert!(roundtrip(bad, vec![]).is_err());
 
     // Partial pruned rollup cannot synthesize default groups.
-    assert!(roundtrip(
-        valid_spec,
-        vec![vec![
-            ScalarValue::Null(DataType::Int64),
-            ScalarValue::Null(DataType::Int64),
-            ScalarValue::Int64(2),
-        ]]
-    )
-    .is_err());
+    assert!(
+        roundtrip(
+            valid_spec,
+            vec![vec![
+                ScalarValue::Null(DataType::Int64),
+                ScalarValue::Null(DataType::Int64),
+                ScalarValue::Int64(2),
+            ]]
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -1646,9 +1658,11 @@ fn key_range_keeps_tens_of_millions_of_keys_below_bloom_saturation() {
     assert!(set.is_bloom);
     assert_eq!(set.words.len(), 1 << 23);
     let bloom = goose_vector::BloomFilter::from_blocks(set.words);
-    assert!((0..KEYS)
-        .step_by(997)
-        .all(|i| bloom.might_contain_hash(goose_ir::hash::hash_u64(key(i) as u64))));
+    assert!(
+        (0..KEYS)
+            .step_by(997)
+            .all(|i| bloom.might_contain_hash(goose_ir::hash::hash_u64(key(i) as u64)))
+    );
 }
 
 #[test]
@@ -1783,10 +1797,12 @@ fn scan_memberships_reject_excess_count_total_words_and_bad_bloom_rings() {
     assert!(roundtrip(vec![small_span]).is_err());
     let half = KeyRange::MAX_WORDS / 2;
     assert!(roundtrip(vec![set(0, true, half), set(1, true, half)]).is_ok());
-    assert!(roundtrip(vec![
-        set(0, true, half),
-        set(1, true, half),
-        set(2, true, 1)
-    ])
-    .is_err());
+    assert!(
+        roundtrip(vec![
+            set(0, true, half),
+            set(1, true, half),
+            set(2, true, 1)
+        ])
+        .is_err()
+    );
 }

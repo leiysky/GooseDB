@@ -28,19 +28,19 @@
 
 use std::sync::Arc;
 
-use goose_ir::hash::TableMap;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
+use goose_ir::hash::TableMap;
 
 use crate::batch::RowVector;
 use crate::bitmap::Bitmap;
 use crate::buffer::AlignedBuffer;
 use crate::buffer::AlignedSlab;
+use crate::buffer::CACHE_LINE_ALIGN;
 use crate::buffer::MutableAlignedSlab;
 use crate::buffer::MutableBuffer;
-use crate::buffer::CACHE_LINE_ALIGN;
 use crate::error::VectorError;
 use crate::vector::BinaryView;
 use crate::vector::DictionaryVector;
@@ -461,12 +461,12 @@ impl<'a> BodyMount<'a> {
     ) -> exn::Result<(usize, usize), VectorError> {
         let byte_len = usize::try_from(desc.byte_len)
             .map_err(|_| VectorError::data_corruption("GooseFrame buffer length overflow"))?;
-        if let Some(exp) = expected_bytes {
-            if byte_len != exp {
-                exn::bail!(VectorError::data_corruption(format!(
-                    "GooseFrame buffer byte_len {byte_len} != expected {exp}"
-                )));
-            }
+        if let Some(exp) = expected_bytes
+            && byte_len != exp
+        {
+            exn::bail!(VectorError::data_corruption(format!(
+                "GooseFrame buffer byte_len {byte_len} != expected {exp}"
+            )));
         }
         if byte_len == 0 {
             if desc.offset != 0 {
@@ -824,11 +824,11 @@ fn encode_dictionary_or_flat(
     if dict_len <= num_rows.saturating_mul(4) {
         let mut dense = vec![u32::MAX; dict_len];
         for (row, &old_idx) in indices.iter().enumerate() {
-            if let Some(bm) = valid {
-                if !bm.is_set(row) {
-                    remapped.push(0);
-                    continue;
-                }
+            if let Some(bm) = valid
+                && !bm.is_set(row)
+            {
+                remapped.push(0);
+                continue;
             }
             let idx_usize = old_idx as usize;
             if idx_usize >= dict_len {
@@ -860,11 +860,11 @@ fn encode_dictionary_or_flat(
             Default::default(),
         );
         for (row, &old_idx) in indices.iter().enumerate() {
-            if let Some(bm) = valid {
-                if !bm.is_set(row) {
-                    remapped.push(0);
-                    continue;
-                }
+            if let Some(bm) = valid
+                && !bm.is_set(row)
+            {
+                remapped.push(0);
+                continue;
             }
             let idx_usize = old_idx as usize;
             if idx_usize >= dict_len {

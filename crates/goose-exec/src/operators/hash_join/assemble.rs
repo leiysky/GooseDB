@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use goose_ir::DataType;
 use goose_ir::JoinType;
@@ -133,11 +133,7 @@ impl NullableGather {
                 let keep = r != NULL_ROW_SENTINEL;
                 all_null &= !keep;
                 valid.push(keep);
-                if keep {
-                    r
-                } else {
-                    0
-                }
+                if keep { r } else { 0 }
             })
             .collect();
         Self {

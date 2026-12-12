@@ -28,22 +28,22 @@ use std::sync::Arc;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
-use goose_io::write_parquet_file;
 use goose_io::TextTableSource;
-use goose_ir::parse_date32;
-use goose_ir::variant::parse_json_into;
+use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::VariantBuilder;
 use goose_ir::VariantValue;
+use goose_ir::parse_date32;
+use goose_ir::variant::parse_json_into;
 use goose_test_utils::eval_oracle;
+use goose_test_utils::fixtures::TestDir;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::format_rows;
 use goose_test_utils::fixtures::plan_is_ordered;
 use goose_test_utils::fixtures::row_batch;
-use goose_test_utils::fixtures::TestDir;
 use goose_test_utils::sql_fixture::SqlFixture;
 use goose_vector::RowVector;
 use goose_vector::Vector;
@@ -735,11 +735,11 @@ fn four_way_execution_and_format_differential_correctness() {
 fn positional_set_operations_spill_and_preserve_multiplicities() {
     use std::collections::HashMap;
 
-    use goose_exec::execute_physical_plan;
-    use goose_exec::execute_physical_plan_stream;
     use goose_exec::ExecutionContext;
     use goose_exec::MemoryPool;
     use goose_exec::PhysicalPlan;
+    use goose_exec::execute_physical_plan;
+    use goose_exec::execute_physical_plan_stream;
     use goose_ir::SetOp;
     use goose_ir::TableScanSpec;
     use goose_vector::MemoryTableSource;
@@ -906,13 +906,13 @@ fn grouped_distinct_leaves_memory_for_partition_replay() {
 fn skew_spill_preserves_outer_matches_and_distinct_aggregates() {
     use std::collections::HashMap;
 
-    use goose_exec::execute_physical_plan;
     use goose_exec::ExecutionContext;
     use goose_exec::MemoryPool;
     use goose_exec::PhysicalPlan;
-    use goose_ir::col;
+    use goose_exec::execute_physical_plan;
     use goose_ir::JoinType;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
     use goose_vector::MemoryTableSource;
     use goose_vector::TableSource;
     let scratch = TestDir::new("skew_spill");

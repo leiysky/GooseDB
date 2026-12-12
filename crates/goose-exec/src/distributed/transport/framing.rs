@@ -30,9 +30,9 @@ use super::CONNECT_TIMEOUT;
 use super::FRAME_TIMEOUT;
 use super::MAX_FRAME_BYTES;
 use super::MAX_SPLIT_FRAME_BYTES;
+use crate::distributed::DistributedError;
 use crate::distributed::protocol::ChunkPayload;
 use crate::distributed::protocol::WireMessage;
-use crate::distributed::DistributedError;
 
 pub(in super::super) fn pool_sizes(cpus: usize) -> (usize, usize) {
     (cpus.saturating_mul(2).clamp(4, 32), cpus.clamp(4, 16))

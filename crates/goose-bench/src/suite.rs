@@ -30,9 +30,6 @@ use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionProfile;
 use goose_io::write_parquet_file;
-use goose_ir::hash::Xxh3_64;
-use goose_ir::parse_date32;
-use goose_ir::variant::parse_json_into;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::LogicalPlan;
@@ -40,8 +37,11 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::VariantBuilder;
 use goose_ir::VariantValue;
-use goose_test_utils::fixtures::plan_is_ordered;
+use goose_ir::hash::Xxh3_64;
+use goose_ir::parse_date32;
+use goose_ir::variant::parse_json_into;
 use goose_test_utils::fixtures::SplitMixRng;
+use goose_test_utils::fixtures::plan_is_ordered;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 pub use input::QuerySuite;
@@ -266,26 +266,22 @@ pub fn generate_or_load_dataset(
         && users_parquet.exists()
         && skus_parquet.exists()
         && blocked_parquet.exists()
+        && let Ok(raw) = std::fs::read_to_string(&manifest_path)
+        && let Ok(m) = serde_json::from_str::<DatasetManifest>(&raw)
+        && m.version == MANIFEST_VERSION
+        && m.seed == seed
+        && m.rows == rows
+        && m.row_group_size == row_group_size
     {
-        if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
-            if let Ok(m) = serde_json::from_str::<DatasetManifest>(&raw) {
-                if m.version == MANIFEST_VERSION
-                    && m.seed == seed
-                    && m.rows == rows
-                    && m.row_group_size == row_group_size
-                {
-                    return Ok(BenchDataset {
-                        dir: dir.to_path_buf(),
-                        fact_parquet,
-                        users_parquet,
-                        skus_parquet,
-                        blocked_parquet,
-                        total_bytes: m.total_bytes,
-                        cache_reused: true,
-                    });
-                }
-            }
-        }
+        return Ok(BenchDataset {
+            dir: dir.to_path_buf(),
+            fact_parquet,
+            users_parquet,
+            skus_parquet,
+            blocked_parquet,
+            total_bytes: m.total_bytes,
+            cache_reused: true,
+        });
     }
 
     let mut rng = SplitMixRng::from_raw_seed(seed);
@@ -1170,10 +1166,10 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
     let iterations = cfg.iterations.max(1);
 
     for wl in workloads {
-        if let Some(ref f) = cfg.filter {
-            if !wl.name.contains(f.as_str()) {
-                continue;
-            }
+        if let Some(ref f) = cfg.filter
+            && !wl.name.contains(f.as_str())
+        {
+            continue;
         }
         let ctx = if wl.spill_workload {
             spill_ctx
@@ -1305,12 +1301,12 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
 }
 
 pub fn save_baseline(path: &Path, report: &BenchReport) -> exn::Result<(), BenchError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                BenchError::internal(format!("Failed to create {}: {e}", parent.display()))
-            })?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            BenchError::internal(format!("Failed to create {}: {e}", parent.display()))
+        })?;
     }
     let body = serde_json::to_string_pretty(report)
         .map_err(|e| BenchError::internal(format!("Failed to serialize baseline JSON: {e}")))?;

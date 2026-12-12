@@ -18,9 +18,9 @@ use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::Arc;
 
-use goose_ir::hash::TableSet;
 use goose_ir::ErrorCode;
 use goose_ir::Schema;
+use goose_ir::hash::TableSet;
 use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;

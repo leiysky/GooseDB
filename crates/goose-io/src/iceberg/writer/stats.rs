@@ -26,9 +26,9 @@ use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
 
 use crate::error::IoError;
-use crate::iceberg::manifest::encode_iceberg_bound;
 use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
+use crate::iceberg::manifest::encode_iceberg_bound;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::parquet_reader::extract_rg_col_stats_with_order;

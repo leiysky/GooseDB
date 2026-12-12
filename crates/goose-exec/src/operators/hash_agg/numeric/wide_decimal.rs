@@ -83,11 +83,7 @@ impl WideDecimal {
         let negative = self.high < 0;
         let mag = if negative { self.negated() } else { self };
         let value = (mag.high as u64 as f64) * 2f64.powi(128) + mag.low as f64;
-        if negative {
-            -value
-        } else {
-            value
-        }
+        if negative { -value } else { value }
     }
 
     // Preserve the existing two DECIMAL(38) columns on the wire. Common small

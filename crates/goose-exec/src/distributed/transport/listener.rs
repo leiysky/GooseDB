@@ -18,9 +18,9 @@ use std::collections::VecDeque;
 use std::io::{self};
 use std::net::TcpListener;
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::thread::{self};
 use std::time::Duration;
@@ -29,18 +29,18 @@ use fastant::Instant;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
-use super::client::RpcAuthToken;
-use super::framing::*;
-use super::mux;
-use super::reactor::IdleReturn;
-use super::reactor::QueuedConn;
-use super::reactor::ReadyQueue;
 use super::FRAME_TIMEOUT;
 use super::INITIAL_FRAME_MAX_WAIT;
 use super::MAX_FRAME_BYTES;
 use super::MAX_QUEUED_CONNECTIONS;
 use super::MAX_QUEUED_STAGES;
 use super::MAX_SPLIT_FRAME_BYTES;
+use super::client::RpcAuthToken;
+use super::framing::*;
+use super::mux;
+use super::reactor::IdleReturn;
+use super::reactor::QueuedConn;
+use super::reactor::ReadyQueue;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::stage_sessions;
 
@@ -157,32 +157,30 @@ fn serve_connection(
         return;
     }
     let initial_timeout = policy.timeout.min(INITIAL_FRAME_MAX_WAIT);
-    if !served_any {
-        if let Some(expected) = policy.auth.as_ref() {
-            // Treat an immediate clean EOF before any auth byte as a normal close.
-            if timeouts
-                .ensure_read_timeout(&stream, initial_timeout)
-                .is_err()
-            {
-                return;
-            }
-            match stream.peek(&mut [0]) {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {}
-            }
-            if !authenticate_connection(&mut stream, &mut timeouts, expected, initial_timeout) {
-                return;
-            }
-            if !shutdown.load(Ordering::Acquire) {
-                let _ = idle_return.return_idle(QueuedConn {
-                    stream,
-                    last_activity: Instant::now(),
-                    served_any: true,
-                    timeouts,
-                });
-            }
+    if !served_any && let Some(expected) = policy.auth.as_ref() {
+        // Treat an immediate clean EOF before any auth byte as a normal close.
+        if timeouts
+            .ensure_read_timeout(&stream, initial_timeout)
+            .is_err()
+        {
             return;
         }
+        match stream.peek(&mut [0]) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if !authenticate_connection(&mut stream, &mut timeouts, expected, initial_timeout) {
+            return;
+        }
+        if !shutdown.load(Ordering::Acquire) {
+            let _ = idle_return.return_idle(QueuedConn {
+                stream,
+                last_activity: Instant::now(),
+                served_any: true,
+                timeouts,
+            });
+        }
+        return;
     }
     let Ok(header) = timeouts.read_header(&mut stream, policy.max_frame, policy.timeout) else {
         return;
@@ -218,35 +216,35 @@ fn serve_connection(
         }
         return;
     }
-    if let Some(queues) = work_queues {
-        if msg.is_blocking_stage_message() || msg.drains_job() || msg.transfers_shuffle() {
-            let accepted = if msg.drains_job() {
-                queues
-                    .drains
-                    .push((stream, timeouts, IncomingRequest::Decoded(Box::new(msg))))
-                    .map_err(|(s, tc, _)| (s, tc))
-            } else if msg.transfers_shuffle() {
-                queues
-                    .transfers
-                    .push((stream, timeouts, IncomingRequest::Decoded(Box::new(msg))))
-                    .map_err(|(s, tc, _)| (s, tc))
-            } else {
-                queues
-                    .stages
-                    .push((stream, timeouts, msg))
-                    .map_err(|(s, tc, _)| (s, tc))
-            };
-            if let Err((mut s, mut tc)) = accepted {
-                let _ = tc.write_frame(
-                    &mut s,
-                    &WireMessage::error(
-                        goose_ir::ErrorCode::QuotaExceeded,
-                        "Worker request queue is saturated",
-                    ),
-                );
-            }
-            return;
+    if let Some(queues) = work_queues
+        && (msg.is_blocking_stage_message() || msg.drains_job() || msg.transfers_shuffle())
+    {
+        let accepted = if msg.drains_job() {
+            queues
+                .drains
+                .push((stream, timeouts, IncomingRequest::Decoded(Box::new(msg))))
+                .map_err(|(s, tc, _)| (s, tc))
+        } else if msg.transfers_shuffle() {
+            queues
+                .transfers
+                .push((stream, timeouts, IncomingRequest::Decoded(Box::new(msg))))
+                .map_err(|(s, tc, _)| (s, tc))
+        } else {
+            queues
+                .stages
+                .push((stream, timeouts, msg))
+                .map_err(|(s, tc, _)| (s, tc))
+        };
+        if let Err((mut s, mut tc)) = accepted {
+            let _ = tc.write_frame(
+                &mut s,
+                &WireMessage::error(
+                    goose_ir::ErrorCode::QuotaExceeded,
+                    "Worker request queue is saturated",
+                ),
+            );
         }
+        return;
     }
     if timeouts
         .write_frame(&mut stream, &respond(msg, None))

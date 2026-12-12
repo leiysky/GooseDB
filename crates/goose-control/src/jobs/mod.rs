@@ -20,25 +20,24 @@ pub(crate) mod view;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 use goose_sql::SchemaProvider;
 use parking_lot::Mutex;
-pub(crate) use results::lossless_value;
 pub use results::PageError;
 pub(crate) use results::ResultData;
 use results::Results;
+pub(crate) use results::lossless_value;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 pub use store::JobStore;
 pub use store::MemoryJobStore;
 
-use crate::now_epoch_ms;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::FieldDto;
@@ -46,6 +45,7 @@ use crate::ProfileNodeDto;
 use crate::QueryExecutionResponse;
 use crate::RboTraceDto;
 use crate::RoutingMode;
+use crate::now_epoch_ms;
 
 #[derive(Clone)]
 pub struct BearerToken {
@@ -470,12 +470,11 @@ impl JobRecord {
         self.progress.phase = format!("{state:?}").to_ascii_lowercase();
         self.progress.active_workers = 0;
         self.error_code = error.as_ref().map(|(code, _)| code.as_str().to_owned());
-        if self.error_detail.is_none() {
-            if let Some((code, message)) = &error {
-                let report = goose_ir::ErrorReport::new(*code, message.clone());
-                self.error_detail =
-                    Some(Box::new(crate::error::ErrorDetailDto::from_report(&report)));
-            }
+        if self.error_detail.is_none()
+            && let Some((code, message)) = &error
+        {
+            let report = goose_ir::ErrorReport::new(*code, message.clone());
+            self.error_detail = Some(Box::new(crate::error::ErrorDetailDto::from_report(&report)));
         }
         self.error = error.map(|(_, message)| goose_io::redact_uri_in_text(&message));
         let now = now_epoch_ms();
@@ -649,17 +648,17 @@ impl Drop for JobReservation {
             }
             let store = &self.manager.store;
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if let Some(mut record) = store.get(self.id) {
-                    if !record.state.terminal() {
-                        record.finish(
-                            JobState::Failed,
-                            Some((
-                                goose_ir::ErrorCode::Internal,
-                                "Job execution interrupted".into(),
-                            )),
-                        );
-                        let _ = store.update(&record);
-                    }
+                if let Some(mut record) = store.get(self.id)
+                    && !record.state.terminal()
+                {
+                    record.finish(
+                        JobState::Failed,
+                        Some((
+                            goose_ir::ErrorCode::Internal,
+                            "Job execution interrupted".into(),
+                        )),
+                    );
+                    let _ = store.update(&record);
                 }
             }));
             drop(entry);
@@ -1274,11 +1273,11 @@ impl JobManager {
         let write = scopes.contains("query:write");
         let mut checks = Vec::with_capacity(statements.len());
         for &(offset, statement) in &statements {
-            if let Err(error) = goose_sql::validate_sql_syntax(statement) {
-                if !goose_sql::mutates_temp_tables(statement) {
-                    let primary = error.span.map(|s| bound.original_span(s.offset(offset)));
-                    return Err(invalid_job_syntax(statement, &req.sql, primary).into());
-                }
+            if let Err(error) = goose_sql::validate_sql_syntax(statement)
+                && !goose_sql::mutates_temp_tables(statement)
+            {
+                let primary = error.span.map(|s| bound.original_span(s.offset(offset)));
+                return Err(invalid_job_syntax(statement, &req.sql, primary).into());
             }
             let read_only = goose_sql::validate_read_only_sql(statement).is_ok();
             if stream && !read_only {
@@ -1518,10 +1517,8 @@ impl JobManager {
             for statement in prelude {
                 execute(statement, Some(0))?;
             }
-            if capture_final_read {
-                if let Some(active) = self.active.lock().get_mut(&id) {
-                    active.durable_mode = Some(req.result_mode.as_deref() == Some("spill_parquet"));
-                }
+            if capture_final_read && let Some(active) = self.active.lock().get_mut(&id) {
+                active.durable_mode = Some(req.result_mode.as_deref() == Some("spill_parquet"));
             }
             let mut q = execute(last, max_rows)?;
             if let Some(plan) = &q.explain_text {

@@ -12,18 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::scalar_to_ordered_i128;
 use super::CachedNdv;
 use super::GooseTableSource;
 use super::SortedStripeBounds;
+use super::scalar_to_ordered_i128;
 use crate::goose_db::schema::TableHll;
 use crate::goose_db::stripe::DistinctCount;
 
 impl GooseTableSource {
     fn compute_column_ndv(&self, index: usize) -> Option<CachedNdv> {
+        use goose_ir::ScalarValue;
         use goose_ir::stats::Estimate;
         use goose_ir::stats::Provenance;
-        use goose_ir::ScalarValue;
 
         let tv = self.table_view().ok()?;
         let total_rows = tv.loc.total_rows;
@@ -78,27 +78,25 @@ impl GooseTableSource {
         // 1. Single-stripe tables with an exact per-stripe distinct count know the exact table NDV
         //    directly without HLL estimation error (e.g. small dimension tables).
         let num_stripes = tv.num_stripes();
-        if num_stripes == 1 {
-            if let Ok(sv) = tv.stripe(0) {
-                if let Ok(col) = sv.column(index) {
-                    if let Some(DistinctCount::Exact(exact_nn)) = col.distinct_count() {
-                        let nn = exact_nn.clamp(1, non_null_limit.max(1));
-                        let inc = nn
-                            .saturating_add(u64::from(has_null))
-                            .min(incl_limit.max(1));
-                        return Some(CachedNdv {
-                            including_null: Estimate::Exact {
-                                value: inc,
-                                source: Provenance::NativeCatalog,
-                            },
-                            non_null: Estimate::Exact {
-                                value: nn,
-                                source: Provenance::NativeCatalog,
-                            },
-                        });
-                    }
-                }
-            }
+        if num_stripes == 1
+            && let Ok(sv) = tv.stripe(0)
+            && let Ok(col) = sv.column(index)
+            && let Some(DistinctCount::Exact(exact_nn)) = col.distinct_count()
+        {
+            let nn = exact_nn.clamp(1, non_null_limit.max(1));
+            let inc = nn
+                .saturating_add(u64::from(has_null))
+                .min(incl_limit.max(1));
+            return Some(CachedNdv {
+                including_null: Estimate::Exact {
+                    value: inc,
+                    source: Provenance::NativeCatalog,
+                },
+                non_null: Estimate::Exact {
+                    value: nn,
+                    source: Provenance::NativeCatalog,
+                },
+            });
         }
 
         // 2. For multi-stripe tables, probe up to 4 stripes for exact per-stripe distinct counts:
@@ -107,14 +105,13 @@ impl GooseTableSource {
         //    NDV is proven exact.
         let mut max_stripe_exact = 0u64;
         for s_idx in 0..num_stripes.min(4) {
-            if let Ok(sv) = tv.stripe(s_idx) {
-                if let Ok(col) = sv.column(index) {
-                    if let Some(DistinctCount::Exact(n)) = col.distinct_count() {
-                        max_stripe_exact = max_stripe_exact.max(n);
-                        if max_stripe_exact >= non_null_limit {
-                            break;
-                        }
-                    }
+            if let Ok(sv) = tv.stripe(s_idx)
+                && let Ok(col) = sv.column(index)
+                && let Some(DistinctCount::Exact(n)) = col.distinct_count()
+            {
+                max_stripe_exact = max_stripe_exact.max(n);
+                if max_stripe_exact >= non_null_limit {
+                    break;
                 }
             }
         }
@@ -135,47 +132,45 @@ impl GooseTableSource {
             });
         }
 
-        if let Some(hll) = &summary.hll {
-            if let Some(est) = TableHll::estimate_slice(&hll.regs) {
-                let nn_point = est.max(max_stripe_exact).clamp(1, non_null_limit.max(1));
-                // Align with Parquet's dictionary-group NDV semantics: high-cardinality keys
-                // (> MAX_DICT_CARD) and near-unique columns report `Estimate::Upper { limit }`
-                // for integer/date spans and `None` for non-integer columns.
-                if nn_point > 4_096
-                    || nn_point.saturating_mul(10) >= non_null_rows.saturating_mul(8)
-                {
-                    if span.is_some() {
-                        return Some(CachedNdv {
-                            including_null: Estimate::Upper {
-                                limit: incl_limit,
-                                source: Provenance::NativeCatalog,
-                            },
-                            non_null: Estimate::Upper {
-                                limit: non_null_limit,
-                                source: Provenance::NativeCatalog,
-                            },
-                        });
-                    }
-                    return None;
+        if let Some(hll) = &summary.hll
+            && let Some(est) = TableHll::estimate_slice(&hll.regs)
+        {
+            let nn_point = est.max(max_stripe_exact).clamp(1, non_null_limit.max(1));
+            // Align with Parquet's dictionary-group NDV semantics: high-cardinality keys
+            // (> MAX_DICT_CARD) and near-unique columns report `Estimate::Upper { limit }`
+            // for integer/date spans and `None` for non-integer columns.
+            if nn_point > 4_096 || nn_point.saturating_mul(10) >= non_null_rows.saturating_mul(8) {
+                if span.is_some() {
+                    return Some(CachedNdv {
+                        including_null: Estimate::Upper {
+                            limit: incl_limit,
+                            source: Provenance::NativeCatalog,
+                        },
+                        non_null: Estimate::Upper {
+                            limit: non_null_limit,
+                            source: Provenance::NativeCatalog,
+                        },
+                    });
                 }
-                let inc_point = nn_point
-                    .saturating_add(u64::from(has_null))
-                    .min(incl_limit.max(1));
-                return Some(CachedNdv {
-                    including_null: Estimate::Capped {
-                        point: inc_point,
-                        point_source: Provenance::Distribution,
-                        limit: incl_limit,
-                        limit_source: Provenance::NativeCatalog,
-                    },
-                    non_null: Estimate::Capped {
-                        point: nn_point,
-                        point_source: Provenance::Distribution,
-                        limit: non_null_limit,
-                        limit_source: Provenance::NativeCatalog,
-                    },
-                });
+                return None;
             }
+            let inc_point = nn_point
+                .saturating_add(u64::from(has_null))
+                .min(incl_limit.max(1));
+            return Some(CachedNdv {
+                including_null: Estimate::Capped {
+                    point: inc_point,
+                    point_source: Provenance::Distribution,
+                    limit: incl_limit,
+                    limit_source: Provenance::NativeCatalog,
+                },
+                non_null: Estimate::Capped {
+                    point: nn_point,
+                    point_source: Provenance::Distribution,
+                    limit: non_null_limit,
+                    limit_source: Provenance::NativeCatalog,
+                },
+            });
         }
         if span.is_some() {
             return Some(CachedNdv {

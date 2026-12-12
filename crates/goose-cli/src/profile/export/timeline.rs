@@ -16,11 +16,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 
-use serde::de::SeqAccess;
-use serde::de::Visitor;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
+use serde::de::SeqAccess;
+use serde::de::Visitor;
 
 use super::charts::Bar;
 use super::charts::Chart;

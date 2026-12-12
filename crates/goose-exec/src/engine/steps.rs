@@ -25,11 +25,13 @@ use goose_vector::SinkDriverWriter;
 use goose_vector::TableSource;
 use parking_lot::Mutex;
 
+use super::ExchangeBatchStream;
+use super::ExecutionContext;
 use super::grouping::partial::DriverPartialAgg;
 use super::grouping::sink::AggregateSink;
 use super::pull::PhysicalPullSink;
-use super::ExchangeBatchStream;
-use super::ExecutionContext;
+use crate::ProfileOperatorKind as Kind;
+use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::distributed::shuffle::DriverShuffleWriter;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
@@ -51,8 +53,6 @@ use crate::operators::unnest::UnnestOp;
 use crate::planner::PhysicalPlan;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
-use crate::ProfileOperatorKind as Kind;
-use crate::ProfileRuntimeFilterMeta as RfMeta;
 
 pub(super) enum PipelineSource<'plan> {
     Union(&'plan [PhysicalPlan], Arc<Schema>, Vec<RuntimeFilter>),

@@ -23,11 +23,11 @@ use futures_core::Stream;
 use http::Request;
 use http::Response;
 use http::StatusCode;
-use opendal::raw::oio::ReadStream;
 use opendal::Buffer;
 use opendal::HttpBody;
 use opendal::HttpTransport;
 use opendal::HttpTransporter;
+use opendal::raw::oio::ReadStream;
 use reqsign_core::SignRequest;
 
 use super::chain::Resolver;

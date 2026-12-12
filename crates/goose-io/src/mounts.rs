@@ -17,13 +17,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::HttpUrlPolicy;
+use crate::IoError;
+use crate::LocationPolicy;
 use crate::iceberg::rest_client::IcebergRestClient;
 use crate::sample::SampleMountSpec;
 use crate::secrets::SecretRegistry;
 use crate::secrets::SecretType;
-use crate::HttpUrlPolicy;
-use crate::IoError;
-use crate::LocationPolicy;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MountKind {

@@ -26,9 +26,9 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_dataframe::context::micro_sample::MICRO_SAMPLE_ENV;
 use goose_dataframe::SessionContext;
 use goose_dataframe::SqlOutput;
+use goose_dataframe::context::micro_sample::MICRO_SAMPLE_ENV;
 use goose_exec::ExecutionConfig;
 use goose_io::workspace::WorkspaceParseMode;
 use goose_io::workspace::WorkspacePosture;

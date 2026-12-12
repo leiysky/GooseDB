@@ -225,10 +225,12 @@ mod tests {
         assert!(plan(64, usize::MAX).is_none());
         let bytes = plan(499999, usize::MAX).unwrap().max_bytes();
         assert!(plan(499999, bytes - 1).is_none());
-        assert!(plan(499999, bytes)
-            .unwrap()
-            .build([u64::MAX].into_iter())
-            .is_none());
+        assert!(
+            plan(499999, bytes)
+                .unwrap()
+                .build([u64::MAX].into_iter())
+                .is_none()
+        );
         let partial = ExactBitset::from(vec![1]);
         assert!(!partial.covers_offset(64));
         assert!(partial.might_contain_offset(64));

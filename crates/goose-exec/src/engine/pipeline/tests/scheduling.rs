@@ -18,8 +18,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use crate::engine::pipeline::scheduling::run_driver_tasks_quanta;
 use crate::engine::pipeline::scheduling::SinkDriverState;
+use crate::engine::pipeline::scheduling::run_driver_tasks_quanta;
 use crate::engine::steps::DriverSink;
 use crate::error::ExecError;
 use crate::metrics::OperatorMetrics;
@@ -71,8 +71,8 @@ fn first_driver_error_retires_siblings() {
 #[test]
 fn single_huge_morsel_cooperatively_yields_between_batches_on_one_worker() {
     use std::collections::HashMap;
-    use std::sync::mpsc;
     use std::sync::Arc;
+    use std::sync::mpsc;
     use std::time::Duration;
 
     use fastant::Instant;
@@ -92,11 +92,11 @@ fn single_huge_morsel_cooperatively_yields_between_batches_on_one_worker() {
     use goose_vector::TableSource;
     use goose_vector::Vector;
 
-    use crate::execute_physical_plan;
     use crate::ExecGlobalContext;
     use crate::ExecutionConfig;
     use crate::ExecutionContext;
     use crate::PhysicalPlan;
+    use crate::execute_physical_plan;
 
     #[derive(Debug)]
     struct SingleGiantMorsel;

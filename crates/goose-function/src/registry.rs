@@ -35,12 +35,12 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
 use goose_ir::WindowFunc;
-use goose_vector::cast_vector_with_active;
 use goose_vector::Bitmap;
 use goose_vector::DataRange;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
+use goose_vector::cast_vector_with_active;
 use stacksafe::stacksafe;
 
 use crate::aggr::AggregateDescriptor;
@@ -365,14 +365,14 @@ impl FuncRegistry {
     fn register_default_scalars(&mut self) {
         use ArgumentType::*;
         use DataType::Binary;
+        use DataType::Int8;
         use DataType::Int16;
         use DataType::Int32;
         use DataType::Int64;
-        use DataType::Int8;
+        use DataType::UInt8;
         use DataType::UInt16;
         use DataType::UInt32;
         use DataType::UInt64;
-        use DataType::UInt8;
         use DataType::Utf8;
         use DataType::Variant;
         use ScalarArguments::*;
@@ -1244,20 +1244,19 @@ fn eval_coalesce(
         return Ok(Vector::new_null(target_dt, len));
     }
     let mask = active.and_then(SelectivityVector::bitmap);
-    if mask.is_none() {
-        if let Some(first) = args.first().filter(|first| !first.may_have_nulls()) {
-            return cast_vector_with_active(first, None, &target_dt, false)
-                .map_err(FunctionError::from_vector);
-        }
+    if mask.is_none()
+        && let Some(first) = args.first().filter(|first| !first.may_have_nulls())
+    {
+        return cast_vector_with_active(first, None, &target_dt, false)
+            .map_err(FunctionError::from_vector);
     }
     if let Some(first) = args
         .iter()
         .find(|v| !matches!(v, Vector::Constant(c) if c.value.is_null()))
+        && matches!(first, Vector::Constant(_))
     {
-        if matches!(first, Vector::Constant(_)) {
-            return cast_vector_with_active(first, mask, &target_dt, false)
-                .map_err(FunctionError::from_vector);
-        }
+        return cast_vector_with_active(first, mask, &target_dt, false)
+            .map_err(FunctionError::from_vector);
     }
 
     let mut remaining = mask.cloned().unwrap_or_else(|| Bitmap::new_all_set(len));

@@ -171,21 +171,20 @@ pub(super) fn read_write_options(
             "max_file_size_bytes" => options.max_file_size_bytes = Some(number(value, property)?),
             "row_group_rows" => options.row_group_rows = Some(number(value, property)?),
             _ => {
-                if let Some(column) = key.strip_prefix("column.") {
-                    if let Some((name, kind @ ("encoding" | "compression"))) =
+                if let Some(column) = key.strip_prefix("column.")
+                    && let Some((name, kind @ ("encoding" | "compression"))) =
                         column.rsplit_once('.')
-                    {
-                        if name.is_empty() {
-                            exn::bail!(IoError::data_corruption(format!(
-                                "Empty column name in Iceberg property '{property}'"
-                            )));
-                        }
-                        let column = options.column_options.entry(name.into()).or_default();
-                        if kind == "encoding" {
-                            column.encoding = Some(value.clone());
-                        } else {
-                            column.compression = Some(value.clone());
-                        }
+                {
+                    if name.is_empty() {
+                        exn::bail!(IoError::data_corruption(format!(
+                            "Empty column name in Iceberg property '{property}'"
+                        )));
+                    }
+                    let column = options.column_options.entry(name.into()).or_default();
+                    if kind == "encoding" {
+                        column.encoding = Some(value.clone());
+                    } else {
+                        column.compression = Some(value.clone());
                     }
                 }
             }
@@ -534,7 +533,7 @@ pub fn try_is_iceberg_table_dir(dir: &Path) -> exn::Result<bool, IoError> {
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(false)
+            return Ok(false);
         }
         Err(error) => return Err(crate::local_access_error(&meta_dir, error).into()),
     };
@@ -558,18 +557,20 @@ pub fn try_is_iceberg_table_dir(dir: &Path) -> exn::Result<bool, IoError> {
 /// - `1.metadata.json`
 pub fn parse_metadata_filename_version(name: &str) -> Option<u64> {
     let stem = name.strip_suffix(".metadata.json")?;
-    if let Some(rest) = stem.strip_prefix('v') {
-        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-            return rest.parse::<u64>().ok();
-        }
+    if let Some(rest) = stem.strip_prefix('v')
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return rest.parse::<u64>().ok();
     }
     if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
         return stem.parse::<u64>().ok();
     }
-    if let Some((prefix, _suffix)) = stem.split_once('-') {
-        if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) {
-            return prefix.parse::<u64>().ok();
-        }
+    if let Some((prefix, _suffix)) = stem.split_once('-')
+        && !prefix.is_empty()
+        && prefix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return prefix.parse::<u64>().ok();
     }
     None
 }
@@ -1093,12 +1094,12 @@ pub fn resolve_iceberg_path_with_location(
     if raw_path.exists() {
         return raw_path;
     }
-    if let Some(loc) = table_location {
-        if let Ok(suffix) = raw_path.strip_prefix(local_iceberg_path(loc)) {
-            let relocated = table_dir.join(suffix);
-            if relocated.exists() {
-                return relocated;
-            }
+    if let Some(loc) = table_location
+        && let Ok(suffix) = raw_path.strip_prefix(local_iceberg_path(loc))
+    {
+        let relocated = table_dir.join(suffix);
+        if relocated.exists() {
+            return relocated;
         }
     }
     // Legacy metadata may have been copied with a table location that was already rewritten.
@@ -1106,14 +1107,12 @@ pub fn resolve_iceberg_path_with_location(
         if matches!(
             ancestor.file_name().and_then(|n| n.to_str()),
             Some("data" | "metadata")
-        ) {
-            if let Some(parent) = ancestor.parent() {
-                if let Ok(suffix) = raw_path.strip_prefix(parent) {
-                    let relocated = table_dir.join(suffix);
-                    if relocated.exists() {
-                        return relocated;
-                    }
-                }
+        ) && let Some(parent) = ancestor.parent()
+            && let Ok(suffix) = raw_path.strip_prefix(parent)
+        {
+            let relocated = table_dir.join(suffix);
+            if relocated.exists() {
+                return relocated;
             }
         }
     }
@@ -1131,14 +1130,16 @@ pub fn resolve_iceberg_location(
     if crate::is_remote_uri(raw) {
         return raw.to_owned();
     }
-    if let Some(loc) = table_location {
-        if crate::is_remote_uri(loc) && !raw.starts_with('/') && !raw.starts_with("file:") {
-            return format!(
-                "{}/{}",
-                loc.trim_end_matches('/'),
-                raw.trim_start_matches('/')
-            );
-        }
+    if let Some(loc) = table_location
+        && crate::is_remote_uri(loc)
+        && !raw.starts_with('/')
+        && !raw.starts_with("file:")
+    {
+        return format!(
+            "{}/{}",
+            loc.trim_end_matches('/'),
+            raw.trim_start_matches('/')
+        );
     }
     resolve_iceberg_path_with_location(table_dir, table_location, raw)
         .to_string_lossy()

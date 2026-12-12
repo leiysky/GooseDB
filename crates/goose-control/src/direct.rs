@@ -21,8 +21,8 @@ impl ControlPlane {
         statement: goose_sql::ContextStatement,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> exn::Result<(goose_dataframe::SqlOutput, usize, bool), ControlError> {
-        use goose_dataframe::context::optimize_output;
         use goose_dataframe::context::OptimizeOptions;
+        use goose_dataframe::context::optimize_output;
 
         let goose_sql::ContextStatement::Optimize {
             kind,
@@ -41,10 +41,10 @@ impl ControlPlane {
             return Ok((output, 0, committed));
         };
         let schema = statement.result_schema();
-        if let Some(goose_sql::ContextTarget::Name(parts)) = target {
-            if let Some(record) = self.catalog.get_table(&parts.join(".")) {
-                validate_optimize_record(&record)?;
-            }
+        if let Some(goose_sql::ContextTarget::Name(parts)) = target
+            && let Some(record) = self.catalog.get_table(&parts.join("."))
+        {
+            validate_optimize_record(&record)?;
         }
         let target = self
             .catalog
@@ -192,21 +192,18 @@ impl ControlPlane {
                 if let SqlStatement::DropTable {
                     name, purge: true, ..
                 } = &direct
+                    && let Some(record) = state.table_record(name)
+                    && state.session.owns_storage_directory(&record.name)
+                    && self
+                        .warehouse_location
+                        .iter()
+                        .map(String::as_str)
+                        .chain(self.warehouse_dir.iter().filter_map(|path| path.to_str()))
+                        .any(|root| goose_io::same_storage_location(root, &record.location))
                 {
-                    if let Some(record) = state.table_record(name) {
-                        if state.session.owns_storage_directory(&record.name)
-                            && self
-                                .warehouse_location
-                                .iter()
-                                .map(String::as_str)
-                                .chain(self.warehouse_dir.iter().filter_map(|path| path.to_str()))
-                                .any(|root| goose_io::same_storage_location(root, &record.location))
-                        {
-                            exn::bail!(ControlError::invalid_sql(
-                                "Refusing to purge the warehouse root"
-                            ));
-                        }
-                    }
+                    exn::bail!(ControlError::invalid_sql(
+                        "Refusing to purge the warehouse root"
+                    ));
                 }
                 let output = state
                     .session

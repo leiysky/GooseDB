@@ -14,15 +14,15 @@
 
 //! Resolve all branch types before constructing the binary set operations.
 
-use goose_function::common_type::common_type;
 use goose_function::common_type::TypeInput;
-use goose_ir::col_ref;
-use goose_ir::next_column_id;
+use goose_function::common_type::common_type;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
+use goose_ir::col_ref;
+use goose_ir::next_column_id;
 
 use super::OutputSite;
 use super::OutputSites;

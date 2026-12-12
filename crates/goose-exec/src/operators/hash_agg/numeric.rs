@@ -36,16 +36,16 @@ use self::variance::merge_centered_i64;
 pub(super) use self::variance::merge_variance;
 pub(super) use self::variance::nonnegative_variance;
 pub(super) use self::variance::weighted_product;
+pub(super) use self::wide_decimal::DecimalGroupCounts;
+pub(super) use self::wide_decimal::SMALL_DECIMAL_GROUPS;
+use self::wide_decimal::SUM_OVERFLOW;
+use self::wide_decimal::SUM_VALID;
+pub use self::wide_decimal::WideDecimal;
 use self::wide_decimal::add_extreme;
 use self::wide_decimal::add_sum;
 use self::wide_decimal::narrow_magnitude_bound;
 use self::wide_decimal::stage_decimal_pair;
 use self::wide_decimal::update_small_decimal_groups;
-pub(super) use self::wide_decimal::DecimalGroupCounts;
-pub use self::wide_decimal::WideDecimal;
-pub(super) use self::wide_decimal::SMALL_DECIMAL_GROUPS;
-use self::wide_decimal::SUM_OVERFLOW;
-use self::wide_decimal::SUM_VALID;
 use super::AggSpec;
 use super::DecimalAverage;
 use super::HashAggMode;
@@ -1179,13 +1179,13 @@ impl NumericAcc {
             }))
         };
         let count_col = |vals: &[u64]| {
-            if let Some(&first) = vals.first() {
-                if vals[1..].iter().all(|&n| n == first) {
-                    return Arc::new(Vector::new_constant(
-                        ScalarValue::Int64(first as i64),
-                        vals.len(),
-                    ));
-                }
+            if let Some(&first) = vals.first()
+                && vals[1..].iter().all(|&n| n == first)
+            {
+                return Arc::new(Vector::new_constant(
+                    ScalarValue::Int64(first as i64),
+                    vals.len(),
+                ));
             }
             let mut out = goose_vector::MutableBuffer::with_capacity(vals.len());
             for &n in vals {

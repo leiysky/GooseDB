@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 use goose_ir::Partitioning;
@@ -26,11 +26,11 @@ use parking_lot::Mutex;
 use parking_lot::RwLock;
 use parking_lot::RwLockWriteGuard;
 
+use super::DistributedError;
 use super::protocol::BucketStat;
 use super::protocol::KeyRange;
 use super::protocol::OutgoingExchange;
 use super::transport::push_chunk_vectored;
-use super::DistributedError;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
