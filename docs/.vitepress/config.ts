@@ -132,7 +132,10 @@ export default defineConfig({
     },
     socialLinks: [{ icon: 'github', link: 'https://github.com/leiysky/GooseDB' }],
   },
-  transformPageData(pageData) {
+  transformPageData(pageData, { siteConfig }) {
+    const path = pageData.relativePath
+    const translation = path.startsWith('zh/') ? path.slice(3) : `zh/${path}`
+    pageData.frontmatter.hasTranslation = siteConfig.pages.includes(translation)
     if (/^(zh\/)?blog\//.test(pageData.relativePath)) {
       pageData.frontmatter.sidebar ??= false
       if (/^(zh\/)?blog\/2/.test(pageData.relativePath)) {

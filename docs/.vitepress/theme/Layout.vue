@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { useData, useRoute } from 'vitepress'
-import { computed, ref } from 'vue'
+import { dataSymbol, useData, useRoute } from 'vitepress'
+import { computed, provide, ref } from 'vue'
 import DefaultTheme from 'vitepress/theme-without-fonts'
 import BrandTitle from './components/BrandTitle.vue'
 import PaletteSwitch from './components/PaletteSwitch.vue'
@@ -10,7 +10,14 @@ import { defaultPalette, type Palette } from './palette'
 
 const palette = ref<Palette>(defaultPalette)
 const route = useRoute()
-const { lang } = useData()
+const data = useData()
+const { lang, frontmatter, theme } = data
+
+// Fall back to the other locale's home when this page has no translation.
+provide(dataSymbol, {
+  ...data,
+  theme: computed(() => ({ ...theme.value, i18nRouting: !!frontmatter.value.hasTranslation })),
+})
 
 const isBlogPost = computed(() => /^\/(zh\/)?blog\/2/.test(route.path))
 const blogLang = computed(() =>

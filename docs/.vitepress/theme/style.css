@@ -1482,6 +1482,15 @@ html.dark {
   .philosophy-grid { grid-template-columns: 1fr; }
 }
 
+/* Switch to the compact menu before links crowd the theme controls. */
+@media (min-width: 768px) and (max-width: 959px) {
+  .VPNav .VPNavBar .VPNavBarMenu,
+  .VPNav .VPNavBar .VPNavBarExtra,
+  .VPNav .VPNavBar .palette-desktop { display: none; }
+  .VPNav .VPNavBar .VPNavBarHamburger { display: flex; }
+  .VPNav #VPNavScreen { display: block; }
+}
+
 @media (max-width: 767px) {
   .palette-desktop { display: none; }
   .VPNavBar .DocSearch-Button { width: 38px; height: 34px; }
@@ -1923,7 +1932,7 @@ dialog.blog-sql-dlg::backdrop {
 }
 
 .is-blog-post .vp-doc table {
-  max-width: 780px;
+  max-width: min(100%, 780px);
   margin: 1.5rem auto;
 }
 
