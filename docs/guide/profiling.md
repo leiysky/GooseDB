@@ -28,6 +28,8 @@ A worker stage root can also have `metrics.fragment_reads`. This covers successf
 
 The query root reports `metrics.coordinator_parquet_footers` for reads outside worker fragments, including server-local execution. A worker stage reports `metrics.fragment_reads.parquet_footers`. Both count completed Parquet footer fetches through the object store. Compare `opens`, logical `ranges` and returned `bytes`. A footer larger than the initial tail adds one prefix range. Cached reads count here, so these bytes may overlap origin reads and must not be added to them. A new statement starts a new coordinator count. Repeated opens within that statement count again.
 
+A coordinator retry preserves completed footer reads within that statement. The profile merges successful fragments. For a TCP worker, use the attempt ID in its completion event to distinguish retries. In-process workers also report fragment reads when scan progress tracking is enabled.
+
 The worker logs the same counters per attempt in `fragment_finished`, using nanoseconds for durations. Use the execution, stage, fragment and attempt IDs to find an outlier. Upgrade workers and the coordinator together for this profile layout.
 
 ## 2. Offline HTML Operator Profiles (`goose sql --profile`)

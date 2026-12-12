@@ -46,6 +46,8 @@ Worker 的阶段根节点在完成远端读取后会记录 `metrics.fragment_rea
 
 查询根节点的 `metrics.coordinator_parquet_footers` 统计协调器本条语句在分片之外的读取，包括服务端本地执行。Worker 阶段的 `metrics.fragment_reads.parquet_footers` 单独统计分片。两者都记录 Parquet 读取器通过对象存储接口成功取得文件尾的次数 `opens`、逻辑范围数 `ranges` 和返回字节数 `bytes`。若文件尾大于首次预读范围，会多读一次缺少的前缀。缓存命中和重复打开也计入，不能与远端请求字节相加。
 
+协调器重试时会保留本条语句此前已完成的文件尾读取。执行剖析汇总成功分片的读数。对 TCP Worker，可按分片完成日志中的尝试 ID 区分重试。进程内分布式执行在开启扫描进度追踪时也会记录分片读数。
+
 Worker 的 `fragment_finished` 日志按执行尝试记录这些指标，耗时单位为纳秒。可按执行、阶段、分片和尝试 ID 排查慢分片。此版本需要同时升级协调器和 Worker。
 
 ## 2. 离线算子报告与 `goose profile` 采样剖析
