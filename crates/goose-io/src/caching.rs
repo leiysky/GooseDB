@@ -476,7 +476,8 @@ impl ObjectStore for LocalFileStore {
 }
 struct Flight {
     ready: ManualResetEvent,
-    result: OnceLock<Result<Bytes, IoError>>,
+    // Byte offset within the block. A non-admitting scan can return a partial block.
+    result: OnceLock<Result<(usize, Bytes), IoError>>,
 }
 type Flights = Mutex<HashMap<Vec<u8>, Arc<Flight>>>;
 struct Leader {
@@ -486,7 +487,10 @@ struct Leader {
 }
 impl Leader {
     fn finish(&self, result: Result<Bytes, IoError>) {
-        let _ = self.flight.result.set(result);
+        self.finish_at(0, result);
+    }
+    fn finish_at(&self, offset: usize, result: Result<Bytes, IoError>) {
+        let _ = self.flight.result.set(result.map(|bytes| (offset, bytes)));
         self.flight.ready.set();
     }
 }
@@ -1125,11 +1129,11 @@ impl CachingObjectStore {
         };
         let namespace = self.inner.authorized_cache_namespace_async(obj_key).await?;
         let namespace = namespace.as_deref();
-        let read_origin = |opts| {
+        let read_at = |opts, snapshot| {
             let bytes = ranges
                 .iter()
                 .fold(0u64, |n, r| n.saturating_add(r.len as u64));
-            let read = match pinned {
+            let read = match snapshot {
                 Some(expected) => self
                     .inner
                     .get_ranges_pinned_with_hint(obj_key, ranges, opts, hint, expected),
@@ -1139,6 +1143,7 @@ impl CachingObjectStore {
             };
             self.read_origin(bytes, read)
         };
+        let read_origin = |opts| read_at(opts, pinned);
         if let Some(expected) = pinned {
             verify_pinned_ranges(ranges, expected)?;
             if expected.version.is_none() {
@@ -1221,7 +1226,16 @@ impl CachingObjectStore {
                 let Ok(index) = u32::try_from(n) else {
                     return read_origin(opts).await;
                 };
-                blocks.entry(index).or_insert_with(|| block_keys(index));
+                // Several columns can overlap the same block. Retain their
+                // enclosing span so a bypass miss need not read its unused edges.
+                let start = n * size;
+                let lo = r.start.max(start);
+                let hi = end.min(start.saturating_add(size));
+                let (_, span) = blocks
+                    .entry(index)
+                    .or_insert_with(|| (block_keys(index), lo..hi));
+                span.start = span.start.min(lo);
+                span.end = span.end.max(hi);
             }
         }
         if blocks.is_empty() {
@@ -1244,7 +1258,7 @@ impl CachingObjectStore {
         let mut waiting = BTreeMap::new();
         {
             let mut flights = self.flights.lock();
-            for (index, key) in blocks {
+            for (index, (key, span)) in blocks {
                 let f = flights.entry(key.clone()).or_insert_with(|| {
                     let flight = Arc::new(Flight {
                         ready: Default::default(),
@@ -1260,7 +1274,7 @@ impl CachingObjectStore {
                     ));
                     flight
                 });
-                waiting.insert(index, f.clone());
+                waiting.insert(index, (f.clone(), span));
             }
         }
         // Enroll all keys before yielding. Complete owned fills before awaiting
@@ -1317,7 +1331,13 @@ impl CachingObjectStore {
                         self.record_cache_error("get", &err);
                     }
                 }
-                missing.push((leader, ByteRange::new(start, expected_len)));
+                let range = if matches!(refill, RefillMode::Bypass) {
+                    let (_, span) = &waiting[&index];
+                    ByteRange::new(span.start, (span.end - span.start) as usize)
+                } else {
+                    ByteRange::new(start, expected_len)
+                };
+                missing.push((leader, range));
             }
         }
         if !missing.is_empty() {
@@ -1383,8 +1403,8 @@ impl CachingObjectStore {
             let fills = missing.into_iter().map(|(leader, _)| leader).zip(data);
             if matches!(refill, RefillMode::Bypass) {
                 self.bypasses.fetch_add(1, Ordering::Relaxed);
-                for (leader, bytes) in fills {
-                    leader.finish(Ok(bytes));
+                for ((leader, bytes), hole) in fills.zip(&holes) {
+                    leader.finish_at((hole.start % size) as usize, Ok(bytes));
                 }
             } else if hint == CacheHint::ScanColumn {
                 self.publish_scan(fills, refill).await;
@@ -1423,11 +1443,24 @@ impl CachingObjectStore {
             }
         }
         let mut data = BTreeMap::new();
-        for (index, flight) in waiting {
+        for (index, (flight, span)) in waiting {
             flight.ready.wait().await;
             match flight.result.get().expect("finished flight").clone() {
-                Ok(bytes) => {
-                    data.insert(index, bytes);
+                Ok((offset, bytes)) => {
+                    // A concurrent leader may have requested a different span.
+                    // Never return partial data or mix it with another version.
+                    let start = u64::from(index) * size + offset as u64;
+                    if start > span.start || start + (bytes.len() as u64) < span.end {
+                        self.bypasses.fetch_add(1, Ordering::Relaxed);
+                        // This fallback can issue multiple GETs even for an unpinned
+                        // caller. Bind the entire batch to the observed version.
+                        let snapshot = ObjectReadMetadata {
+                            length,
+                            version: Some(version),
+                        };
+                        return read_at(opts, Some(snapshot)).await;
+                    }
+                    data.insert(index, (offset, bytes));
                 }
                 Err(error) if error.code == ErrorCode::Transport => {
                     self.bypasses.fetch_add(1, Ordering::Relaxed);
@@ -1448,8 +1481,8 @@ impl CachingObjectStore {
             let end = r.end().unwrap();
             let mut buffer = Vec::new();
             while pos < end {
-                let block = &data[&((pos / size) as u32)];
-                let offset = (pos % size) as usize;
+                let (base, block) = &data[&((pos / size) as u32)];
+                let offset = (pos % size) as usize - *base;
                 let n = block.len().saturating_sub(offset).min((end - pos) as usize);
                 if n == 0 {
                     exn::bail!(IoError::data_corruption(
