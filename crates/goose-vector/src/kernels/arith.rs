@@ -20,12 +20,12 @@ use goose_ir::DataType;
 use goose_ir::ScalarValue;
 
 use crate::bitmap::Bitmap;
+use crate::bitmap::combine_nulls;
 use crate::buffer::MutableBuffer;
 use crate::error::VectorError;
 use crate::kernels::cast::cast_vector;
 use crate::kernels::cmp::eval_comparison;
 use crate::kernels::cmp::eval_logical;
-use crate::kernels::combine_nulls;
 use crate::vector::DictionaryVector;
 use crate::vector::FlatVector;
 use crate::vector::Vector;

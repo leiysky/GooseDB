@@ -35,6 +35,16 @@ impl PartialEq for Bitmap {
 
 impl Eq for Bitmap {}
 
+/// Intersect two validity masks. A missing mask means every lane is valid.
+pub(crate) fn combine_nulls(a: Option<&Bitmap>, b: Option<&Bitmap>) -> Option<Bitmap> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(x), None) => Some(x.clone()),
+        (None, Some(y)) => Some(y.clone()),
+        (Some(x), Some(y)) => Some(x.bitwise_and(y)),
+    }
+}
+
 impl Bitmap {
     pub fn empty() -> Self {
         Self {

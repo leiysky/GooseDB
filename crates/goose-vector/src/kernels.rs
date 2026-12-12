@@ -41,6 +41,7 @@ pub use hash::hash_key_row;
 pub use hash::hash_vector;
 
 use crate::bitmap::Bitmap;
+use crate::bitmap::combine_nulls;
 use crate::buffer::MutableBuffer;
 use crate::error::VectorError;
 use crate::vector::FlatVector;
@@ -48,15 +49,6 @@ use crate::vector::StringViewBuilder;
 use crate::vector::Vector;
 
 pub const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
-
-pub(crate) fn combine_nulls(a: Option<&Bitmap>, b: Option<&Bitmap>) -> Option<Bitmap> {
-    match (a, b) {
-        (None, None) => None,
-        (Some(x), None) => Some(x.clone()),
-        (None, Some(y)) => Some(y.clone()),
-        (Some(x), Some(y)) => Some(x.bitwise_and(y)),
-    }
-}
 
 pub fn eval_unary_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
     if let Vector::Constant(c) = vec {
