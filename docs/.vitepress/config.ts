@@ -38,6 +38,7 @@ export default defineConfig({
     transformItems: (items) => sitemapItems(items, siteConfigRef!),
   },
   head: [
+    ['meta', { name: 'theme-color', content: '#0B0F17' }],
     ['script', { id: 'goose-docs-palette' }, paletteInitScript],
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
     ['link', { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/favicon-32.png' }],
@@ -45,8 +46,6 @@ export default defineConfig({
     ['link', { rel: 'apple-touch-icon', sizes: '180x180', href: '/apple-touch-icon-180.png' }],
     ['link', { rel: 'alternate', type: 'application/rss+xml', title: 'GooseDB Blog', href: '/feed.xml' }],
     ['link', { rel: 'alternate', type: 'application/rss+xml', title: 'GooseDB 博客', href: '/zh/feed.xml' }],
-    ['meta', { name: 'theme-color', media: '(prefers-color-scheme: light)', content: '#F8FAFC' }],
-    ['meta', { name: 'theme-color', media: '(prefers-color-scheme: dark)', content: '#0B0F17' }],
     ['meta', { property: 'og:site_name', content: 'GooseDB' }],
     ['meta', { property: 'og:image', content: `${SITE}/og-image-1200x630.png` }],
     ['meta', { property: 'og:image:width', content: '1200' }],
@@ -130,7 +129,7 @@ export default defineConfig({
         },
       },
     },
-    socialLinks: [{ icon: 'github', link: 'https://github.com/leiysky/GooseDB' }],
+    socialLinks: [{ icon: 'github', link: 'https://github.com/GeeseLabs/GooseDB' }],
   },
   transformPageData(pageData, { siteConfig }) {
     const path = pageData.relativePath

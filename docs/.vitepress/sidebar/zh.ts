@@ -35,7 +35,7 @@ export const navZh: DefaultTheme.NavItem[] = [
     items: [
       { text: '文档风格规范', link: '/zh/contributing/doc-style' },
       { text: '参与贡献 (EN)', link: '/contributing/' },
-      { text: '变更日志 (GitHub)', link: 'https://github.com/leiysky/GooseDB/blob/main/CHANGELOG.md' },
+      { text: '变更日志 (GitHub)', link: 'https://github.com/GeeseLabs/GooseDB/blob/main/CHANGELOG.md' },
     ],
   },
 ]

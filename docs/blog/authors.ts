@@ -25,7 +25,7 @@ export const AUTHORS: Record<string, Author> = {
     id: 'goosedb-team',
     name: 'GooseDB Developers',
     nameZh: 'GooseDB 开发团队',
-    github: 'https://github.com/leiysky/GooseDB',
+    github: 'https://github.com/GeeseLabs/GooseDB',
     role: 'Maintainers',
   },
   leiysky: {

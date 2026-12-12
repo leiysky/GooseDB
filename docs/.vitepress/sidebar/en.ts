@@ -36,7 +36,7 @@ export const navEn: DefaultTheme.NavItem[] = [
     items: [
       { text: 'Contributing', link: '/contributing/' },
       { text: 'Doc style guide', link: '/contributing/doc-style' },
-      { text: 'Changelog (GitHub)', link: 'https://github.com/leiysky/GooseDB/blob/main/CHANGELOG.md' },
+      { text: 'Changelog (GitHub)', link: 'https://github.com/GeeseLabs/GooseDB/blob/main/CHANGELOG.md' },
     ],
   },
 ]

@@ -263,7 +263,7 @@ const reproHref = computed(() =>
           }}
         </p>
       </div>
-      <div class="bench-legend" aria-label="Series legend">
+      <div class="bench-legend" :aria-label="lang === 'zh' ? '数据系列图例' : 'Series legend'">
         <span class="legend-item"><i class="swatch swatch-goose" aria-hidden="true" />GooseDB</span>
         <span class="legend-item"><i class="swatch swatch-duck" aria-hidden="true" />DuckDB {{ dataset.duckdb_version }}</span>
         <span v-if="slowerCount > 0" class="legend-item"><i class="swatch swatch-slower" aria-hidden="true" />{{ lang === 'zh' ? 'GooseDB 较慢' : 'GooseDB slower' }}</span>
@@ -444,7 +444,11 @@ const reproHref = computed(() =>
                 class="bar-hit"
                 tabindex="0"
                 :data-qidx="bar.idx"
-                :aria-label="`${bar.q.id}: GooseDB ${bar.q.goose_s}s, DuckDB ${bar.q.duck_s}s, ratio ${bar.q.ratio.toFixed(2)}x`"
+                :aria-label="
+                  lang === 'zh'
+                    ? `${bar.q.id}：GooseDB ${bar.q.goose_s}秒，DuckDB ${bar.q.duck_s}秒，比值 ${bar.q.ratio.toFixed(2)}倍`
+                    : `${bar.q.id}: GooseDB ${bar.q.goose_s}s, DuckDB ${bar.q.duck_s}s, ratio ${bar.q.ratio.toFixed(2)}x`
+                "
                 @mouseenter="activeId = bar.q.id"
                 @focus="activeId = bar.q.id"
                 @click="activeId = bar.q.id"

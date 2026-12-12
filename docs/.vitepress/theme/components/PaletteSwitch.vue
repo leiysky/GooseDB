@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useData } from 'vitepress'
-import { computed, onMounted, watch } from 'vue'
-import { defaultPalette, isPalette, paletteKey, palettes, type Palette } from '../palette'
+import { computed, nextTick, onMounted, watch } from 'vue'
+import { defaultPalette, isPalette, paletteKey, palettes, themeColors, type Palette } from '../palette'
 
 const palette = defineModel<Palette>({ required: true })
 const { isDark, lang } = useData()
@@ -13,16 +13,21 @@ function apply(mode: Palette) {
   const root = document.documentElement
   root.dataset.palette = mode
   root.classList.toggle('dark', mode === 'dark')
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', themeColors[mode])
 }
 
 function select(mode: Palette) {
   apply(mode)
-  try {
-    localStorage.setItem(paletteKey, mode)
-    localStorage.setItem('vitepress-theme-appearance', mode)
-  } catch {
-    // The selected palette still applies when browser storage is unavailable.
+  const persist = () => {
+    try {
+      localStorage.setItem(paletteKey, mode)
+      localStorage.setItem('vitepress-theme-appearance', mode)
+    } catch {
+      // The selected palette still applies when browser storage is unavailable.
+    }
   }
+  persist()
+  nextTick(persist)
 }
 
 watch(isDark, (dark) => {

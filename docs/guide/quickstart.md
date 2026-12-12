@@ -4,12 +4,21 @@ Query local Parquet, JSONL, CSV, and Iceberg files, persist `.goose` working set
 
 ## 1. Install or Build
 
-Prebuilt `goose` executables require zero runtime dependencies. To build the CLI or 11-symbol Arrow C/Python library (`goose.h`) from source (Rust 1.98+):
+Install the zero-dependency Python package (`dependencies = []`, Python 3.10+) and run a built-in query immediately:
 
 ```sh
+pip install pygoose
+python3 -c 'import pygoose; pygoose.sql("CALL tpch(6)").show()'
+```
+
+Prebuilt `goose` executables require zero runtime dependencies. To build the `goose` CLI or 11-symbol Arrow C/Python library (`goose.h`) from source, clone the repository (Rust 1.98+) and add `target/release` to your `PATH`:
+
+```sh
+git clone https://github.com/GeeseLabs/GooseDB.git
+cd GooseDB
 cargo build --locked --release -p goose-cli
 cargo build --locked --release -p goose-dataframe
-export PATH="$PWD/target/release:$PATH"
+export PATH="$PWD/target/release:$PATH"   # add to your shell profile to persist
 goose --version
 ```
 
