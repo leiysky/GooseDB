@@ -16,7 +16,7 @@ import { defineConfig, type SiteConfig } from 'vitepress'
 import { writeRssFeed } from './rss'
 import { navEn, sidebarEn } from './sidebar/en'
 import { navZh, sidebarZh } from './sidebar/zh'
-import { paletteInitScript } from './theme/palette'
+import { defaultPalette, paletteInitScript, themeColors } from './theme/palette'
 import { SITE, applySummaryDescription, seoHead, sitemapItems, writeLlmsTxt } from './seo'
 
 const DESCRIPTION_EN =
@@ -32,13 +32,13 @@ export default defineConfig({
   description: DESCRIPTION_EN,
   cleanUrls: true,
   lastUpdated: false,
-  appearance: 'dark',
+  appearance: defaultPalette,
   sitemap: {
     hostname: SITE,
     transformItems: (items) => sitemapItems(items, siteConfigRef!),
   },
   head: [
-    ['meta', { name: 'theme-color', content: '#0B0F17' }],
+    ['meta', { name: 'theme-color', content: themeColors[defaultPalette] }],
     ['script', { id: 'goose-docs-palette' }, paletteInitScript],
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
     ['link', { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/favicon-32.png' }],
