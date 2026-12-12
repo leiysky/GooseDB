@@ -110,6 +110,7 @@ impl ParquetTableSource {
                 filters,
                 runtime_filters,
                 morsel_size,
+                drivers,
                 owned,
             );
         }
@@ -223,6 +224,7 @@ impl ParquetTableSource {
         filters: &[Expr],
         runtime_filters: &[RuntimeFilter],
         morsel_size: usize,
+        drivers: usize,
         owned: Option<&[bool]>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         let m_size = morsel_size.max(1);
@@ -444,6 +446,24 @@ impl ParquetTableSource {
             } else {
                 (&mut local_bloom_state, &mut local_page_state)
             };
+            let excludes = |rg: &[Option<ColumnStats>]| {
+                sparse.excludes(rg)
+                    || can_prune_with_filters(&phys_zone_filters, &self.physical_schema, rg)
+            };
+            // Sending only some footers makes every file lazy. An owned file can still
+            // use the eager reader's bounded stride if it alone supplies enough groups
+            // after pruning. Never let a worker-local filter change a shared split list.
+            let threshold = parallel_row_group_threshold(drivers);
+            let whole_groups = owned.is_some()
+                && is_identity
+                && cf.rg_stats.len() >= threshold
+                && cf
+                    .rg_stats
+                    .iter()
+                    .filter(|rg| !excludes(rg))
+                    .take(threshold)
+                    .count()
+                    == threshold;
             self.plan_cached_file_row_groups(
                 cf,
                 &FileRowGroupPlan {
@@ -457,7 +477,7 @@ impl ParquetTableSource {
                     filter_feedback: feedback.as_ref(),
                     alignment: alignment.as_ref(),
                     m_size,
-                    whole_groups: false,
+                    whole_groups,
                     file_prefetch: enable_prefetch
                         && cf.resident_object().is_none()
                         && !crate::parquet_variant::has_nested_parquet_fields(&cf.metadata)
@@ -465,10 +485,7 @@ impl ParquetTableSource {
                             || !scan_filters.is_empty()
                             || !runtime_filters.is_empty()),
                 },
-                |rg| {
-                    sparse.excludes(rg)
-                        || can_prune_with_filters(&phys_zone_filters, &self.physical_schema, rg)
-                },
+                excludes,
                 bloom_state,
                 page_state,
                 &mut stats,

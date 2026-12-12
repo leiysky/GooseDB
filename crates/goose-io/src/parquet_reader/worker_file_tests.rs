@@ -36,18 +36,25 @@ const WORKERS: usize = 3;
 
 /// Writes `ROWS` ids starting at `first` and returns the file's length.
 fn write_ids(path: &std::path::Path, first: i64) -> u64 {
+    write_groups(path, first, 1)
+}
+
+fn write_groups(path: &std::path::Path, first: i64, groups: i64) -> u64 {
     let schema = Arc::new(parse_message_type("message t { REQUIRED INT64 id; }").unwrap());
     let file = std::fs::File::create(path).unwrap();
     let props = Arc::new(WriterProperties::builder().build());
     let mut writer = SerializedFileWriter::new(file, schema, props).unwrap();
-    let mut group = writer.next_row_group().unwrap();
-    let mut column = group.next_column().unwrap().unwrap();
-    column
-        .typed::<parquet::data_type::Int64Type>()
-        .write_batch(&(first..first + ROWS).collect::<Vec<_>>(), None, None)
-        .unwrap();
-    column.close().unwrap();
-    group.close().unwrap();
+    for offset in 0..groups {
+        let first = first + offset * ROWS;
+        let mut group = writer.next_row_group().unwrap();
+        let mut column = group.next_column().unwrap().unwrap();
+        column
+            .typed::<parquet::data_type::Int64Type>()
+            .write_batch(&(first..first + ROWS).collect::<Vec<_>>(), None, None)
+            .unwrap();
+        column.close().unwrap();
+        group.close().unwrap();
+    }
     writer.close().unwrap();
     std::fs::metadata(path).unwrap().len()
 }
@@ -157,4 +164,62 @@ fn worker_file_owners_open_only_their_own_footers() {
     assert_eq!(reported_files, FILES as usize + 1);
     ids.sort_unstable();
     assert_eq!(ids, (0..FILES * ROWS).collect::<Vec<_>>());
+}
+
+#[test]
+fn owned_lazy_groups_preserve_bounded_stride_and_parallelism() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("groups.parquet");
+    let size = write_groups(&path, 0, 4);
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let scan = ParquetStageScan {
+        hidden_virtual_cols: 0,
+        physical_schema: WireSchema::from(&schema),
+        hive_fields: vec![],
+        files: vec![ParquetStageFile {
+            key: path.to_string_lossy().into_owned(),
+            hive_values: vec![],
+            file_size: Some(size),
+            file_rows: None,
+            footer_blob_idx: None,
+        }],
+        pre_pruned_files: 0,
+        fallback_rows_per_file: 0,
+        fallback_bytes_per_file: 0,
+    };
+    let source = ParquetTableSource::from_stage_scan("t", scan, &[], Default::default()).unwrap();
+    let owned = |rows, drivers, filters: &[goose_ir::Expr]| {
+        source
+            .plan_worker_files(None, filters, &[], 0, rows, drivers, &mut |_| {
+                Some(vec![true])
+            })
+            .unwrap()
+            .unwrap()
+            .0
+    };
+    let whole = owned(50, 2, &[]);
+    assert_eq!(whole.len(), 4);
+    let mut ids = Vec::new();
+    for task in &whole {
+        for batch in source.read_morsel(task, 32).unwrap() {
+            let batch = batch.compact();
+            ids.extend((0..batch.num_rows).map(|row| match batch.get_row(row)[0] {
+                ScalarValue::Int64(id) => id,
+                ref other => panic!("unexpected {other:?}"),
+            }));
+        }
+    }
+    assert_eq!(ids, (0..4 * ROWS).collect::<Vec<_>>());
+    assert_eq!(owned(49, 2, &[]).len(), 12, "preserve the two-task bound");
+    assert_eq!(owned(50, 3, &[]).len(), 8, "too few groups for the drivers");
+    let filtered = [goose_ir::col("id").gte(goose_ir::lit(100_i64))];
+    assert_eq!(
+        owned(50, 2, &filtered).len(),
+        6,
+        "only three surviving groups"
+    );
+    let (shared, _) = source
+        .plan_morsels_for_drivers(None, &[], &[], 50, 2)
+        .unwrap();
+    assert_eq!(shared.len(), 8, "preserve shared range ownership");
 }
