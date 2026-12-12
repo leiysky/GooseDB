@@ -372,9 +372,15 @@ impl SqlBinder<'_> {
                 }
                 let conjuncts = split_conjunction(bound);
                 let mut residuals = Vec::new();
+                let mut can_extract = true;
                 for c in conjuncts {
-                    if let Some((l_eq, r_eq)) = extract_join_eq(&c, &left_key_set, &right_key_set) {
-                        on.push((l_eq, r_eq));
+                    // Hash keys run on the whole input, before residual guards.
+                    // Keep a fallible term and everything after it in evaluation order.
+                    can_extract &= c.is_infallible();
+                    if can_extract
+                        && let Some(pair) = extract_join_eq(&c, &left_key_set, &right_key_set)
+                    {
+                        on.push(pair);
                     } else {
                         residuals.push(c);
                     }
@@ -617,14 +623,13 @@ mod tests {
             unreachable!()
         };
         assert_eq!(*join_type, JoinType::Inner);
-        assert_eq!(keys(on), ["a=k", "b=b", "a=k"]);
-        assert_eq!(on[2].0.get_type(), DataType::Int64);
-        // One-sided, constant and mixed-side equalities are not join keys.
+        assert_eq!(keys(on), ["a=k", "b=b"]);
+        // The addition can overflow and must stay behind the guard.
         let residual: Vec<_> = split_conjunction(filter.clone().unwrap())
             .iter()
             .map(names)
             .collect();
-        assert_eq!(residual, ["c", "a", "a,k,a"]);
+        assert_eq!(residual, ["c", "a,k", "a", "a,k,a"]);
     }
 
     #[test]

@@ -94,7 +94,6 @@ fn grouped_decimal_scale() {
 }
 
 #[test]
-#[ignore = "known bug: COUNT_IF evaluates rows excluded by FILTER"]
 fn filtered_count_if() {
     assert_scalar(
         "SELECT COUNT_IF(10 DIV x > 1) FILTER (WHERE x <> 0) FROM (VALUES (0),(2)) t(x)",
@@ -103,7 +102,6 @@ fn filtered_count_if() {
 }
 
 #[test]
-#[ignore = "known bug: left join evaluates division on rows excluded by the guard"]
 fn guarded_outer_join() {
     assert_scalar(
         "SELECT r.k FROM (VALUES (0)) l(d) LEFT JOIN (VALUES (1::BIGINT)) r(k)

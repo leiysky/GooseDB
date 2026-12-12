@@ -156,9 +156,8 @@ impl SqlBinder<'_> {
     }
 
     /// `COUNT_IF(p)` is `COUNT(*) FILTER (WHERE p)`: it counts the rows where `p` is true.
-    /// A FILTER clause on the call narrows the rows further, to `p AND filter`. A row where
-    /// either predicate is NULL is not counted, and an empty input counts 0. With OVER it
-    /// is the window COUNT with the same filter.
+    /// An explicit FILTER selects rows before the argument can raise an error.
+    /// Both aggregate and window forms count only rows where both predicates are true.
     fn lower_count_if(
         &self,
         func: &Function,
@@ -174,9 +173,9 @@ impl SqlBinder<'_> {
             exn::bail!(SqlError::invalid_sql("COUNT_IF does not accept DISTINCT"));
         }
         let predicate = Self::locate_operand(self.lower_expr(arg, scope, aliases)?, arg);
-        let found = goose_function::type_check(predicate.clone(), &scope.schema())
-            .map_err(SqlError::from_function)?
-            .get_type();
+        let checked = goose_function::type_check(predicate.clone(), &scope.schema())
+            .map_err(SqlError::from_function)?;
+        let found = checked.get_type();
         if !matches!(found, DataType::Boolean | DataType::Null) {
             exn::bail!(
                 SqlError::type_mismatch(format!(
@@ -205,10 +204,18 @@ impl SqlBinder<'_> {
         };
         *filter = Some(Box::new(match filter.take() {
             None => predicate,
-            Some(narrowed) => UntypedExpr::BinaryExpr {
-                left: Box::new(predicate),
+            // Keep simple predicates eligible for the ordinary conjunction fast path.
+            Some(narrowed) if checked.is_infallible() => UntypedExpr::BinaryExpr {
+                left: narrowed,
                 op: BinaryOp::And,
-                right: narrowed,
+                right: Box::new(predicate),
+            },
+            // FILTER accepts only TRUE. AND would still evaluate its right side
+            // on NULL, including arguments that can fail on the excluded rows.
+            Some(narrowed) => UntypedExpr::Case {
+                operand: None,
+                when_then: vec![(*narrowed, predicate)],
+                else_expr: Some(Box::new(UntypedExpr::Literal(ScalarValue::Boolean(false)))),
             },
         }));
         Ok(count)
@@ -816,7 +823,7 @@ mod tests {
             // A FILTER clause narrows the counted rows to both predicates.
             (
                 "SELECT Count_If(a > 1) FILTER (WHERE e) FROM w",
-                "SELECT COUNT(*) FILTER (WHERE a > 1 AND e) FROM w",
+                "SELECT COUNT(*) FILTER (WHERE e AND a > 1) FROM w",
             ),
             (
                 "SELECT COUNT_IF(NULL) FROM w",
@@ -828,7 +835,7 @@ mod tests {
             ),
             (
                 "SELECT COUNT_IF(a > 1) FILTER (WHERE e) OVER () FROM w",
-                "SELECT COUNT(*) FILTER (WHERE a > 1 AND e) OVER () FROM w",
+                "SELECT COUNT(*) FILTER (WHERE e AND a > 1) OVER () FROM w",
             ),
         ] {
             assert_eq!(calls(count_if), calls(filtered), "{count_if}");
