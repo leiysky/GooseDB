@@ -1094,7 +1094,8 @@ mod tests {
             )
             .unwrap();
         let (_, first_job) = loss.get().expect("parent was released before the root ran");
-        assert_ne!(budget.distributed_execution_id(), Some(*first_job));
+        let next_job = budget.distributed_execution_id().expect("missing retry ID");
+        assert_ne!(next_job, *first_job);
         assert_eq!(published.load(Ordering::Relaxed), 1);
     }
 

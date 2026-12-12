@@ -801,6 +801,11 @@ pub(in super::super) fn release_attempts(
     instance_id: u64,
     attempts: Vec<u64>,
 ) {
+    // Name resolution is synchronous and can outlive the cleanup budget.
+    // Leave hostname-based workers to the normal end-of-job cleanup.
+    if addr.parse::<std::net::SocketAddr>().is_err() {
+        return;
+    }
     // Bound connection checkout, authentication and writes as well as
     // the response. Entering a deadline preserves a shorter query deadline.
     const LIMIT_MS: u64 = 100;

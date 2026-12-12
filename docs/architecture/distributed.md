@@ -56,7 +56,7 @@ By default, `goose worker` picks a free port and detects its outbound IP address
 
 ## Failure, retry and cancellation
 
-After a read-only stage commits, the coordinator can release a worker's retained TCP input when that stage was its only reader and none of its committed fragments can replay locally. Key filters use separate summaries. Shared inputs, live pipelines and candidates for broadcast promotion stay available. The coordinator sends each holder the job, worker instance and physical attempt IDs. A failed cleanup request leaves the frames for job cleanup. If a non-replayable output is lost, recovery still requires a fresh execution before publication.
+After a read-only stage commits, the coordinator can release a worker's retained TCP input when that stage was its only reader and none of its committed fragments can replay locally. Key filters use separate summaries. Shared inputs, live pipelines and candidates for broadcast promotion stay available. The coordinator sends each holder the job, worker instance and physical attempt IDs. To avoid synchronous name resolution on the critical path, only numeric socket addresses qualify. Hostname-based workers and failed requests fall back to end-of-job cleanup. If a non-replayable output is lost, recovery still requires a fresh execution before publication.
 
 **Retry from a checkpoint.** A job whose results are not yet published can be retried once if it is read-only and runs as a streaming or direct-push job. The retry restarts from a scan checkpoint (`ScanCheckpoint`). The retry always runs in materialized `batch` mode and never goes back to streaming retry.
 
