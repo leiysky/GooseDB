@@ -25,6 +25,15 @@ use goose_ir::timeline::{self};
 use super::DriverBlock;
 use super::ScopeTask;
 
+/// Per-tenant driver counters captured in a worker slot snapshot.
+#[derive(Clone, Debug)]
+pub struct DriverUsage {
+    pub tenant: String,
+    pub weight: u32,
+    pub service_ns: u64,
+    pub runnable: usize,
+}
+
 struct Pending {
     since: u64,
     state: &'static str,

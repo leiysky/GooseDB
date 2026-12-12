@@ -28,6 +28,7 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 use crate::error::ExecError;
+use crate::pool::DriverUsage;
 
 /// Stage admission is bounded by the handler pool and the worker's execution memory budget.
 pub fn worker_capacity(drivers: usize, stage_memory_bytes: Option<usize>) -> usize {
@@ -85,8 +86,6 @@ pub struct SlotEvent {
     pub occupied: usize,
     pub pending: usize,
 }
-
-pub use crate::pool::DriverUsage;
 
 #[derive(Clone, Debug)]
 pub struct SlotSnapshot {

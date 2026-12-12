@@ -32,6 +32,8 @@ use std::time::Duration;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
+pub(crate) use self::profiling::DriverUsage;
+
 thread_local! {
     static NODE_POOL: RefCell<Option<Arc<MorselThreadPool>>> = const { RefCell::new(None) };
     static NESTED_CPU: Cell<u64> = const { Cell::new(0) };
@@ -693,14 +695,6 @@ pub struct MorselThreadPool {
     state: Arc<PoolState>,
     num_workers: usize,
     worker_node: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct DriverUsage {
-    pub tenant: String,
-    pub weight: u32,
-    pub service_ns: u64,
-    pub runnable: usize,
 }
 
 impl MorselThreadPool {

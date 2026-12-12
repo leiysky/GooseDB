@@ -39,6 +39,7 @@ use crate::distributed::DistributedError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::planner::PhysicalPlan;
+use crate::pool::DriverUsage;
 
 /// Shared committed frame whose backing owner may hold a memory reservation.
 /// An incoming encoded RPC frame can expose its body without copying it.
@@ -2321,7 +2322,7 @@ impl WireMessage {
                 let count = r.collection_len()?;
                 let mut drivers = Vec::new();
                 for _ in 0..count {
-                    drivers.push(crate::distributed::slots::DriverUsage {
+                    drivers.push(DriverUsage {
                         tenant: r.str()?,
                         weight: r.u32()?,
                         service_ns: r.u64()?,
