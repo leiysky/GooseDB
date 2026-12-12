@@ -10,6 +10,6 @@
 #   region            = env("AWS_REGION")
 # }
 #
-# mount lake = iceberg("s3://my-bucket/warehouse") {
-#   secret = s3_creds
+# mount lake iceberg "s3://my-bucket/warehouse" {
+#   auth = secret.s3_creds
 # }

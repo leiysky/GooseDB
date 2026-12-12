@@ -54,6 +54,7 @@ pub(super) fn deferred_value(field: &str) -> &'static str {
 #[derive(Serialize)]
 pub struct Plan {
     pub database: Option<String>,
+    pub settings: BTreeMap<String, Value>,
     pub mounts: Vec<PlannedMount>,
     pub secrets: Vec<PlannedSecret>,
 }
@@ -187,6 +188,7 @@ impl Document {
         Ok(Inspection {
             plan: Plan {
                 database: spec.database,
+                settings: spec.settings,
                 mounts,
                 secrets,
             },

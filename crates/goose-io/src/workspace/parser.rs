@@ -425,6 +425,8 @@ pub(super) fn parse(
     };
     let mut secret_sites = BTreeMap::new();
     let mut mount_sites = BTreeMap::new();
+    let mut setting_sites = BTreeMap::new();
+    let mut use_site = None;
     p.advance()?;
     while !p.token.text.is_empty() {
         let site = p.token.offset;
@@ -434,12 +436,21 @@ pub(super) fn parse(
         let keyword = p.word(false)?;
         match keyword.as_str() {
             "use" => {
+                if mode == WorkspaceParseMode::File && use_site.is_some() {
+                    exn::bail!(p.error_at(site, "Duplicate use"));
+                }
+                use_site = Some(site);
                 spec.database = Some(p.word(true)?);
             }
             "set" => {
                 let key = p.word(true)?;
                 check_key(&key)
                     .map_err(|e| p.error_at(site, &format!("Setting '{key}': {}", e.message)))?;
+                if setting_sites.insert(key.clone(), site).is_some()
+                    && mode == WorkspaceParseMode::File
+                {
+                    exn::bail!(p.error_at(site, &format!("Duplicate set '{key}'")));
+                }
                 p.expect("=")?;
                 if let Some(layers) = layers.as_deref_mut() {
                     layers.overrides.insert(key.clone());
@@ -472,7 +483,7 @@ pub(super) fn parse(
             "secret" => {
                 let name = p.word(false)?;
                 let kind = p.word(false)?;
-                if mode == WorkspaceParseMode::File && spec.secrets.contains_key(&name) {
+                if mode == WorkspaceParseMode::File && secret_sites.contains_key(&name) {
                     exn::bail!(p.error_at(site, "Duplicate secret"));
                 }
                 let (options, _) = p.props(false, &kind, &name)?;
@@ -502,7 +513,7 @@ pub(super) fn parse(
                 {
                     uri = p.host_path_string(&uri)?;
                 }
-                if mode == WorkspaceParseMode::File && spec.mounts.contains_key(&name) {
+                if mode == WorkspaceParseMode::File && mount_sites.contains_key(&name) {
                     exn::bail!(p.error_at(site, "Duplicate mount"));
                 }
                 let (options, auth) = if p.token.text == "{" {
@@ -526,9 +537,15 @@ pub(super) fn parse(
         p.eat(";")?;
     }
     spec.validate_fields(posture).map_err(|e| {
-        let site = mount_sites
+        let site = setting_sites
             .iter()
-            .find_map(|(name, site)| e.message.contains(&format!("'{name}'")).then_some(*site))
+            .find_map(|(key, site)| e.message.contains(key).then_some(*site))
+            .or_else(|| use_site.filter(|_| e.message == "Invalid workspace catalog or namespace"))
+            .or_else(|| {
+                mount_sites.iter().find_map(|(name, site)| {
+                    e.message.contains(&format!("'{name}'")).then_some(*site)
+                })
+            })
             .unwrap_or(0);
         p.error_at(site, &e.message)
     })?;

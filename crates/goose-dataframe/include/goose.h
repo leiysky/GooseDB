@@ -100,6 +100,7 @@ typedef struct GooseDbOptions {
   uint64_t memory_limit_bytes;
   size_t num_threads;
   const char *scratch_dir;
+  /* Inline DSL or {"dsl":"...","base_dir":"/absolute/parent"} for a Goosefile. */
   const char *workspace_dsl;
   int allow_local_paths;
 } GooseDbOptions;
@@ -130,6 +131,7 @@ GOOSE_API void goose_db_close(GooseDatabase* db);
 /* NULL db opens a private in-memory database. Child sessions and streams retain it. */
 GOOSE_API GooseSession* goose_session_open(GooseDatabase* db, const GooseSessionOptions* options, const char** out_error);
 GOOSE_API void goose_session_close(GooseSession* session);
+/* Inline DSL edits the session. A Goosefile object as above uses file rules. */
 GOOSE_API int goose_session_apply_workspace(GooseSession* session, const char* dsl_text);
 /* Transfers ownership of stream on success and failure. */
 GOOSE_API int goose_session_import_arrow_stream(GooseSession* session, const char* table_name, struct ArrowArrayStream* stream);

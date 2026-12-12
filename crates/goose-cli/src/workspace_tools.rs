@@ -28,7 +28,7 @@ use serde_json::json;
 pub enum Tools {
     /// Validate declarations without opening mounts or resolving credentials
     Check(Inspect),
-    /// List declared mounts and credential sources
+    /// List declared settings, mounts and credential sources
     Plan(Inspect),
     /// Format the Goosefile on stdout
     Fmt {
@@ -155,6 +155,9 @@ fn plan_text(plan: &goose_io::workspace::document::Plan) -> String {
         plan.database.as_deref().unwrap_or("(session default)")
     )
     .unwrap();
+    for (key, value) in &plan.settings {
+        writeln!(text, "set {key} = {value}").unwrap();
+    }
     for mount in &plan.mounts {
         writeln!(
             text,

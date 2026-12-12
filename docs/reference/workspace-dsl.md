@@ -16,7 +16,7 @@ goose workspace fmt --check
 goose workspace fmt --write
 ```
 
-`check` validates declarations, references, endpoints and equal-scope conflicts offline. Nested scopes use the longest matching path prefix. `plan` lists mounts, statically known sample tables and credential sources. A directory or catalog with unknown contents is marked for runtime discovery. Expressions such as `env(...)` and `file(...)` are evaluated at execution time. Both commands accept `--format json` and omit credential values.
+`check` validates declarations, references, endpoints and equal-scope conflicts offline. Nested scopes use the longest matching path prefix. `plan` lists declared settings, mounts, statically known sample tables and credential sources. Its JSON `settings` object only includes values declared in the file. Use `.settings` in the REPL to see session overrides. A directory or catalog with unknown contents is marked for runtime discovery. Expressions such as `env(...)` and `file(...)` are evaluated at execution time. Both commands accept `--format json` and omit credential values.
 
 | Declaration | Trusted host (default) | Remote job |
 | --- | --- | --- |
@@ -62,7 +62,7 @@ mount demo sample "tpch" { sf = 0.1 }
 ```
 
 - `secret` and `mount` blocks are order-independent, checked with line/column diagnostics before execution, and allow `#` or `//` comments.
-- Relative paths in `mount ... goose`, `mount ... directory`, `file(...)`, `token_file`, and `credential_path` resolve relative to the `Goosefile` directory (`~` expands to home; URIs stay unchanged).
+- Local `goose`, `directory` and `iceberg` mounts resolve relative paths from the directory containing the Goosefile. The same rule applies to `file(...)`, `token_file` and `credential_path`. A leading `~` expands to the home directory. URIs stay unchanged.
 
 ## Grammar & Statements
 
@@ -75,7 +75,18 @@ mount demo sample "tpch" { sf = 0.1 }
 | `unmount <alias>` | REPL only | Remove a mount (restores built-in `sample` if shadowed) |
 | `unset <key>` | REPL only | Clear a session setting |
 
-`set` configures session settings such as `timezone` and `stage_execution_mode` (`"auto"` default, `"interactive"` low-latency pipelined MPP, or `"batch"` stage-materialized replay & AQE), and rejects startup resource keys (`threads`, `num_threads`, `memory_limit`, `memory_limit_bytes`, `scratch_dir`, `cache_dir`, `cache_disk`, `cache_memory`, `scale_out_threshold`, including `goose.`/`GOOSE_` prefixes) and tenant keys (`tenant`, `tenant_id`, `tenant_weight`, `goose.tenant*`, `goose_tenant*`).
+Each file accepts one `use` declaration and one `set` per key. Repeating a key reports the location of the second declaration. Interactive edits can replace earlier values.
+
+| Session setting | Accepted values |
+| --- | --- |
+| `stage_execution_mode` | `"auto"` (default), `"interactive"` for pipelined execution, or `"batch"` for materialized stages and replay |
+| `max_inflight_reads` | Positive 32-bit integer |
+| `max_cell_input_rows` | Positive integer |
+| `max_cell_input_bytes` | Positive byte count or size string such as `"128MiB"` |
+| `timezone` | Nonempty string |
+| `custom.<name>` | Application value, either a scalar or a list of scalars |
+
+Unknown keys fail validation in Goosefiles, interactive edits and job JSON. For application variables, rename both the declaration and the lookup, for example from `enabled` to `custom.enabled`. Use `secret` for credentials because settings appear in inspection output. Configure startup resources at launch and tenant identity through the session or coordinator.
 
 ### Value & Reference Expressions (scalars, `[scalar, ...]` lists, or references)
 

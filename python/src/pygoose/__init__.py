@@ -32,7 +32,7 @@ from ._ffi import GooseError
 from ._params import Parameters as _Parameters, prepare as _prepare, statements as _statements, read_sources as _read_sources
 from ._frames import Arguments as _Arguments, TableBinding as _TableBinding, ArrayReader as _ArrayReader
 from ._stream import QueryResult, SchemaField, capsule_pointer as _capsule_pointer
-from ._workspace import read_workspace as _workspace
+from ._workspace import embedded_workspace as _workspace
 
 if TYPE_CHECKING:  # resolved lazily at runtime, but visible to type checkers
     from ._remote import Job, RemoteSession
@@ -299,7 +299,7 @@ class Session(_Handle):
             return job
 
     def apply_workspace(self, workspace):
-        text = _encode(_workspace(workspace, local=not self._read_only), "workspace")
+        text = _encode(_workspace(workspace), "workspace")
         with self._borrow() as handle:
             self._check(self._lib.goose_session_apply_workspace(handle, text), handle)
 

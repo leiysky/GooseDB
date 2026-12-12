@@ -72,6 +72,10 @@ docker build --target cabi --output dist .   # exports Linux libgoose_dataframe.
 4. **Observe, cancel & inspect errors**: Poll `goose_session_progress` (`GooseProgress`, including `remaining_table_bytes`) or call `goose_session_cancel` concurrently from another thread. When a session call returns `-1`, inspect human-readable text via `goose_session_last_error` or structured diagnostics (`error`, `error_code`, `category`, `retryable`, `context`, `causes`, `truncated`) via `goose_session_last_error_json`.
 5. **Close cleanly**: After all concurrent calls and streams finish, release handles with `goose_session_close` and `goose_db_close`.
 
+### Workspace input
+
+Both `GooseDbOptions.workspace_dsl` and `goose_session_apply_workspace` accept inline DSL. For a file, pass a UTF-8 JSON object containing the original source and the absolute directory containing the file, for example `{"dsl":"mount lake iceberg \"./warehouse\"","base_dir":"/project"}`. File inputs follow the [Goosefile rules](/reference/workspace-dsl). The caller's existing path restrictions still apply.
+
 ### Minimal C11 Example
 
 ```c

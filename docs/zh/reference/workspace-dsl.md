@@ -20,7 +20,7 @@ goose workspace fmt --check
 goose workspace fmt --write
 ```
 
-`check` 在离线状态下校验声明语法、引用关系、存储端点及同作用域冲突（嵌套路径作用域按最长前缀匹配）。`plan` 列出所有挂载、静态已知的内置示例表以及凭据来源；内容需在运行期发现的目录或外部 Catalog 会显式标记为运行时发现。`env(...)` 与 `file(...)` 等宿主表达式推迟到执行期求值；`check` 与 `plan` 均支持 `--format json` 且绝不输出凭据明文。
+`check` 在离线状态下校验声明语法、引用关系、存储端点及同作用域冲突（嵌套路径作用域按最长前缀匹配）。`plan` 列出声明的设置、挂载、静态已知的内置示例表以及凭据来源。JSON 中的 `settings` 只包含文件里声明的值。可在 REPL 中用 `.settings` 查看会话覆盖后的值。内容需在运行期发现的目录或外部 Catalog 会显式标记为运行时发现。`env(...)` 与 `file(...)` 等宿主表达式推迟到执行期求值；`check` 与 `plan` 均支持 `--format json` 且绝不输出凭据明文。
 
 | 声明项 | 受信任宿主机（默认 `trusted`） | 远程作业（`--posture remote`） |
 | --- | --- | --- |
@@ -70,7 +70,7 @@ mount demo sample "tpch" { sf = 0.1 }
 ```
 
 - `secret` 与 `mount` 块与声明顺序无关，执行前会统一完成带精确行列号的静态校验，并支持 `#` 与 `//` 行注释。
-- `mount ... goose`、`mount ... directory`、`file(...)`、`token_file` 与 `credential_path` 中的相对路径均相对于该 `Goosefile` 所在目录解析（`~` 展开为用户主目录，远程 URI 保持不变）。
+- `mount ... goose`、`mount ... directory`、`mount ... iceberg`、`file(...)`、`token_file` 与 `credential_path` 中的相对路径均相对于该 `Goosefile` 所在目录解析（`~` 展开为用户主目录，远程 URI 保持不变）。
 
 ## 语法与顶层语句
 
@@ -83,7 +83,18 @@ mount demo sample "tpch" { sf = 0.1 }
 | `unmount <alias>` | 仅限 REPL | 移除挂载（若遮蔽了内置 `sample` 目录，移除后自动恢复内置 `sample`） |
 | `unset <key>` | 仅限 REPL | 清除会话级变量覆写 |
 
-`set` 用于配置 `timezone` 与 `stage_execution_mode`（默认 `"auto"`、低延迟流水线 MPP `"interactive"`，或阶段物化重放与 AQE `"batch"`）等会话变量。启动级资源键（`threads`、`num_threads`、`memory_limit`、`memory_limit_bytes`、`scratch_dir`、`cache_dir`、`cache_disk`、`cache_memory`、`scale_out_threshold`，含 `goose.` / `GOOSE_` 前缀）以及租户键（`tenant`、`tenant_id`、`tenant_weight`、`goose.tenant*`、`goose_tenant*`）均在 `set` 中明确拒绝。
+每份文件最多声明一次 `use`，每个键只能 `set` 一次。重复声明时，错误会指向第二处声明。交互式编辑可以覆盖先前的值。
+
+| 会话设置 | 允许的值 |
+| --- | --- |
+| `stage_execution_mode` | 默认值 `"auto"`、流水线执行 `"interactive"` 或阶段物化与重放 `"batch"` |
+| `max_inflight_reads` | 正的 32 位整数 |
+| `max_cell_input_rows` | 正整数 |
+| `max_cell_input_bytes` | 正整数字节数或大小字符串，如 `"128MiB"` |
+| `timezone` | 非空字符串 |
+| `custom.<name>` | 应用自定义的标量或标量列表 |
+
+Goosefile、交互式编辑和作业 JSON 均拒绝未知设置。自定义变量的声明和读取都要加上前缀，例如将 `enabled` 改为 `custom.enabled`。检查输出中可以看到设置值，请使用 `secret` 保存凭据。启动资源在进程启动时配置，租户身份通过会话或协调器配置。
 
 ### 值与引用表达式
 

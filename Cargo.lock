@@ -1467,6 +1467,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snap",
+ "strsim",
  "subtle",
  "tempfile",
  "tokio",

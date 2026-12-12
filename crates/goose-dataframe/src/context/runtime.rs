@@ -773,7 +773,7 @@ impl SessionContext {
         };
         let spec = self
             .workspace()
-            .overlay_dsl(dsl, mode, posture)
+            .overlay_embedded(dsl, mode, posture)
             .map_err(DataFrameError::from_io)?;
         self.apply_workspace(&spec, posture)
     }

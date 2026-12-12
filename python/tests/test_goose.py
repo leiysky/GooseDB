@@ -544,9 +544,37 @@ class DatabaseTest(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
+    def test_iceberg_workspace_uses_the_file_directory_on_open_and_apply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            for parent, value in ((project, 42), (root, 99)):
+                warehouse = parent / "warehouse"
+                warehouse.mkdir()
+                with goose.connect(workspace=f'mount lake iceberg "{warehouse.as_posix()}"') as db:
+                    db.sql("CREATE TABLE lake.sales.trial (id BIGINT)").fetchall()
+                    db.sql(f"INSERT INTO lake.sales.trial VALUES ({value})").fetchall()
+            file = project / "Goosefile"
+            file.write_text('mount lake iceberg "./warehouse"\nuse lake.sales', encoding="utf-8")
+            previous = Path.cwd()
+            try:
+                os.chdir(root)
+                with goose.connect(workspace=file) as db, db.session() as session:
+                    self.assertEqual(session.sql("SELECT id FROM trial").fetchall(), [(42,)])
+                with goose.connect() as db:
+                    db.apply_workspace(file)
+                    self.assertEqual(db.sql("SELECT id FROM trial").fetchall(), [(42,)])
+                with goose.connect(allow_local_paths=False) as db:
+                    with self.assertRaises(goose.GooseError):
+                        db.apply_workspace(file)
+            finally:
+                os.chdir(previous)
+
     def test_local_and_remote_workspace_secret_paths(self):
         from pygoose._remote import workspace_spec
-        from pygoose._workspace import read_workspace
+        from pygoose._workspace import embedded_workspace
+        import json
 
         dsl = ('secret catalog bearer {token_file="token"}\n'
                'secret storage gcs {credential_path="creds.json"}\n')
@@ -554,11 +582,21 @@ class DatabaseTest(unittest.TestCase):
             config = Path(tmp).resolve()
             workspace = config / "Goosefile"
             workspace.write_text(dsl, encoding="utf-8")
-            embedded = workspace_spec(read_workspace(workspace))["secrets"]
-            self.assertEqual(embedded["catalog"]["token_file"], str(config / "token"))
-            self.assertEqual(embedded["storage"]["credential_path"], str(config / "creds.json"))
-            self.assertEqual(read_workspace(dsl), dsl)
+            self.assertEqual(json.loads(embedded_workspace(workspace)), {"dsl": dsl, "base_dir": str(config)})
+            self.assertEqual(embedded_workspace(dsl), dsl)
             self.assertEqual(workspace_spec(workspace), workspace_spec(dsl))
+
+    def test_workspace_file_duplicates_are_not_interactive_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Goosefile"
+            for statement in ("use sample.tpch", 'set stage_execution_mode = "batch"'):
+                repeated = f"{statement}\n{statement}"
+                path.write_text(repeated, encoding="utf-8")
+                with goose.connect() as local, goose.connect("http://localhost") as remote:
+                    for db, error in ((local, goose.GooseError), (remote, ValueError)):
+                        with self.assertRaisesRegex(error, "Duplicate"):
+                            db.apply_workspace(path)
+                        db.apply_workspace(repeated)
 
     def test_parameter_edges_and_workspace_paths(self):
         values = [False, -(1 << 63), (1 << 63)-1, "你好", b"", bytearray(b"hi"), memoryview(b"hi")]
