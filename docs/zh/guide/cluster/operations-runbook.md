@@ -44,7 +44,7 @@ kubectl apply -f deploy/k8s/keda-scaledobject.yaml
 - **存活与就绪探针**：Coordinator 暴露 `GET /healthz`（进程存活）与 `GET /readyz`（工作区加载完成且就绪；进入优雅排空后立即返回非就绪状态以便网关摘流）。
 - **受限 Pod 安全标准（`restricted`）**：启用 `runAsNonRoot: true`、UID/GID `10001`、`seccompProfile: RuntimeDefault`、`readOnlyRootFilesystem: true`、`allowPrivilegeEscalation: false`、`capabilities.drop: [ALL]`，并将密钥卷权限设为 `0400`。
 - **零停机滚动更新**：配置 `RollingUpdate`（`maxUnavailable: 0`、`maxSurge: 1`）、`SIGTERM` 前执行 `preStop: sleep 5`，以及 `terminationGracePeriodSeconds: 40`（大于 `goose` 默认的 `--drain-timeout-secs 25`）。
-- **cgroup 自动定容**：Worker 默认省略 `--threads` 与 `--memory-limit`，使执行线程数、算子内存池（容器上限的 `50%` 平分给 4 个槽位）与 Shuffle 收件箱上限（容器上限的 `15%`）随 Pod 资源规格自动缩放。
+- **cgroup 自动定容**。Worker 省略 `--threads` 和 `--memory-limit` 时会自动计算线程数与共享内存池大小。检测到 cgroup 上限时，共享内存池通常使用该上限的 50%，Shuffle 收件箱最多使用该上限的 15%。
 - **网络策略隔离（`networkpolicy.yaml`）**：Worker RPC 端口 `9001` 仅允许 `app: goose-coordinator` 与同集群 `app: goose-worker` Pod 访问；Coordinator 端口 `8080` 承载客户端 API、Web Console、健康探针与 Worker 心跳注册。
 
 ## 3. 零停机升级与协议兼容性
@@ -97,11 +97,15 @@ curl -X POST http://goose-coordinator:8080/api/v1/admin/workers/goose-worker-abc
 jq -Rc 'fromjson? | select(.event != null)' coordinator.stderr > coordinator.jsonl
 ```
 
-节点启动事件会记录服务版本、线程数、内存上限、文件描述符上限与 `--scratch-dir` 所在文件系统的可用字节数；Worker 启动事件还会列出共享内存池、Shuffle 收件箱预算与默认单阶段内存上限（`null` 表示无上限或不适用）。排查某条分布式作业时，按以下顺序跨节点关联事件：
+Coordinator 的 `GOOSE_AQE_DISABLE`、`GOOSE_AQE_SWAP_BUILD`、`GOOSE_SHUFFLE_PROFILE` 和 `GOOSE_PROFILE_TASK_DETAILS` 只接受 `0` 或 `1`。对象存储 Shuffle 需要非空的 `--shuffle-uri` 或远程仓库。Worker 自动计算收件箱容量，请移除不支持的 `GOOSE_SHUFFLE_INBOX_LIMIT`。
+
+启动事件包括 `slot_capacity`、Worker 共享池、Shuffle 收件箱、单阶段预算、文件描述符上限与临时盘可用空间。`scratch_configured` 只表示是否配置了临时目录，不输出路径。预算为 `null` 表示无上限或不适用。
+
+先看 `job_limits.context` 里的请求值、调用方配额和作业上限，再看 `execution_started.context` 里的执行模式、Shuffle 策略、广播与自适应查询执行（AQE）参数。Worker 的 `fragment_finished.context` 会给出下发值、实际生效字节数和限制来源。若多个上限相等，优先标记下发值，其次标记显式 Worker 上限。以上对象只记录选定的资源参数和模式，排除 SQL、凭据、路径和环境变量。
 
 1. **核对调度决策（`scheduling_decision`）**：按公开的 `job_id` 检索该记录，查看候选节点与最终选定的 Worker 列表，同时核对请求并行度、实际获批宽度、租用槽位数以及被排除的节点原因。
 2. **排查缺失或离线节点**：若目标 Worker 未被选中，比对其注册代数与 `worker_offline` 或 `worker_probe_failed` 事件（心跳超时与传输层探测失败具有不同原因码）。Worker 会记录失败心跳及是否触发重新注册；结合 Worker 的 `registration_failed` 与 Coordinator 告警中的 Worker ID 和 HTTP 状态码，即可定位底层探测错误码与 OS `errno`（正常心跳不会逐周期刷屏）。
-3. **跨节点追踪分片（`execution_id`）**：从 Coordinator 的 `execution_started.execution_id` 关联到各 Worker 本地日志。每条 `fragment_dispatch` 记录标明阶段号、逻辑分片、目标 RPC 地址与重放标记（`replay`）；Worker 以相同的 `execution_id` 记录分片启动与终态结果（当前事件不可用的字段输出为 JSON `null`）。
+3. 用 `execution_id`、`stage`、`fragment` 和 `attempt` 关联 `fragment_dispatch`、`fragment_started` 和 `fragment_finished`。支持重放的末端分片也携带本次尝试的 ID，不支持独立重放时两侧可以同时为 `null`。通过 `execution_started` 反查作业 ID。末端分片的尝试 ID 涉及协议布局变更，升级时要按上文步骤配套更新 Coordinator 和 Worker。
 4. **审视成功执行的资源水位**：检查输出行数、算子输出字节、扫描字节、耗时微秒数、落盘字节与峰值内存。在 Linux 上，文件描述符峰值（FD peak）在分片边界及执行期间约每 `100 ms` 对进程级 `/proc/self/fd` 采样一次（自动扣除采样自身打开的描述符；并发分片共享进程级计数，不支持的平台输出 `null`）。
 5. **定位失败与恢复事件**：将终态错误码与 OS `errno` 关联至对应的资源事件——文件类别会明确区分保留交换帧、接收端批次、算子溢写文件与数据源文件，传输探测错误则定位具体套接字；恢复记录会标明触发的是单阶段分片重放（Fragment Replay）还是整作业重试。
 

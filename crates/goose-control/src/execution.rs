@@ -1316,9 +1316,32 @@ pub(crate) fn summarize_batches(
 fn log_dispatch(job: u64, execution: u64, observation: goose_exec::config::DispatchEvent<'_>) {
     use goose_exec::config::DispatchEvent;
     match observation {
-        DispatchEvent::Started => goose_io::execution_log::event("execution_started", || {
+        DispatchEvent::Started {
+            stage_execution_mode,
+            shuffle_mode,
+            shuffle_wire_compression,
+            memory_limit_bytes,
+            remote_stage_memory_limit_bytes,
+            broadcast_threshold_bytes,
+            aqe_enabled,
+            aqe_broadcast_join_threshold_bytes,
+            aqe_target_stage_bytes_per_worker,
+            pipeline_overlap_enabled,
+        } => goose_io::execution_log::event("execution_started", || {
             serde_json::json!({
-                "job_id":job, "execution_id":execution
+                "job_id":job, "execution_id":execution,
+                "context":{
+                    "stage_execution_mode":stage_execution_mode.as_str(),
+                    "shuffle_mode":format!("{shuffle_mode:?}"),
+                    "shuffle_wire_compression":format!("{shuffle_wire_compression:?}"),
+                    "memory_limit_bytes":memory_limit_bytes,
+                    "remote_stage_memory_limit_bytes":remote_stage_memory_limit_bytes,
+                    "broadcast_threshold_bytes":broadcast_threshold_bytes,
+                    "aqe_enabled":aqe_enabled,
+                    "aqe_broadcast_join_threshold_bytes":aqe_broadcast_join_threshold_bytes,
+                    "aqe_target_stage_bytes_per_worker":aqe_target_stage_bytes_per_worker,
+                    "pipeline_overlap_enabled":pipeline_overlap_enabled
+                }
             })
         }),
         DispatchEvent::LayoutRepair {

@@ -590,6 +590,9 @@ pub enum WireMessage {
     ResultCredit,
     StopResultStream,
     RunStage {
+        // Producers carry the attempt in OutgoingExchange. A result fragment has
+        // no exchange but still needs its replay identity on the worker.
+        root_attempt: Option<u64>,
         stream_results: bool,
         job_id: u64,
         stage_id: u64,
@@ -1313,8 +1316,8 @@ fn read_shuffle_counters(
 }
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3M9 adds the `RightSemi` join type to physical plans.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M9");
+/// X3MA carries the attempt ID on result fragments without an outgoing exchange.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3MA");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1751,6 +1754,7 @@ impl WireMessage {
             WireMessage::ResultCredit => w.u8(Self::RESULT_CREDIT_TAG),
             WireMessage::StopResultStream => w.u8(Self::STOP_RESULT_STREAM_TAG),
             WireMessage::RunStage {
+                root_attempt,
                 stream_results,
                 job_id,
                 stage_id,
@@ -1778,6 +1782,9 @@ impl WireMessage {
                 write_object_store_shuffle(&mut w, incoming_shuffle);
                 write_incoming_exchanges(&mut w, incoming_exchanges);
                 w.bool(*stream_results);
+                if outgoing.is_none() {
+                    w.opt_u64(*root_attempt);
+                }
                 write_stage_tail(
                     &mut w,
                     split_policy.as_ref(),
@@ -2188,6 +2195,11 @@ impl WireMessage {
                         "Invalid result stream flag"
                     )),
                 };
+                let root_attempt = if outgoing.is_none() {
+                    r.opt_u64()?
+                } else {
+                    None
+                };
                 let tail = read_stage_tail(&mut r)?;
                 if stream_results && outgoing.is_some() {
                     exn::bail!(DistributedError::data_corruption(
@@ -2195,6 +2207,7 @@ impl WireMessage {
                     ));
                 }
                 Ok(WireMessage::RunStage {
+                    root_attempt,
                     stream_results,
                     job_id,
                     stage_id,

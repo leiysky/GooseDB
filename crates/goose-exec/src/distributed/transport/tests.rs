@@ -237,6 +237,7 @@ fn stage_rpc_stops_waiting_for_a_silent_worker_at_the_query_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let msg = WireMessage::RunStage {
+        root_attempt: None,
         stream_results: false,
         job_id: 1,
         stage_id: 1,
@@ -733,6 +734,7 @@ fn stage_pool_prevents_shuffle_deadlock_above_rpc_pool_size() {
                 write_frame(
                     &mut stream,
                     &WireMessage::RunStage {
+                        root_attempt: None,
                         stream_results: false,
                         job_id: i as u64 + 1,
                         stage_id: 1,

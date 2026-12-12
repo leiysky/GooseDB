@@ -618,7 +618,24 @@ impl Coordinator {
                 goose_vector::ScanByteBudget::current().set_cpu_workers(worker_addrs);
                 goose_vector::ScanByteBudget::current().set_distributed_execution_id(job_id);
                 if let Some(observer) = config.dispatch_observer {
-                    (observer.emit)(observer.job, job_id, crate::config::DispatchEvent::Started);
+                    (observer.emit)(
+                        observer.job,
+                        job_id,
+                        crate::config::DispatchEvent::Started {
+                            stage_execution_mode: config.stage_execution_mode,
+                            shuffle_mode: config.shuffle_mode,
+                            shuffle_wire_compression: config.shuffle_wire_compression,
+                            memory_limit_bytes: config.memory_limit_bytes,
+                            remote_stage_memory_limit_bytes: config.remote_stage_memory_limit_bytes,
+                            broadcast_threshold_bytes: config.broadcast_threshold_bytes,
+                            aqe_enabled: config.aqe_enabled,
+                            aqe_broadcast_join_threshold_bytes: config
+                                .aqe_broadcast_join_threshold_bytes,
+                            aqe_target_stage_bytes_per_worker: config
+                                .aqe_target_stage_bytes_per_worker,
+                            pipeline_overlap_enabled: config.pipeline_overlap_enabled,
+                        },
+                    );
                 }
                 if worker_addrs.is_empty() {
                     exn::bail!(DistributedError::internal(
@@ -1517,7 +1534,7 @@ impl Coordinator {
             let msg = if let Some(sink) = sink {
                 request!(RunSinkStage,run_id:sink.run_id.to_owned(),sink_credentials:sink.credentials.to_vec())
             } else {
-                request!(RunStage,outgoing:out_opt,stream_results:stream_results)
+                request!(RunStage,outgoing:out_opt,stream_results:stream_results,root_attempt:None)
             };
 
             let (actual, resp) = if materialized {

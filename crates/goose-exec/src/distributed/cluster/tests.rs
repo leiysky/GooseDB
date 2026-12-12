@@ -118,6 +118,7 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
         incoming_exchanges: vec![super::IncomingExchangeSpec::assigned(7, 1, false, vec![0])],
         incoming_shuffle: None,
         outgoing: None,
+        root_attempt: None,
         stream_results: false,
         stage_scans: Vec::new(),
         split_policy: None,

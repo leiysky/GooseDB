@@ -14,7 +14,9 @@ GooseDB 通过双活无状态 Coordinator（`goose serve`）与弹性直连 Work
 
 Coordinator 与 Worker 拥有各自独立的内存池，使轻量网关节点也能调度大内存计算节点。以 `--memory-limit 128MiB` 启动的 Coordinator 可将执行阶段派发到预算为 1,280 MiB 的 Worker，阶段默认可使用该 Worker 的完整配额。
 
-提交作业时可通过 `limits.memory_limit`（字节数）限制单个阶段的内存上限，实际生效值受调用方配额与 Worker 自身上限共同约束。例如传入 `536870912` 会将该阶段在每个 Worker 上的预算限制为 512 MiB。
+Worker 的并发阶段共享内存池。该池通常使用 cgroup 内存上限的一半，未检测到 cgroup 限额时使用主机内存的一半。省略 `--memory-limit` 时，每个阶段都能使用共享池。显式指定的 Worker 阶段上限必须为正，且不能超过共享池容量，否则 Worker 会在注册前报错，列出请求值和可用上限。
+
+作业的 `limits.memory_limit` 按字节限制每个 Worker 的单阶段内存。调用方配额和各 Worker 自身上限仍可进一步收紧预算。
 
 分布式作业完成后，JSON 剖析结果的顶层包含 `stage_memory` 数组。每条记录列出阶段 ID、请求上限（未指定时为 `null`）以及参与 Worker 上报的实际生效上限（无上限内存池为 `null`）；该预算同时覆盖算子与交换缓冲区，且同一 Worker 上的并发阶段共享进程总预算。
 

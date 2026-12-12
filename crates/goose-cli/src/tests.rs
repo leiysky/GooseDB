@@ -450,6 +450,47 @@ fn allows_sql_comments_starting_with_double_hyphen_in_command_flag() {
 }
 
 #[test]
+fn coordinator_validates_execution_switches_and_shuffle_root() {
+    let resolve = |args: &[&str]| {
+        let cli = Cli::try_parse_from(["goose", "serve"].into_iter().chain(args.iter().copied()))
+            .unwrap();
+        let Command::Serve(serve) = cli.command else {
+            unreachable!()
+        };
+        crate::serve::resolve_serve_config(&serve, &ServerConfigFile::default())
+    };
+    let host = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_AQE_DISABLE", "1")
+        .build();
+    let _guard = host.enter();
+    assert!(resolve(&[]).is_ok());
+    assert!(resolve(&["--shuffle-mode", "object-store"]).is_err());
+    assert!(resolve(&["--shuffle-mode", "object-store", "--shuffle-uri", " "]).is_err());
+    assert!(resolve(&["--shuffle-mode", "object-store", "s3://example/data"]).is_ok());
+    assert!(
+        resolve(&[
+            "--shuffle-mode",
+            "object-store",
+            "--shuffle-uri",
+            "s3://example/data"
+        ])
+        .is_ok()
+    );
+    for key in [
+        "GOOSE_AQE_DISABLE",
+        "GOOSE_AQE_SWAP_BUILD",
+        "GOOSE_SHUFFLE_PROFILE",
+        "GOOSE_PROFILE_TASK_DETAILS",
+    ] {
+        let host = goose_ir::GlobalContext::isolated()
+            .env(key, "invalid")
+            .build();
+        let _scope = host.enter();
+        assert!(resolve(&[]).err().unwrap().message.contains(key));
+    }
+}
+
+#[test]
 fn server_toml_denies_unknown_fields_and_respects_cli_env_toml_precedence() {
     let dir = std::env::temp_dir().join(format!(
         "goose_cli_strict_toml_test_{}",
@@ -506,7 +547,6 @@ scale_out_threshold = "32MiB"
     // Verify strict precedence: CLI > Env > TOML > Default.
     let host = goose_ir::GlobalContext::isolated()
         .cgroup_memory_limit_bytes(Some(1_000_000_000))
-        .env("GOOSE_SHUFFLE_INBOX_LIMIT", "1GiB")
         .env("GOOSE_HTTP_ADDR", "127.0.0.1:9090")
         .env("GOOSE_MEMORY_LIMIT", "512MiB")
         .env("GOOSE_IDLE_EXIT_SECS", "45")

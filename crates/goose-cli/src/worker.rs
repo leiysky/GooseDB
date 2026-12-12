@@ -27,12 +27,12 @@ use crate::error::CliError;
 use crate::platform::close_cache;
 use crate::platform::derive_memory_envelope;
 use crate::platform::detect_cgroup_memory_limit_bytes;
+use crate::platform::explicit_memory_limit;
 use crate::platform::open_cache;
 use crate::platform::resolve_cache_settings;
 use crate::platform::resolve_drain_timeout;
 use crate::platform::resolve_idle_exit_secs;
 use crate::platform::resolve_scratch_dir;
-use crate::platform::resolve_size;
 use crate::platform::resolve_threads;
 use crate::platform::wait_for_shutdown_signal;
 
@@ -51,19 +51,18 @@ pub(crate) fn resolve_worker_config(
     args: &WorkerArgs,
     file: &ServerConfigFile,
 ) -> exn::Result<ResolvedWorkerConfig, CliError> {
+    if config::non_empty_env("GOOSE_SHUFFLE_INBOX_LIMIT").is_some() {
+        exn::bail!(CliError::invalid_arg(
+            "GOOSE_SHUFFLE_INBOX_LIMIT is unsupported. The worker sizes its shuffle pool automatically.",
+        ));
+    }
     let scratch_dir = resolve_scratch_dir(
         args.scratch_dir.as_deref(),
         file.server.scratch_dir.as_deref(),
     );
     let cache = resolve_cache_settings(&args.cache, &file.cache, scratch_dir.as_deref())?;
     let threads = resolve_threads(args.threads, file.execution.threads)?;
-    let memory_limit_bytes = resolve_size(
-        args.memory_limit,
-        "GOOSE_MEMORY_LIMIT",
-        file.execution.memory_limit,
-    )?
-    .map(crate::config::ByteSize::as_usize)
-    .transpose()?;
+    let memory_limit_bytes = explicit_memory_limit(args.memory_limit, file.execution.memory_limit)?;
     // Bound worker shuffle retention by both the container cgroup memory envelope (15% of
     // cgroup limit) and the per-worker `--memory-limit` so neither a single container nor
     // multiple workers sharing one larger cgroup can oversubscribe memory.
@@ -75,12 +74,16 @@ pub(crate) fn resolve_worker_config(
         (None, Some(limit)) => Some(limit),
         (None, None) => None,
     };
-    let shuffle_force_spill = config::non_empty_env("GOOSE_SHUFFLE_FORCE_SPILL").is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    });
+    let shuffle_force_spill = match config::non_empty_env("GOOSE_SHUFFLE_FORCE_SPILL")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("0" | "false" | "no" | "off") => false,
+        Some("1" | "true" | "yes" | "on") => true,
+        _ => exn::bail!(CliError::invalid_arg(
+            "GOOSE_SHUFFLE_FORCE_SPILL must be true or false"
+        )),
+    };
     let idle_exit = resolve_idle_exit_secs(args.idle_exit_secs, file.server.idle_exit_secs)?
         .map(Duration::from_secs);
     let drain_timeout =
@@ -177,6 +180,7 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
                 stage: finite(stage),
                 shuffle: finite(shuffle),
                 worker_pool: finite(pool),
+                slot_capacity: Some(worker.slot_capacity()),
             }
         },
         resolved.scratch_dir.as_deref(),

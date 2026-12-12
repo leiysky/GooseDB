@@ -142,6 +142,21 @@ pub(crate) fn resolve_serve_config(
     args: &ServeArgs,
     file: &ServerConfigFile,
 ) -> exn::Result<ResolvedServeConfig, CliError> {
+    // These switches are read as exact digits by the engine. Reject a misspelt
+    // value here instead of executing a different experiment from the one requested.
+    let host = goose_ir::GlobalContext::current();
+    for key in [
+        "GOOSE_AQE_DISABLE",
+        "GOOSE_AQE_SWAP_BUILD",
+        "GOOSE_SHUFFLE_PROFILE",
+        "GOOSE_PROFILE_TASK_DETAILS",
+    ] {
+        if let Some(value) = host.env_var_os(key)
+            && !matches!(value.to_str(), Some("0" | "1"))
+        {
+            exn::bail!(CliError::invalid_arg(format!("{key} must be 0 or 1")));
+        }
+    }
     let allow_local_paths = config::resolve_allow_local_paths(
         args.allow_local_paths,
         file.server.allow_local_paths.unwrap_or(false),
@@ -181,6 +196,21 @@ pub(crate) fn resolve_serve_config(
         .shuffle_uri
         .clone()
         .or_else(|| file.server.shuffle_uri.clone());
+
+    if shuffle_uri
+        .as_deref()
+        .is_some_and(|uri| uri.trim().is_empty())
+    {
+        exn::bail!(CliError::invalid_arg("shuffle_uri must not be empty"));
+    }
+    if matches!(shuffle_mode, ShuffleModeArg::ObjectStore)
+        && shuffle_uri.is_none()
+        && !warehouse.as_deref().is_some_and(goose_io::is_remote_uri)
+    {
+        exn::bail!(CliError::invalid_arg(
+            "Object-store shuffle requires --shuffle-uri or a remote warehouse",
+        ));
+    }
 
     let default_timeout_ms = args
         .default_timeout_secs
@@ -729,6 +759,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
                 stage: cfg.remote_stage_memory_limit_bytes,
                 shuffle: None,
                 worker_pool: None,
+                slot_capacity: None,
             }
         },
         resolved.scratch_dir.as_deref(),

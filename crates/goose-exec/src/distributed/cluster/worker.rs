@@ -77,9 +77,22 @@ pub struct WorkerNode {
     handle: Option<JoinHandle<()>>,
 }
 
+/// Numeric metadata only. Never expose the stage plan or credentials to the observer.
+#[derive(Clone, Copy, Debug)]
+pub struct FragmentContext {
+    pub execution: u64,
+    pub stage: u64,
+    pub fragment: usize,
+    pub attempt: Option<u64>,
+    pub dispatched_bytes: Option<u64>,
+    pub worker_limit_bytes: Option<usize>,
+    pub worker_pool_bytes: Option<usize>,
+    pub slot_capacity: usize,
+}
+
 /// Observes only physical fragment dispatch and its terminal reply.
 pub type FragmentObserver =
-    Box<dyn Fn(u64, u64, usize, Option<u64>) -> Box<dyn FnOnce(&WireMessage) + Send> + Send + Sync>;
+    Box<dyn Fn(FragmentContext) -> Box<dyn FnOnce(&WireMessage) + Send> + Send + Sync>;
 
 pub(crate) struct WorkerState {
     observer: Option<FragmentObserver>,
@@ -150,6 +163,11 @@ impl WorkerNode {
         self.state.cpu_cores()
     }
 
+    /// Number of concurrent stage slots advertised to the coordinator.
+    pub fn slot_capacity(&self) -> usize {
+        self.state.slots.capacity()
+    }
+
     /// Effective root, shuffle and default stage budgets, in bytes.
     pub fn memory_limits(&self) -> (usize, usize, usize) {
         (
@@ -199,6 +217,19 @@ impl WorkerNode {
     ) -> exn::Result<Self, DistributedError> {
         let memory =
             MemoryPool::new(super::super::slots::worker_memory_budget().unwrap_or(usize::MAX));
+        // An explicit worker budget must be attainable. A job's per-stage ceiling,
+        // in contrast, can legitimately be tighter or looser on each worker.
+        if let Some(requested) = config.memory_limit_bytes
+            && (requested == 0 || requested > memory.limit_bytes())
+        {
+            return Err(DistributedError::new(
+                ErrorCode::InvalidSql,
+                format!(
+                    "Worker memory_limit (--memory-limit) requested {requested} bytes, expected 1..={} bytes (worker pool, half of available host/container memory)",
+                    memory.limit_bytes()
+                ),
+            ).into());
+        }
         let stage_shuffle_cap = config
             .memory_limit_bytes
             .map_or(usize::MAX, |limit| (limit / 2).max(1));
@@ -316,38 +347,47 @@ pub(super) fn handle_stage_request(
     shutdown: &AtomicBool,
     socket: Option<std::net::TcpStream>,
 ) -> WireMessage {
-    let finished = match (&state.observer, &msg) {
-        (
-            Some(observe),
+    let finished = state.observer.as_ref().and_then(|observe| {
+        let (job, stage, shard, dispatched, attempt) = match &msg {
             WireMessage::RunStage {
                 job_id,
                 stage_id,
                 worker_id,
+                memory_limit_bytes,
                 outgoing,
+                root_attempt,
                 ..
-            },
-        ) => Some(observe(
-            *job_id,
-            *stage_id & !super::PREPARED_STAGE,
-            *worker_id,
-            outgoing.as_ref().and_then(|out| out.attempt),
-        )),
-        (
-            Some(observe),
+            } => (
+                *job_id,
+                *stage_id,
+                *worker_id,
+                *memory_limit_bytes,
+                outgoing
+                    .as_ref()
+                    .and_then(|out| out.attempt)
+                    .or(*root_attempt),
+            ),
             WireMessage::RunSinkStage {
                 job_id,
                 stage_id,
                 worker_id,
+                memory_limit_bytes,
                 ..
-            },
-        ) => Some(observe(
-            *job_id,
-            *stage_id & !super::PREPARED_STAGE,
-            *worker_id,
-            None,
-        )),
-        _ => None,
-    };
+            } => (*job_id, *stage_id, *worker_id, *memory_limit_bytes, None),
+            _ => return None,
+        };
+        let pool = state.memory.limit_bytes();
+        Some(observe(FragmentContext {
+            execution: job,
+            stage: stage & !super::PREPARED_STAGE,
+            fragment: shard,
+            attempt,
+            dispatched_bytes: dispatched,
+            worker_limit_bytes: state.config.memory_limit_bytes,
+            worker_pool_bytes: (pool != usize::MAX).then_some(pool),
+            slot_capacity: state.slots.capacity(),
+        }))
+    });
     let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         dispatch_worker_request(msg, state, shutdown, socket)
     }))
@@ -1576,6 +1616,32 @@ mod tests {
             &reopened.spill_arbiter,
             &producer.spill_arbiter
         ));
+    }
+
+    #[test]
+    fn explicit_worker_budget_must_fit_before_bind() {
+        let host = goose_ir::GlobalContext::isolated()
+            .parallelism(4)
+            .cgroup_memory_limit_bytes(Some(1024 << 20))
+            .build();
+        let _host = host.enter();
+        let root = 512 << 20;
+        let config = |limit| ExecutionConfig::default().with_memory_limit_bytes(limit);
+        for bytes in [0, root + 1] {
+            let err = WorkerNode::start("invalid bind address", config(Some(bytes)))
+                .err()
+                .unwrap();
+            assert_eq!(err.code, ErrorCode::InvalidSql);
+            assert!(err.message.contains(&format!("requested {bytes} bytes")));
+            assert!(err.message.contains(&root.to_string()));
+        }
+        for limit in [None, Some(root), Some(root / 2)] {
+            let worker = WorkerNode::start("127.0.0.1:0", config(limit)).unwrap();
+            assert_eq!(worker.memory_limits().2, limit.unwrap_or(root));
+            if let Some(bytes) = limit {
+                assert_eq!(worker.slot_capacity(), root / bytes);
+            }
+        }
     }
 
     #[test]

@@ -45,6 +45,7 @@ pub(super) struct StartupMemory {
     pub stage: Option<usize>,
     pub shuffle: Option<usize>,
     pub worker_pool: Option<usize>,
+    pub slot_capacity: Option<usize>,
 }
 
 pub(super) fn startup(
@@ -69,7 +70,7 @@ pub(super) fn startup(
         #[cfg(not(unix))]
         let limits: Option<[u64; 2]> = None;
         let memory = memory();
-        json!({"role": role, "version":env!("CARGO_PKG_VERSION"), "scratch_dir":scratch,
+        json!({"role": role, "version":env!("CARGO_PKG_VERSION"), "scratch_configured":scratch.is_some(), "slot_capacity":memory.slot_capacity,
             "scratch_free_bytes":scratch.and_then(free_bytes), "worker_id":worker, "pid":std::process::id(), "threads":threads,
             "memory_limit_bytes":memory.limit,"stage_memory_limit_bytes":memory.stage,
             "shuffle_pool_limit_bytes":memory.shuffle,"worker_pool_limit_bytes":memory.worker_pool,"fd_soft_limit":limits.map(|v| v[0]),"fd_hard_limit":limits.map(|v| v[1])})
@@ -166,7 +167,7 @@ pub(super) fn observe(worker: String) -> goose_exec::distributed::cluster::Fragm
     use goose_exec::distributed::protocol::WireMessage;
     #[cfg(target_os = "linux")]
     let samples = start_fd_sampler().ok();
-    Box::new(move |execution, stage, fragment, attempt| {
+    Box::new(move |ctx| {
         let worker = worker.clone();
         let start = fastant::Instant::now();
         #[cfg(target_os = "linux")]
@@ -176,8 +177,14 @@ pub(super) fn observe(worker: String) -> goose_exec::distributed::cluster::Fragm
             Some(peak)
         });
         let fields = move || {
-            json!({"worker_id":worker, "execution_id":execution, "stage":stage,
-            "fragment":fragment,"attempt":attempt})
+            json!({"worker_id":worker, "execution_id":ctx.execution, "stage":ctx.stage,
+            "fragment":ctx.fragment,"attempt":ctx.attempt,
+            "context":{
+                "dispatched_bytes":ctx.dispatched_bytes,
+                "worker_limit_bytes":ctx.worker_limit_bytes,
+                "worker_pool_bytes":ctx.worker_pool_bytes,
+                "slot_capacity":ctx.slot_capacity
+            }})
         };
         event("fragment_started", &fields);
         Box::new(move |reply| {
@@ -198,14 +205,29 @@ pub(super) fn observe(worker: String) -> goose_exec::distributed::cluster::Fragm
                     WireMessage::StageResult {
                         profile,
                         peak_memory_bytes,
+                        effective_memory_limit_bytes,
                         ..
                     }
                     | WireMessage::SinkStageResult {
                         profile,
                         peak_memory_bytes,
+                        effective_memory_limit_bytes,
                         ..
                     } => {
                         fields["outcome"] = json!("completed");
+                        // Use the actual stage pool reported by the executor, even
+                        // when it differs from the ceiling sent by the coordinator.
+                        fields["context"]["effective_bytes"] = json!(effective_memory_limit_bytes);
+                        fields["context"]["limit_source"] =
+                            json!(match *effective_memory_limit_bytes {
+                                None => "unbounded",
+                                Some(n) if Some(n) == ctx.dispatched_bytes => "dispatch",
+                                Some(n) if Some(n) == ctx.worker_limit_bytes.map(|v| v as u64) =>
+                                    "worker_limit",
+                                Some(n) if Some(n) == ctx.worker_pool_bytes.map(|v| v as u64) =>
+                                    "worker_pool",
+                                Some(_) => "other",
+                            });
                         fields["rows_out"] = json!(profile.metrics.rows_out);
                         fields["output_bytes"] = json!(profile.metrics.output_bytes);
                         fields["spilled_bytes"] =

@@ -762,8 +762,11 @@ quota = { max_memory_bytes = 671088640 }
             "1",
         ],
     );
+    let worker_log = fixture.0.join("worker.log");
     let _worker = ServerGuard(
         command(&fixture.0)
+            .env_remove("RUST_LOG")
+            .stderr(std::fs::File::create(&worker_log).unwrap())
             .args([
                 "worker",
                 "--join",
@@ -808,6 +811,7 @@ quota = { max_memory_bytes = 671088640 }
         (reader, None, None, 1280),
         (limited, None, Some(640), 640),
         (reader, Some(384), Some(384), 384),
+        (reader, Some(1536), Some(1536), 1280),
     ] {
         let mut body = json!({"sql":sql, "wait_ms":10000});
         if let Some(mib) = limit {
@@ -833,6 +837,33 @@ quota = { max_memory_bytes = 671088640 }
                 json!(dispatched.map(|n| n * MIB))
             );
             assert_eq!(stage["effective_bytes"], json!([effective * MIB]));
+        }
+        let log = std::fs::read_to_string(&worker_log).unwrap();
+        let events: Vec<_> = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| {
+                event["event"] == "fragment_finished"
+                    && event["execution_id"] == record["progress"]["distributed_execution_id"]
+            })
+            .collect();
+        assert!(!events.is_empty());
+        for event in events {
+            assert!(event["attempt"].is_u64());
+            let ctx = &event["context"];
+            assert_eq!(ctx["dispatched_bytes"], json!(dispatched.map(|n| n * MIB)));
+            assert_eq!(ctx["effective_bytes"], json!(effective * MIB));
+            assert_eq!(
+                ctx["limit_source"],
+                if dispatched == Some(effective) {
+                    "dispatch"
+                } else {
+                    "worker_limit"
+                }
+            );
+            assert!(ctx["slot_capacity"].as_u64().unwrap() > 0);
+            assert!(!event.to_string().contains("stage-input"));
+            assert!(!event.to_string().contains("fixture"));
         }
         let id = record["job_id"].as_u64().unwrap();
         let result = http_request(

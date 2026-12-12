@@ -90,6 +90,8 @@ fn cli_worker_direct_by_default_honors_goose_idle_exit_secs() {
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .find(|event| event["event"] == "startup")
         .expect("worker startup event");
+    assert!(startup.get("scratch_dir").is_none());
+    assert!(startup["slot_capacity"].as_u64().unwrap() > 0);
     let root = startup["worker_pool_limit_bytes"]
         .as_u64()
         .unwrap_or(u64::MAX);
@@ -106,4 +108,31 @@ fn cli_worker_direct_by_default_honors_goose_idle_exit_secs() {
         worker_out.status,
         String::from_utf8_lossy(&worker_out.stderr)
     );
+}
+
+#[test]
+fn invalid_worker_config_fails_before_join() {
+    for (key, value, diagnostic) in [
+        ("GOOSE_THREADS", "0", "threads must be positive"),
+        (
+            "GOOSE_SHUFFLE_INBOX_LIMIT",
+            "1GiB",
+            "GOOSE_SHUFFLE_INBOX_LIMIT",
+        ),
+        ("GOOSE_MEMORY_LIMIT", "0B", "memory_limit must be positive"),
+        (
+            "GOOSE_SHUFFLE_FORCE_SPILL",
+            "typo",
+            "GOOSE_SHUFFLE_FORCE_SPILL",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_goose"))
+            .env(key, value)
+            .arg("worker")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    }
 }
