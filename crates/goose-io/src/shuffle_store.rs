@@ -189,8 +189,8 @@ impl SegmentUpload {
                         let is_close = data.is_none();
                         let part_len = data.as_ref().map_or(0, Vec::len);
                         let res = tenant
-                            .scope(crate::object_store::query_read(
-                                &scan_budget,
+                            .scope(crate::object_store::scope_request(
+                                scan_budget,
                                 deadline,
                                 UPLOAD_CANCEL.scope(Arc::clone(&upload_cancel), async {
                                     let _permit = store

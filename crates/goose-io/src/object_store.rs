@@ -109,12 +109,20 @@ pub(crate) fn scope_io<F: Future>(
     deadline: goose_vector::QueryDeadline,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    goose_ir::GlobalContext::current().scope(goose_ir::TenantTag::current().scope(
-        IN_IO_SCOPE.scope(
-            (),
-            IO_DEADLINE.scope(deadline, QUERY_SCAN.scope(query_scan(), future)),
-        ),
-    ))
+    goose_ir::GlobalContext::current().scope(
+        goose_ir::TenantTag::current()
+            .scope(IN_IO_SCOPE.scope((), scope_request(query_scan(), deadline, future))),
+    )
+}
+
+/// Carry the caller's budget and deadline into a long-lived I/O task. The
+/// operation decides where it is safe to interrupt a transfer.
+pub(crate) fn scope_request<F: Future>(
+    budget: goose_vector::ScanByteBudget,
+    deadline: goose_vector::QueryDeadline,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    IO_DEADLINE.scope(deadline, QUERY_SCAN.scope(budget, future))
 }
 
 pub(crate) fn io_deadline() -> goose_vector::QueryDeadline {

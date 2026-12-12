@@ -114,7 +114,7 @@ fn interrupt_upload(stall_part: bool) {
             write!(s,"HTTP/1.1 {status}\r\n{extras}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         }
     });
-    let _deadline = QueryDeadline::after_ms(Some(if stall_part { 4000 } else { 800 })).enter();
+    let _part_deadline = QueryDeadline::after_ms(stall_part.then_some(4000)).enter();
     let id = ShuffleSegmentId {
         job: 1,
         attempt: 2,
@@ -125,6 +125,12 @@ fn interrupt_upload(stall_part: bool) {
         for _ in 0..3 {
             writer.append(vec![1; 5 << 20])?;
         }
+        // Flush the last full part before starting the deadline for the stalled
+        // completion response. Uploading 15 MiB can itself take longer on busy hosts.
+        if !stall_part {
+            writer.append(vec![0])?;
+        }
+        let _completion_deadline = QueryDeadline::after_ms((!stall_part).then_some(800)).enter();
         writer.finish()
     })();
     assert_eq!(result.unwrap_err().code, goose_ir::ErrorCode::Cancelled);
