@@ -32,6 +32,7 @@ mod read_limits;
 mod work;
 use read_limits::ReadAdmission;
 pub use read_limits::ReadLimits;
+pub use work::FragmentReads;
 pub use work::ScanInventory;
 pub use work::ScanOccurrences;
 pub use work::ScanPass;
@@ -560,6 +561,31 @@ impl ScanByteBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_reads_are_scoped_to_one_fragment_attempt() {
+        let job = ScanByteBudget::tracked(None);
+        let first = job.clone().with_scan_shard(1, 3, 0, 2);
+        let other = job.clone().with_scan_shard(1, 3, 1, 2);
+        let replay = job.clone().with_scan_shard(1, 3, 0, 2);
+        first.clone().observe_remote_get(256, 10);
+        first.observe_remote_get(128, 4);
+        other.observe_remote_stat(82);
+        assert_eq!(
+            first.fragment_reads(),
+            FragmentReads {
+                get_requests: 2,
+                get_bytes: 384,
+                get_ns: 14,
+                ..Default::default()
+            }
+        );
+        assert_eq!(other.fragment_reads().stat_requests, 1);
+        assert_eq!(other.fragment_reads().stat_ns, 82);
+        assert_eq!(other.fragment_reads().get_bytes, 0);
+        assert_eq!(replay.fragment_reads(), FragmentReads::default());
+        assert_eq!(job.fragment_reads(), FragmentReads::default());
+    }
 
     #[test]
     fn replay_on_another_worker_and_out_of_order_polls_do_not_repeat_scan_work() {

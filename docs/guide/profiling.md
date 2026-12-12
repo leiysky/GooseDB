@@ -20,6 +20,14 @@ EXPLAIN ANALYZE VERBOSE CALL tpch(9);
 - **`EXPLAIN ANALYZE`** prints a numbered physical operator tree with input and output row counts, accumulated operator wall time across worker threads, and planner cardinality estimates.
 - **`EXPLAIN ANALYZE VERBOSE`** adds cardinality estimate provenance, certified upper bounds alongside point estimates, join search components, and local scan CPU sampling (`sampled_source_cpu_ms` vs. `sampled_source_wall_ms`).
 
+### Diagnosing distributed scans
+
+In a completed job's JSON profile, compare a scan's `metrics.morsels_processed` with `metrics.scan_timing.planned_row_groups`. A scan can divide a surviving row group among several tasks. If the task count rises while `bytes_scanned` and output rows stay fixed, check how much CPU the scans spend reading those chunks. The CPU and wall samples cover the same source intervals. Missing CPU samples are reported separately. Their sum across drivers can exceed query wall time.
+
+A worker stage root can also have `metrics.fragment_reads`. This covers successful remote storage operations for that fragment. `get_requests` and `get_bytes` measure origin reads and their returned payload. `stat_requests` counts metadata operations. Internal HTTP retries, local cache hits and coordinator planning reads do not add operations to these counters. Compare `get_ms` and `stat_ms` separately. These cumulative durations overlap across concurrent requests and cannot be added to wall time.
+
+The worker logs the same counters per attempt in `fragment_finished`, using nanoseconds for durations. Use the execution, stage, fragment and attempt IDs to find an outlier. Upgrade workers and the coordinator together for this profile layout.
+
 ## 2. Offline HTML Operator Profiles (`goose sql --profile`)
 
 Export a self-contained offline HTML operator tree from any local or remote `goose sql` execution:

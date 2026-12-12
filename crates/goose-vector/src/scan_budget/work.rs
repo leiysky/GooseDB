@@ -89,11 +89,42 @@ impl Shard {
     }
 }
 
+/// Successful storage operations observed in a worker fragment. Durations are
+/// cumulative and can overlap. A retried fragment receives fresh counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FragmentReads {
+    pub get_requests: u64,
+    pub get_bytes: u64,
+    pub get_ns: u64,
+    pub stat_requests: u64,
+    pub stat_ns: u64,
+}
+
+impl FragmentReads {
+    pub fn merge(&mut self, other: &Self) {
+        self.get_requests = self.get_requests.saturating_add(other.get_requests);
+        self.get_bytes = self.get_bytes.saturating_add(other.get_bytes);
+        self.get_ns = self.get_ns.saturating_add(other.get_ns);
+        self.stat_requests = self.stat_requests.saturating_add(other.stat_requests);
+        self.stat_ns = self.stat_ns.saturating_add(other.stat_ns);
+    }
+}
+
+#[derive(Debug, Default)]
+struct ReadCounters {
+    get_requests: AtomicU64,
+    get_bytes: AtomicU64,
+    get_ns: AtomicU64,
+    stat_requests: AtomicU64,
+    stat_ns: AtomicU64,
+}
+
 #[derive(Debug)]
 pub(super) struct ShardAttempt {
     current: AtomicU64,
     plan: Mutex<ScanInventory>,
     shared: Arc<Shard>,
+    reads: ReadCounters,
 }
 
 /// Tracks scan occurrences within the lifetime of one physical plan on one shard.
@@ -252,9 +283,41 @@ impl ScanByteBudget {
                 current: AtomicU64::default(),
                 plan: Mutex::default(),
                 shared,
+                reads: ReadCounters::default(),
             }));
         }
         self
+    }
+
+    /// Record a completed origin read in the current physical attempt only.
+    pub fn observe_remote_get(&self, bytes: u64, ns: u64) {
+        if let Some(attempt) = &self.3 {
+            let reads = &attempt.reads;
+            reads.get_requests.fetch_add(1, Ordering::Relaxed);
+            reads.get_bytes.fetch_add(bytes, Ordering::Relaxed);
+            reads.get_ns.fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+
+    pub fn observe_remote_stat(&self, ns: u64) {
+        if let Some(attempt) = &self.3 {
+            attempt.reads.stat_requests.fetch_add(1, Ordering::Relaxed);
+            attempt.reads.stat_ns.fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+
+    pub fn fragment_reads(&self) -> FragmentReads {
+        let Some(attempt) = &self.3 else {
+            return FragmentReads::default();
+        };
+        let reads = &attempt.reads;
+        FragmentReads {
+            get_requests: reads.get_requests.load(Ordering::Relaxed),
+            get_bytes: reads.get_bytes.load(Ordering::Relaxed),
+            get_ns: reads.get_ns.load(Ordering::Relaxed),
+            stat_requests: reads.stat_requests.load(Ordering::Relaxed),
+            stat_ns: reads.stat_ns.load(Ordering::Relaxed),
+        }
     }
 
     pub fn register_scan_plan(&self, scans: impl FnOnce() -> Option<usize>) {

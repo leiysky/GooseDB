@@ -491,6 +491,13 @@ pub(super) fn build_scan_source(
     let report_scan_stats = placed_files || ctx.worker_shard.is_none_or(|(wid, _)| wid == 0);
     if report_scan_stats {
         metrics.add_bytes_scanned(scan_stats.bytes_scanned);
+        metrics.record_scan_timing(&crate::ScanTiming {
+            planned_row_groups: scan_stats
+                .total_row_groups
+                .saturating_sub(scan_stats.pruned_row_groups)
+                as u64,
+            ..Default::default()
+        });
         metrics.add_pruned_row_groups(scan_stats.pruned_row_groups as u64);
         metrics.add_pruned_files(scan_stats.pruned_files as u64);
     }

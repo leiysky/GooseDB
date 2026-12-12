@@ -1059,8 +1059,14 @@ impl OpenDalObjectStore {
         self.metrics
             .bytes_requested
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        self.metrics.record_timed_get(bytes.len(), t0);
+        self.record_remote_get(bytes.len(), t0);
         Ok(Some((ObjectReadMetadata { length, version }, bytes)))
+    }
+
+    fn record_remote_get(&self, bytes: usize, start: fastant::Instant) {
+        self.metrics.record_timed_get(bytes, start);
+        crate::object_store::query_scan()
+            .observe_remote_get(bytes as u64, start.elapsed().as_nanos() as u64);
     }
 
     async fn http_direct_get(
@@ -1091,7 +1097,7 @@ impl OpenDalObjectStore {
                 .bytes_requested
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
-        self.metrics.record_timed_get(bytes.len(), t0);
+        self.record_remote_get(bytes.len(), t0);
         Ok(bytes)
     }
 
@@ -1256,7 +1262,7 @@ impl OpenDalObjectStore {
                             }
                         }
                     }
-                    self.metrics.record_timed_get(out.len(), t0);
+                    self.record_remote_get(out.len(), t0);
                     Ok(Bytes::from(out))
                 }
             }
@@ -1582,19 +1588,16 @@ impl OpenDalObjectStore {
             let bytes = match self.resolve_target_async(key).await? {
                 ResolvedTarget::HttpDirect(url) => self.http_direct_get(&url, None).await,
                 ResolvedTarget::OpenDal(op, parsed, _) => {
+                    let start = fastant::Instant::now();
                     let buf = op
                         .read(&parsed.rel_key)
                         .await
                         .map_err(|e| map_opendal_error(e, "read", key))?;
                     let bytes = buf.to_bytes();
-                    self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
                     self.metrics
                         .bytes_requested
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    self.metrics
-                        .bytes_transferred
-                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    crate::object_store::query_scan().observe_s3_read(bytes.len() as u64);
+                    self.record_remote_get(bytes.len(), start);
                     Ok(bytes)
                 }
             }?;
@@ -1766,26 +1769,30 @@ impl ObjectStore for OpenDalObjectStore {
     ) -> BoxFuture<'a, exn::Result<ObjectReadMetadata, IoError>> {
         Box::pin(before_deadline(io_deadline(), async move {
             let _transfer = self.admit_file(key, 0).await?;
-            match self.resolve_target_async(key).await? {
+            let target = self.resolve_target_async(key).await?;
+            let start = fastant::Instant::now();
+            let metadata = match target {
                 ResolvedTarget::HttpDirect(url) => {
                     let (length, version) = self.http_direct_head(&url).await?;
-                    Ok(ObjectReadMetadata { length, version })
+                    ObjectReadMetadata { length, version }
                 }
                 ResolvedTarget::OpenDal(op, parsed, probe_allowed) => {
-                    let meta = match op.stat(&parsed.rel_key).await {
-                        Ok(meta) => meta,
+                    match op.stat(&parsed.rel_key).await {
+                        Ok(meta) => ObjectReadMetadata {
+                            length: meta.content_length(),
+                            version: version_hash_from_meta(&meta),
+                        },
                         Err(_) if probe_allowed.is_some_and(|p| p.load(Ordering::Relaxed)) => {
                             let (length, version) = self.http_size_probe(key).await?;
-                            return Ok(ObjectReadMetadata { length, version });
+                            ObjectReadMetadata { length, version }
                         }
                         Err(e) => return Err(map_opendal_error(e, "stat", key)),
-                    };
-                    Ok(ObjectReadMetadata {
-                        length: meta.content_length(),
-                        version: version_hash_from_meta(&meta),
-                    })
+                    }
                 }
-            }
+            };
+            crate::object_store::query_scan()
+                .observe_remote_stat(start.elapsed().as_nanos() as u64);
+            Ok(metadata)
         }))
     }
 
@@ -1815,7 +1822,7 @@ impl ObjectStore for OpenDalObjectStore {
                     let buf = res.map_err(|e| map_opendal_error(e, "read_range", key))?;
                     let bytes = buf.to_bytes();
                     validate_range_len(ByteRange::new(start, len), bytes.len())?;
-                    self.metrics.record_timed_get(bytes.len(), t0);
+                    self.record_remote_get(bytes.len(), t0);
                     Ok(bytes)
                 }
             }
@@ -1845,7 +1852,7 @@ impl ObjectStore for OpenDalObjectStore {
                     self.metrics
                         .bytes_requested
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    self.metrics.record_timed_get(bytes.len(), t0);
+                    self.record_remote_get(bytes.len(), t0);
                     Ok(bytes)
                 }
             }

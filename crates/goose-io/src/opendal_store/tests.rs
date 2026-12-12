@@ -135,12 +135,15 @@ fn get_only_signed_url_recovers_size_from_the_representation() {
         let u = url.clone();
         assert!(crate::run_io(async move { st.http_direct_head(&u).await }).is_err());
     }
+    let budget = goose_vector::ScanByteBudget::tracked(None).with_scan_shard(1, 2, 0, 1);
+    let _scope = budget.enter();
     let plain = url.split_once('?').unwrap().0.to_owned();
     let st = store.clone();
     assert_eq!(
         crate::run_io(async move { st.file_len(&plain).await }).unwrap(),
         256
     );
+    assert_eq!(budget.fragment_reads().stat_requests, 1);
     peer.join().unwrap();
 }
 
@@ -162,7 +165,7 @@ fn direct_http_ranges_retry_and_enforce_the_requested_length() {
     );
     let url = format!("{plain}?view=fixture");
     let store = OpenDalObjectStore::from_uri(&url, Default::default()).unwrap();
-    let budget = goose_vector::ScanByteBudget::tracked(None);
+    let budget = goose_vector::ScanByteBudget::tracked(None).with_scan_shard(1, 3, 0, 1);
     budget
         .set_read_limits(goose_vector::ReadLimits {
             max_inflight: std::num::NonZeroU32::new(1),
@@ -190,6 +193,9 @@ fn direct_http_ranges_retry_and_enforce_the_requested_length() {
         let error = crate::run_io(async move { st.get_range(&k, 2, 2).await }).unwrap_err();
         assert_eq!(error.code, ErrorCode::Transport);
     }
+    // Count completed storage reads, even when the HTTP layer retries internally.
+    assert_eq!(budget.fragment_reads().get_requests, 2);
+    assert_eq!(budget.fragment_reads().get_bytes, 4);
     peer.join().unwrap();
 }
 

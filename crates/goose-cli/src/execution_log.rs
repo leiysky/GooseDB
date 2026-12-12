@@ -235,6 +235,26 @@ pub(super) fn observe(worker: String) -> goose_exec::distributed::cluster::Fragm
                         fields["bytes_scanned"] =
                             json!(profile.sum_metric(|node| node.metrics.bytes_scanned));
                         fields["peak_memory_bytes"] = json!(peak_memory_bytes);
+                        let reads = &profile.metrics.fragment_reads;
+                        if reads.get_requests != 0 || reads.stat_requests != 0 {
+                            fields["fragment_reads"] = json!({
+                                "get_requests": reads.get_requests, "get_bytes": reads.get_bytes,
+                                "get_ns": reads.get_ns, "stat_requests": reads.stat_requests,
+                                "stat_ns": reads.stat_ns,
+                            });
+                        }
+                        let intervals =
+                            profile.sum_metric(|n| n.metrics.scan_timing.read_intervals);
+                        if intervals > 0 {
+                            fields["scan_timing"] = json!({
+                                "planned_row_groups": profile.sum_metric(|n| n.metrics.scan_timing.planned_row_groups),
+                                "morsels_processed": profile.sum_metric(|n| n.metrics.morsels_processed),
+                                "read_intervals": intervals,
+                                "cpu_samples": profile.sum_metric(|n| n.metrics.scan_timing.cpu_samples),
+                                "sampled_source_cpu_ns": profile.sum_metric(|n| n.metrics.scan_timing.sampled_cpu_ns),
+                                "sampled_source_wall_ns": profile.sum_metric(|n| n.metrics.scan_timing.sampled_wall_ns),
+                            });
+                        }
                     }
                     WireMessage::Error { code, message, .. } => {
                         fields["outcome"] = json!("failed");

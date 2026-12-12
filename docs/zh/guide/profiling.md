@@ -38,6 +38,14 @@ GROUP BY 1;
 EXPLAIN ANALYZE VERBOSE CALL sample_query('market', 1);
 ```
 
+### 排查分布式扫描
+
+在作业完成后的 JSON 剖析结果中，对照扫描节点的任务数 `metrics.morsels_processed` 与剪枝后计划读取的行组数 `metrics.scan_timing.planned_row_groups`。一个行组可能拆成多个任务。若任务数增加而 `bytes_scanned` 和输出行数不变，可对比相同采样区间的 CPU 时间与墙钟时间，检查扫描开销。无法取得 CPU 时间的样本单独计数。多个驱动线程的时间累计后可能超过整题耗时。
+
+Worker 的阶段根节点在完成远端读取后会记录 `metrics.fragment_reads`。`get_requests` 和 `get_bytes` 分别统计成功的远端读取次数与返回的有效载荷字节数，`stat_requests` 统计成功的元数据查询次数。HTTP 内部重试、本地缓存命中和协调器规划时的读取不单独计入。并发请求可能重叠，`get_ms` 和 `stat_ms` 是各自的累计耗时，不能加到整题墙钟时间上。
+
+Worker 的 `fragment_finished` 日志按执行尝试记录这些指标，耗时单位为纳秒。可按执行、阶段、分片和尝试 ID 排查慢分片。此版本需要同时升级协调器和 Worker。
+
 ## 2. 离线算子报告与 `goose profile` 采样剖析
 
 ### 导出常规查询的算子树与分布式关键路径
