@@ -23,6 +23,7 @@ use goose_ir::VariantValue;
 use goose_ir::variant::VariantRef;
 
 use super::AggSpec;
+use super::filtered::Value;
 use super::moments::Moments;
 use super::ordered::OrderedCollection;
 use super::scalar_as_f64;
@@ -157,6 +158,72 @@ impl ExtendedAgg {
         }
     }
 
+    /// Unordered inputs are already evaluated. Borrow text and materialize a
+    /// candidate only if it can still change this group's answer.
+    pub(super) fn add_input(
+        &mut self,
+        value: &Value,
+        extra: Option<&Value>,
+        row: usize,
+        input_type: &DataType,
+    ) {
+        if self.overflow {
+            return;
+        }
+        match &mut self.state {
+            State::Value(Some(v))
+                if self.func == AggFunc::AnyValue
+                    || matches!(
+                        (self.func, &*v),
+                        (AggFunc::BoolAnd, ScalarValue::Boolean(false))
+                            | (AggFunc::BoolOr, ScalarValue::Boolean(true))
+                    ) => {}
+            State::Ordered(slot) => {
+                let Some(order) = extra.map(|v| v.scalar_at(row)).filter(|v| !v.is_null()) else {
+                    return;
+                };
+                if wins(self.func, slot, &order) {
+                    let value = value.scalar_at(row);
+                    if !value.is_null() {
+                        *slot = Some((value, order));
+                    }
+                }
+            }
+            State::String(slot) => {
+                if let Some(text) = value.text_at(row) {
+                    let sep = extra.map_or(",", |v| v.text_at(row).unwrap_or(""));
+                    self.overflow = !add_string(slot, text, sep);
+                }
+            }
+            State::Array {
+                builder,
+                count,
+                encoded,
+            } if *input_type == DataType::Utf8 => {
+                let text = value.text_at(row);
+                let bytes = text.map_or(0, str::len).saturating_add(24);
+                if encoded.saturating_add(bytes) > MAX_VALUE_BYTES {
+                    self.overflow = true;
+                    return;
+                }
+                if let Some(s) = text {
+                    if builder.add_string(s).is_err() {
+                        self.overflow = true;
+                        return;
+                    }
+                } else {
+                    builder.add_json_null();
+                }
+                *count += 1;
+                *encoded += bytes;
+            }
+            _ => self.add(
+                &value.scalar_at(row),
+                extra.map(|v| v.scalar_at(row)).as_ref(),
+            ),
+        }
+    }
+
     pub(super) fn add(&mut self, value: &ScalarValue, extra: Option<&ScalarValue>) {
         if self.overflow || (value.is_null() && self.func != AggFunc::ArrayAgg) {
             return;
@@ -191,15 +258,7 @@ impl ExtendedAgg {
                 let Some(order) = extra.filter(|v| !v.is_null()) else {
                     return;
                 };
-                let better = |current: &ScalarValue| {
-                    let cmp = order.cmp(current);
-                    if self.func == AggFunc::ArgMin {
-                        cmp.is_lt()
-                    } else {
-                        cmp.is_gt()
-                    }
-                };
-                if slot.as_ref().is_none_or(|(_, current)| better(current)) {
+                if wins(self.func, slot, order) {
                     *slot = Some((value.clone(), order.clone()));
                 }
             }
@@ -516,6 +575,16 @@ pub(super) fn value_bytes(value: &ScalarValue) -> usize {
         ScalarValue::Variant(v) => v.as_bytes().len(),
         _ => 0,
     }
+}
+
+fn wins(func: AggFunc, slot: &Option<(ScalarValue, ScalarValue)>, order: &ScalarValue) -> bool {
+    slot.as_ref().is_none_or(|(_, current)| {
+        if func == AggFunc::ArgMin {
+            order < current
+        } else {
+            order > current
+        }
+    })
 }
 
 fn add_string(slot: &mut Option<(String, String)>, value: &str, sep: &str) -> bool {

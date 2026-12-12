@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use goose_ir::DataType;
+use goose_vector::ColumnBuilder;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 
@@ -25,7 +26,7 @@ pub(super) enum Output {
     Double(MutableBuffer<f64>),
     Decimal(MutableBuffer<i128>, u8, i8),
     Winners(Vec<u32>),
-    Values(Vec<ScalarValue>, DataType),
+    Values(Box<ColumnBuilder>),
     Null(usize),
 }
 pub(super) struct Column {
@@ -35,16 +36,25 @@ pub(super) struct Column {
     value_memory: MemoryReservation,
 }
 impl Column {
-    pub(super) fn new(dt: &DataType, expr: &WindowExpr, pool: Option<Arc<MemoryPool>>) -> Self {
+    pub(super) fn new(
+        dt: &DataType,
+        expr: &WindowExpr,
+        pool: Option<Arc<MemoryPool>>,
+        rows: usize,
+    ) -> Self {
         let func = expr.func;
         Self {
             values: match dt {
                 DataType::Null => Output::Null(0),
-                _ if func.is_offset() && expr.args.len() == 3 => Output::Values(vec![], dt.clone()),
+                _ if func.is_offset() && expr.args.len() == 3 => {
+                    Output::Values(Box::new(ColumnBuilder::with_capacity(dt, rows)))
+                }
                 _ if func.is_value() => Output::Winners(vec![]),
                 _ if matches!(func, WindowFunc::Min | WindowFunc::Max) => Output::Winners(vec![]),
                 DataType::Int64 => Output::Int(MutableBuffer::new()),
-                DataType::UInt64 => Output::Values(vec![], dt.clone()),
+                DataType::UInt64 => {
+                    Output::Values(Box::new(ColumnBuilder::with_capacity(dt, rows)))
+                }
                 DataType::Float64 => Output::Double(MutableBuffer::new()),
                 DataType::Decimal(p, s) => Output::Decimal(MutableBuffer::new(), *p, *s),
                 _ => unreachable!("unexpected window result type {dt:?}"),
@@ -76,7 +86,7 @@ impl Column {
             (Output::Double(b), ScalarValue::Null(_)) => b.push(0.0),
             (Output::Decimal(b, ..), ScalarValue::Null(_)) => b.push(0),
             (Output::Null(n), ScalarValue::Null(_)) => *n += 1,
-            (Output::Values(values, _), v) => {
+            (Output::Values(values), v) => {
                 let payload = match &v {
                     ScalarValue::Utf8(s) => s.capacity(),
                     ScalarValue::Binary(b) => b.capacity(),
@@ -88,7 +98,7 @@ impl Column {
                         .saturating_add(std::mem::size_of::<ScalarValue>())
                         .saturating_mul(2),
                 )?;
-                values.push(v);
+                return values.append_scalar(&v).map_err(ExecError::from_vector);
             }
             _ => {
                 return Err(exn::Exn::new(ExecError::type_mismatch(
@@ -129,10 +139,7 @@ impl Column {
                 scale: s,
                 nulls: n,
             },
-            Output::Values(values, dt) => {
-                let vector = Vector::from_scalars(&dt, &values).map_err(ExecError::from_vector)?;
-                return Ok((vector, memory));
-            }
+            Output::Values(values) => return Ok((values.finish(), memory)),
             // The stage reserves winner indices, validity, and result descriptors.
             // Keep variable-width payloads shared with the charged prepared input.
             Output::Winners(rows) => input
@@ -534,17 +541,53 @@ fn offset_values(
             Some(crate::expr_eval::eval_on_rows(default, batch, &misses)?)
         };
         let mut missed = 0;
-        for value in lookup {
-            let v = match value {
-                OffsetTarget::InBounds(at) => source.get_scalar(rows[at] as usize),
-                OffsetTarget::OutOfBounds => {
-                    let value = fallback.as_ref().unwrap().get_scalar(missed);
-                    missed += 1;
-                    value
-                }
-                OffsetTarget::Null => ScalarValue::Null(w.expr.get_type()),
-            };
-            out.scalar(v)?;
+        // Gather runs of hits directly into the final column. Defaults are still
+        // evaluated only on the missed rows, in their original order.
+        for run in lookup.chunk_by(|a, b| {
+            matches!(
+                (a, b),
+                (OffsetTarget::InBounds(_), OffsetTarget::InBounds(_))
+            )
+        }) {
+            if matches!(run[0], OffsetTarget::InBounds(_))
+                && let Output::Values(values) = &mut out.values
+            {
+                let indices = run.iter().map(|target| {
+                    let OffsetTarget::InBounds(at) = *target else {
+                        unreachable!()
+                    };
+                    rows[at] as usize
+                });
+                // Preserve the value reservation, including repeated references
+                // to the same variable-width payload, before growing the builder.
+                let bytes = indices.clone().fold(0usize, |total, r| {
+                    let len = match source {
+                        _ if source.is_null(r) => 0,
+                        FlatVector::Utf8 { views, .. } => views[r].len as usize,
+                        FlatVector::Binary { views, .. } => views[r].0.len as usize,
+                        FlatVector::Variant { slices, .. } => slices[r].len as usize,
+                        _ => 0,
+                    };
+                    total.saturating_add(size_of::<ScalarValue>() + len)
+                });
+                out.value_memory.try_grow(bytes.saturating_mul(2))?;
+                values
+                    .append_rows(source, indices)
+                    .map_err(ExecError::from_vector)?;
+                continue;
+            }
+            for &value in run {
+                let v = match value {
+                    OffsetTarget::InBounds(at) => source.get_scalar(rows[at] as usize),
+                    OffsetTarget::OutOfBounds => {
+                        let value = fallback.as_ref().unwrap().get_scalar(missed);
+                        missed += 1;
+                        value
+                    }
+                    OffsetTarget::Null => ScalarValue::Null(w.expr.get_type()),
+                };
+                out.scalar(v)?;
+            }
         }
     } else {
         for (i, &r) in rows.iter().enumerate() {

@@ -131,6 +131,18 @@ FROM (VALUES ('a'),('a'),(NULL)) t(v)
 ----
 a-a ["a","a"] 3 1
 
+query ITTII nosort
+SELECT g, STRING_AGG(s, sep) FILTER (WHERE keep),
+       ANY_VALUE(s) FILTER (WHERE keep), ARRAY_LENGTH(ARRAY_AGG(s) FILTER (WHERE keep)),
+       BOOL_OR(s IS NULL) FILTER (WHERE keep)
+FROM (VALUES (1, '字', '|', true), (1, '字', '|', true), (1, NULL, ',', true),
+             (2, 'skip', '/', false), (2, NULL, NULL, true), (2, 'x', NULL, true))
+     AS t(g, s, sep, keep)
+GROUP BY g ORDER BY g
+----
+1 字|字 字 3 true
+2 x x 2 true
+
 query RRRR nosort
 SELECT MEDIAN(n), QUANTILE_CONT(n,0.25),
        PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY n DESC),

@@ -710,7 +710,7 @@ fn execute_charged(
         )));
     }
     // Once all input and prepared expression vectors are charged and no window column
-    // allocates dynamically sized ScalarValue buffers, no further MemoryLimitExceeded
+    // allocates dynamically sized output buffers, no further MemoryLimitExceeded
     // can occur — drop the caller's raw input batches before allocating hash/scatter/output.
     let has_values_output = fields
         .iter()
@@ -819,7 +819,9 @@ fn execute_charged(
             let mut cols = fields
                 .iter()
                 .zip(&prepared)
-                .map(|(f, w)| frames::Column::new(&f.data_type, w.expr, memory_pool.clone()))
+                .map(|(f, w)| {
+                    frames::Column::new(&f.data_type, w.expr, memory_pool.clone(), rows.len())
+                })
                 .collect::<Vec<_>>();
             let mut bounded_survivors = limit
                 .is_some()
