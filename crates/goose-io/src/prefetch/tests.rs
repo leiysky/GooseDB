@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::pin::pin;
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::channel;
+use std::task::Context;
+use std::task::Waker;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -119,26 +122,30 @@ fn demand_uses_the_io_cap_and_does_not_wait_for_the_window() {
     let last = hub.new_ticket(2);
     assert!(first.waiting_for_io());
     assert!(!last.waiting_for_io());
-    let (result_tx, result) = channel();
-    let demand = std::thread::spawn(move || {
-        result_tx.send(last.get_chunks()).unwrap();
-    });
-    let deadline = fastant::Instant::now() + wait;
-    while !matches!(*hub.inner.slots[2].state.lock(), SlotState::InFlight { .. }) {
-        assert!(fastant::Instant::now() < deadline);
-        std::thread::yield_now();
-    }
     assert_eq!(hub.inner.io_sem.available_permits(), 0);
     assert_eq!(hub.inner.window_sem.available_permits(), 0);
-    assert!(started.recv_timeout(Duration::from_millis(20)).is_err());
 
+    // Poll the demand path ourselves while slot 0 owns the only I/O permit.
+    // A free permit would let the in-memory store complete in the same poll.
+    {
+        let mut read = pin!(hub.inner.fetch(2, &hub.inner.plans[2].cols, None));
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(started.try_recv().is_err());
+    }
+    assert!(matches!(
+        last.poll_chunks().unwrap(),
+        crate::io_channel::PollAsyncSlot::Pending { .. }
+    ));
     store.first_gate.release(1);
     // The first ticket still holds the only window slot. A demand for slot 2 can finish.
     assert_eq!(started.recv_timeout(wait).unwrap(), 2);
-    assert!(result.recv_timeout(wait).unwrap().unwrap().contains_key(&0));
+    assert!(last.get_chunks().unwrap().contains_key(&0));
     assert_eq!(hub.inner.window_sem.available_permits(), 0);
     first.release();
-    demand.join().unwrap();
 }
 
 #[test]
@@ -266,13 +273,15 @@ fn byte_budget_caps_wide_row_groups_without_deadlocking_oversized_slot() {
 
     // Slot 0 starts and consumes 10_000 of 12_000 bytes; slot 1 (10_000 bytes) must wait.
     assert_eq!(started.recv_timeout(wait).unwrap(), 0);
-    assert!(started.recv_timeout(Duration::from_millis(40)).is_err());
+    hub.inner.pump_ready_window();
+    assert_eq!(*hub.inner.next_speculative_slot.lock(), 1);
 
     // Releasing slot 0 frees its byte budget and immediately allows slot 1 to prefetch.
     assert_eq!(t0.get_chunks().unwrap()[&0].data().len(), 10_000);
     t0.release();
     assert_eq!(started.recv_timeout(wait).unwrap(), 10_000);
-    assert!(started.recv_timeout(Duration::from_millis(40)).is_err());
+    hub.inner.pump_ready_window();
+    assert_eq!(*hub.inner.next_speculative_slot.lock(), 2);
 
     // Releasing slot 1 allows oversized slot 2 (20_000 > 12_000) to proceed without deadlock.
     assert_eq!(t1.get_chunks().unwrap()[&0].data().len(), 10_000);
@@ -282,8 +291,8 @@ fn byte_budget_caps_wide_row_groups_without_deadlocking_oversized_slot() {
     t2.release();
 }
 
-#[test]
-fn shared_global_io_semaphore_bounds_concurrent_scans() {
+#[tokio::test]
+async fn shared_global_io_semaphore_bounds_concurrent_scans() {
     let shared_sem = Arc::new(Semaphore::new(1));
     let (started1_tx, started1) = channel();
     let (finished1_tx, _finished1) = channel();
@@ -326,16 +335,21 @@ fn shared_global_io_semaphore_bounds_concurrent_scans() {
         vec![plans()[0].clone()],
         Arc::clone(&shared_sem),
     );
-    hub2.arm();
-    // Hub 2 must block behind hub 1 because the shared global semaphore only has 1 permit.
-    assert!(started2.recv_timeout(Duration::from_millis(40)).is_err());
+    // Drive the second scan to its first suspension while the first holds the group permit.
+    let mut read = pin!(hub2.inner.fetch(0, &hub2.inner.plans[0].cols, None));
+    assert!(
+        read.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(hub2.inner.io_sem.available_permits(), 7);
+    assert!(started2.try_recv().is_err());
 
     store1.first_gate.release(1);
-    assert_eq!(started2.recv_timeout(wait).unwrap(), 0);
-    let t1 = hub1.new_ticket(0);
-    let t2 = hub2.new_ticket(0);
-    assert!(t1.get_chunks().unwrap().contains_key(&0));
-    assert!(t2.get_chunks().unwrap().contains_key(&0));
+    let chunks = tokio::time::timeout(wait, read).await.unwrap().unwrap();
+    assert_eq!(started2.try_recv().unwrap(), 0);
+    assert!(chunks.contains_key(&0));
+    assert!(hub1.new_ticket(0).get_chunks().unwrap().contains_key(&0));
 }
 
 #[test]
@@ -412,6 +426,7 @@ fn forward_drop_of_untouched_tickets_cancels_lookahead_immediately() {
         ten_plans,
     );
     let tickets: Vec<_> = (0..10).map(|i| hub.new_ticket(i)).collect();
+    let inner = Arc::clone(&hub.inner);
     drop(hub);
 
     // Consume and explicitly release ticket 0 (allowing lookahead up to slots 0, 1, 2).
@@ -424,16 +439,13 @@ fn forward_drop_of_untouched_tickets_cancels_lookahead_immediately() {
     initial.sort_unstable();
     assert_eq!(initial, vec![0, 1, 2]);
 
-    // Simulate slow forward `Vec::drop` where the thread pauses between dropping
-    // `tickets[1]` and `tickets[9]`: zero additional slots (>= 3) may start.
+    // Dropping the first untouched ticket stops lookahead before it frees a slot.
     let mut iter = tickets.into_iter();
-    drop(iter.next()); // ticket 0 (already released)
-    drop(iter.next()); // ticket 1 (untouched -> stops speculative lookahead before retiring!)
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(
-        started.try_recv().is_err(),
-        "dropping untouched ticket 1 must not release window permits to spawn slot >= 3"
-    );
+    drop(iter.next()); // ticket 0, already released
+    drop(iter.next()); // ticket 1, untouched
+    assert!(inner.speculative_stopped.load(Ordering::Acquire));
+    inner.pump_ready_window();
+    assert_eq!(*inner.next_speculative_slot.lock(), 3);
     drop(iter);
     assert!(started.try_recv().is_err());
 }
