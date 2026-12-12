@@ -27,7 +27,7 @@ from ._cursor import Cursor
 from ._ffi import GooseError
 from ._ipc import Reader
 from ._params import prepare
-from ._workspace import read_workspace, workspace_tokens
+from ._workspace import workspace_source, workspace_tokens
 
 # Bound the diagnostic JSON read from an HTTP peer. One extra byte detects truncation.
 _MAX_ERROR_BODY_BYTES = 64 * 1024
@@ -47,7 +47,9 @@ def workspace_spec(value, *, base=None, interactive=False):
             else:
                 spec[key] = field
         return spec
-    text = read_workspace(value, local=False)
+    text, parent = workspace_source(value)
+    editing = interactive and parent is None
+    declared = set()
     tokens = [match.group() for match in workspace_tokens(text)]
     tokens.reverse()
 
@@ -59,6 +61,11 @@ def workspace_spec(value, *, base=None, interactive=False):
     def expect(token):
         if pop() != token:
             raise ValueError(f"Expected {token!r} in workspace")
+
+    def declare(op, name=""):
+        if not editing and (op, name) in declared:
+            raise ValueError(f"Duplicate {op} {name}".rstrip())
+        declared.add((op, name))
 
     def word(qualified=False):
         raw = pop().lower()
@@ -84,13 +91,15 @@ def workspace_spec(value, *, base=None, interactive=False):
     while tokens:
         op = word()
         if op == "use":
+            declare(op)
             spec["use"] = word(True)
         elif op == "set":
             name = word(True)
+            declare(op, name)
             expect("=")
             spec.setdefault("settings", {})[name] = scalar()
         elif op in ("unmount", "unset"):
-            if not interactive:
+            if not editing:
                 raise ValueError("Overlay removal is only valid interactively")
             name = word(qualified=op == "unset")
             group = spec.get("settings" if op == "unset" else "mounts", {})
@@ -103,8 +112,7 @@ def workspace_spec(value, *, base=None, interactive=False):
         elif op in ("mount", "secret"):
             group = spec.setdefault(op + "s", {})
             name = word()
-            if not interactive and name in group:
-                raise ValueError(f"Duplicate {op}")
+            declare(op, name)
             item = {"kind": word()}
             if op == "mount":
                 item["uri"] = scalar()

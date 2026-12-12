@@ -653,6 +653,42 @@ mount fixture sample "tpch"
 }
 
 #[test]
+fn workspace_tools_check_and_report_declared_settings() {
+    let home = CliFixture::new();
+    let path = home.0.join("Goosefile");
+    let run = |args: &[&str]| {
+        command(&home.0)
+            .arg("workspace")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&path, "# distributed\nset stage_execution_mod = \"batch\"").unwrap();
+    let check = run(&["check", "--format", "json"]);
+    assert_eq!(check.status.code(), Some(1));
+    let error: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(error["diagnostics"][0]["line"], 2);
+    assert!(
+        error["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stage_execution_mode")
+    );
+
+    std::fs::write(
+        &path,
+        "set stage_execution_mode = \"batch\"\nset max_inflight_reads = 8",
+    )
+    .unwrap();
+    let plan = run(&["plan", "--format", "json"]);
+    let output: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(output["settings"]["stage_execution_mode"], "batch");
+    assert_eq!(output["settings"]["max_inflight_reads"], 8);
+    let text = String::from_utf8(run(&["plan"]).stdout).unwrap();
+    assert!(text.contains("set stage_execution_mode = \"batch\""));
+}
+
+#[test]
 fn temporary_settings_restore_the_loaded_value() {
     let home = CliFixture::new();
     std::fs::write(

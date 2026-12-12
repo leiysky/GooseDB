@@ -19,18 +19,14 @@ import re
 from pathlib import Path
 
 _TOKEN = re.compile(r'\s+|\#[^\n]*|//[^\n]*|"(?:\\.|[^"\\])*"|[{}=();,\[\]]|[A-Za-z0-9_.+\-]+')
-_MOUNT_SCHEMES = ("s3://", "s3a://", "s3n://", "gs://", "gcs://", "az://", "azblob://",
-                  "abfs://", "abfss://", "http://", "https://", "file://")
 _DECLARATIONS = {"use", "set", "mount", "unmount", "unset", "secret"}
 
 
-def workspace_tokens(text, *, strict=True):
+def workspace_tokens(text):
     pos = 0
     while pos < len(text):
         match = _TOKEN.match(text, pos)
         if match is None:
-            if not strict:
-                return  # Let the native parser report this token at its original line.
             raise ValueError(f"Invalid workspace token at offset {pos}")
         pos = match.end()
         token = match.group()
@@ -38,55 +34,24 @@ def workspace_tokens(text, *, strict=True):
             yield match
 
 
-def _host_path(raw, parent):
-    path = Path(raw)
-    if not raw or path.is_absolute():
-        return raw
-    if raw == "~" or raw.startswith(("~/", "~" + os.sep)):
-        home = os.environ.get("USERPROFILE" if os.name == "nt" else "HOME")
-        if home:
-            return str(Path(home).joinpath(*path.parts[1:]))
-    return str(parent / path)
-
-
-def _anchor_paths(text, parent):
-    # The embedded ABI takes DSL text. Replace only path literals and leave the
-    # rest, including comments and line breaks, for the native workspace parser.
-    parts = []
-    end = 0
-    previous = ()
-    secret_properties = False
-    for match in workspace_tokens(text, strict=False):
-        token = match.group()
-        mount = len(previous) == 3 and previous[0] == "mount" and previous[2] in ("goose", "directory")
-        if token in ("{", "}"):
-            secret_properties = token == "{" and len(previous) == 3 and previous[0] == "secret"
-        path_property = secret_properties and previous[-2:] in (("token_file", "="), ("credential_path", "="))
-        if token.startswith('"') and (path_property or mount or previous[-2:] == ("file", "(")):
-            try:
-                raw = json.loads(token)
-            except ValueError:
-                break  # Preserve the invalid literal for the native parser.
-            uri = mount and (raw.lower().startswith(_MOUNT_SCHEMES) or raw.strip().lower().startswith("sample://"))
-            if not uri:
-                path = _host_path(raw, parent)
-                if path != raw:
-                    parts.extend((text[end:match.start()], json.dumps(path)))
-                    end = match.end()
-        previous = (*previous[-2:], token.lower())
-    parts.append(text[end:])
-    return "".join(parts)
-
-
-def read_workspace(value, *, local=True):
+def workspace_source(value):
+    """Return the unchanged DSL and, for files, its parent directory."""
     if isinstance(value, str):
         if not value.strip() or "\n" in value or "\x00" in value:
-            return value
+            return value, None
         first = value.lstrip().split(maxsplit=1)[0].lower()
         if first in _DECLARATIONS or first.startswith(("#", "//")):
-            return value
+            return value, None
     elif not isinstance(value, os.PathLike):
         raise TypeError("workspace must be a path or DSL text")
     path = Path(value)
-    text = path.read_text(encoding="utf-8")
-    return _anchor_paths(text, path.parent.resolve()) if local else text
+    return path.read_text(encoding="utf-8"), path.parent
+
+
+def embedded_workspace(value):
+    text, parent = workspace_source(value)
+    if parent is None:
+        return text
+    if "\x00" in text:
+        raise ValueError("workspace cannot contain NUL")
+    return json.dumps({"dsl": text, "base_dir": str(parent.resolve())})

@@ -21,6 +21,8 @@ For source builds, custom `GOOSE_LIB_PATH` overrides, or remote-only environment
 
 Open an in-memory engine (or pass a `Goosefile` mounting local and cloud Parquet/Iceberg catalogs), bind typed `$name` or `?` parameters, and spawn isolated Copy-on-Write sessions sharing the same object cache and fair scheduler:
 
+Passing a file path to `connect` or `apply_workspace` resolves local mounts and credential files relative to the Goosefile directory. Inline DSL uses the working directory. A file follows the [workspace declaration rules](/reference/workspace-dsl) even when applied to an open session.
+
 ```python
 import pygoose
 

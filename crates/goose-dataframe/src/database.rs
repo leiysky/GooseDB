@@ -160,7 +160,7 @@ impl Database {
         let mut workspace = opts.workspace.unwrap_or_default();
         if let Some(dsl) = opts.workspace_dsl {
             workspace = workspace
-                .overlay_dsl(&dsl, WorkspaceParseMode::File, posture)
+                .overlay_embedded(&dsl, WorkspaceParseMode::File, posture)
                 .map_err(DataFrameError::from_io)?;
         }
         if !matches!(uri_or_path, "" | ":memory:") {

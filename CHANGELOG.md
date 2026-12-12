@@ -51,7 +51,9 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - In a finite memory pool without scratch storage, use the smaller candidate input for eligible semi and anti joins when it fits. On single-node SF100 TPC-H Q21 with a 96 GiB pool, median wall time fell from 13.186 to 6.572 seconds.
 
-- Add offline Goosefile check, plan and formatting commands, plus SQL session setting inspection and temporary overrides.
+- Add offline Goosefile check, plan and formatting commands, plus SQL session setting inspection and temporary overrides. Plans show declared settings. Files reject repeated `use` or duplicate `set` keys. Move application settings to `custom.<name>` because unknown keys now fail validation.
+
+- Python resolves relative Iceberg warehouse paths from the Goosefile directory when opening a database or applying a workspace to a session.
 - Count backing-store GETs and bytes across remote readers sharing a process cache.
 - Reuse preaggregated join keys to filter a local dimension scan. On TPC-H SF100 Q10, the customer scan returns 3.88 million of 15 million rows and the final grouping can reuse verified unique keys.
 - Keep known multi-scan progress totals through joins, shuffle stages and scan replays.

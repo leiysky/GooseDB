@@ -86,6 +86,8 @@ with pygoose.connect(read_only=True) as db:
 
 ## 显式 `Database` / `Session` 限额与 `apply_workspace`
 
+向 `connect` 或 `apply_workspace` 传入文件路径时，本地挂载和凭据文件的相对路径以 Goosefile 所在目录为基准。直接传入 DSL 时，以当前工作目录为基准。向现有会话加载文件也遵循 [Goosefile 声明规则](/zh/reference/workspace-dsl)。
+
 在服务端或多线程宿主应用中，可通过 `Database`（或 `pygoose.connect(...)`）创建独立的嵌入式引擎实例，再通过 `db.session(...)` 派生多个写时复制（Copy-on-Write）并发会话。所有子会话共享底层对象缓存与加权公平队列（WFQ）调度器，但各自拥有独立的临时表、工作区覆盖层、租户权重与内存上限：
 
 ```python

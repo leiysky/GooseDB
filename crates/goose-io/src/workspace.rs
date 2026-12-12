@@ -138,6 +138,13 @@ fn parse_workspace_byte_size(raw: &str) -> Option<u64> {
     num.checked_mul(mult)
 }
 
+const STAGE_MODE: &str = "stage_execution_mode";
+const INFLIGHT_READS: &str = "max_inflight_reads";
+const CELL_ROWS: &str = "max_cell_input_rows";
+const CELL_BYTES: &str = "max_cell_input_bytes";
+const TIMEZONE: &str = "timezone";
+const SETTINGS: &[&str] = &[STAGE_MODE, INFLIGHT_READS, CELL_ROWS, CELL_BYTES, TIMEZONE];
+
 fn check_key(key: &str) -> exn::Result<(), IoError> {
     let k = key.to_ascii_lowercase();
     let normalized = k
@@ -168,7 +175,19 @@ fn check_key(key: &str) -> exn::Result<(), IoError> {
             "Invalid or reserved workspace setting"
         ));
     }
-    Ok(())
+    if SETTINGS.contains(&key) || key.starts_with("custom.") {
+        return Ok(());
+    }
+    let suggestion = SETTINGS
+        .iter()
+        .filter(|name| name.len().abs_diff(key.len()) <= 2)
+        .map(|name| (strsim::levenshtein(key, name), name))
+        .filter(|(distance, _)| *distance <= 2)
+        .min();
+    exn::bail!(IoError::invalid_sql(match suggestion {
+        Some((_, name)) => format!("Unknown workspace setting. Did you mean '{name}'?"),
+        None => "Unknown workspace setting. Use 'custom.<name>' for application values".into(),
+    }))
 }
 pub fn scalar_text(value: &Value) -> exn::Result<String, IoError> {
     match value {
@@ -347,6 +366,42 @@ impl WorkspaceSpec {
         parser::parse(self.clone(), dsl, mode, posture, None, None, None)
     }
 
+    /// Embedded callers can pass inline DSL or a Goosefile's text and absolute
+    /// parent directory through the same C string. Only the host sets the posture.
+    pub fn overlay_embedded(
+        &self,
+        source: &str,
+        mode: WorkspaceParseMode,
+        posture: WorkspacePosture,
+    ) -> exn::Result<Self, IoError> {
+        if !source.trim_start().starts_with('{') {
+            return self.overlay_dsl(source, mode, posture);
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Goosefile {
+            dsl: String,
+            base_dir: String,
+        }
+        let file: Goosefile = serde_json::from_str(source)
+            .map_err(|_| IoError::invalid_sql("Expected Goosefile dsl and base_dir"))?;
+        let base_dir = Path::new(&file.base_dir);
+        if !base_dir.is_absolute() || file.base_dir.contains('\0') || file.dsl.contains('\0') {
+            exn::bail!(IoError::invalid_sql(
+                "Goosefile requires an absolute base_dir and NUL-free input"
+            ));
+        }
+        parser::parse(
+            self.clone(),
+            &file.dsl,
+            WorkspaceParseMode::File,
+            posture,
+            Some(base_dir),
+            None,
+            None,
+        )
+    }
+
     pub fn edit_session(
         &self,
         dsl: &str,
@@ -374,13 +429,13 @@ impl WorkspaceSpec {
         let mut limits = goose_vector::ReadLimits {
             max_inflight: self
                 .settings
-                .get("max_inflight_reads")
+                .get(INFLIGHT_READS)
                 .map(positive)
                 .transpose()?,
             ..Default::default()
         };
         for mount in self.mounts.values() {
-            if let Some(value) = mount.options.get("max_inflight_reads") {
+            if let Some(value) = mount.options.get(INFLIGHT_READS) {
                 let limit = positive(value)?;
                 let key = crate::opendal_store::read_limit_scope(&mount.uri)?;
                 limits
@@ -398,7 +453,7 @@ impl WorkspaceSpec {
         &self,
     ) -> exn::Result<Option<goose_ir::StageExecutionMode>, IoError> {
         self.settings
-            .get("stage_execution_mode")
+            .get(STAGE_MODE)
             .map(|value| {
                 value
                     .as_str()
@@ -413,7 +468,7 @@ impl WorkspaceSpec {
 
     /// Optional cell materialized input row cap (`set max_cell_input_rows = 2000000`).
     pub fn max_cell_input_rows(&self) -> exn::Result<Option<usize>, IoError> {
-        let Some(value) = self.settings.get("max_cell_input_rows") else {
+        let Some(value) = self.settings.get(CELL_ROWS) else {
             return Ok(None);
         };
         let n = match value {
@@ -434,7 +489,7 @@ impl WorkspaceSpec {
     /// Optional cell materialized input byte cap (`set max_cell_input_bytes = "256MiB"` or integer
     /// bytes).
     pub fn max_cell_input_bytes(&self) -> exn::Result<Option<usize>, IoError> {
-        let Some(value) = self.settings.get("max_cell_input_bytes") else {
+        let Some(value) = self.settings.get(CELL_BYTES) else {
             return Ok(None);
         };
         let bytes = match value {
@@ -505,6 +560,11 @@ impl WorkspaceSpec {
         for (key, val) in &self.settings {
             check_key(key)
                 .map_err(|err| IoError::invalid_sql(format!("Setting '{key}': {}", err.message)))?;
+            if key == TIMEZONE && val.as_str().is_none_or(|s| s.trim().is_empty()) {
+                exn::bail!(IoError::invalid_sql(
+                    "Setting 'timezone' must be a nonempty string"
+                ));
+            }
             scalar_text(val)?;
         }
         for (name, secret) in &self.secrets {
@@ -637,6 +697,53 @@ mod tests {
     }
 
     #[test]
+    fn files_reject_duplicate_declarations_but_edits_can_override_them() {
+        let base = WorkspaceSpec::parse(
+            r#"use sample.tpch; set stage_execution_mode = "batch""#,
+            File,
+            TrustedHost,
+        )
+        .unwrap();
+        for (first, second) in [
+            ("use sample.tpch", "USE sample.market"),
+            (
+                "set timezone = \"UTC\"",
+                "set TIMEZONE = \"Asia/Singapore\"",
+            ),
+            ("set custom.enabled = true", "set custom.enabled = false"),
+        ] {
+            let dsl = format!("{first}\n  {second}");
+            let err = base.overlay_dsl(&dsl, File, TrustedHost).unwrap_err();
+            assert!(err.message.contains("line 2, column 3: Duplicate"), "{err}");
+            let edited = base.overlay_dsl(&dsl, Interactive, TrustedHost).unwrap();
+            let layered = base.overlay_dsl(second, File, TrustedHost).unwrap();
+            assert_eq!(edited, layered);
+        }
+    }
+
+    #[test]
+    fn settings_have_known_names_and_typed_values_in_dsl_and_json() {
+        for (key, value) in [
+            ("stage_execution_mod", serde_json::json!("batch")),
+            ("timezone", serde_json::json!(false)),
+            ("enabled", serde_json::json!(true)),
+        ] {
+            let dsl = format!("use sample.tpch\nset {key} = {value}");
+            let error = WorkspaceSpec::parse(&dsl, File, TrustedHost).unwrap_err();
+            assert!(error.message.contains("line 2, column 1"), "{error}");
+            let json = serde_json::json!({"settings":{(key):value}});
+            assert!(WorkspaceSpec::from_remote_json(json).is_err());
+        }
+        let dsl = "unset stage_execution_mod";
+        let error = WorkspaceSpec::parse(dsl, Interactive, TrustedHost).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("Did you mean 'stage_execution_mode'?")
+        );
+    }
+
+    #[test]
     fn file_backed_secrets_resolve_from_the_trusted_workspace_directory() {
         use crate::iceberg::rest_client::RestCatalogAuth;
 
@@ -665,6 +772,16 @@ mod tests {
         );
         assert!(
             WorkspaceSpec::parse_with_base_dir(dsl, File, RemoteUntrusted, Some(&config)).is_err()
+        );
+        let source = serde_json::json!({"base_dir":config,"dsl":dsl}).to_string();
+        let base = WorkspaceSpec::default();
+        assert_eq!(
+            base.overlay_embedded(&source, File, TrustedHost).unwrap(),
+            spec
+        );
+        assert!(
+            base.overlay_embedded(&source, Interactive, RemoteUntrusted)
+                .is_err()
         );
         std::fs::remove_dir_all(config).unwrap();
     }
@@ -802,7 +919,7 @@ mod tests {
         use lake.analytics
         mount lake iceberg_rest "https://catalog.example.com" { auth = secret.cred }
         secret cred oauth2 { client_id = env("CLIENT") client_secret = file("/test/credential") token_url = "https://idp.example.com/token" audience = "catalog" }
-        set enabled = [true, 12, "x"] // list
+        set custom.enabled = [true, 12, "x"] // list
         "#;
         let spec = WorkspaceSpec::parse(dsl, File, TrustedHost).unwrap();
         assert_eq!(
@@ -817,7 +934,7 @@ mod tests {
         assert_eq!(spec.fingerprint(), copy.fingerprint());
         assert_ne!(
             spec.fingerprint(),
-            spec.overlay_dsl("unset enabled", Interactive, TrustedHost)
+            spec.overlay_dsl("unset custom.enabled", Interactive, TrustedHost)
                 .unwrap()
                 .fingerprint()
         );

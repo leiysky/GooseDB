@@ -546,6 +546,7 @@ async fn result_formats_and_workspace_bound_retries() {
         ("threads", json!(8)),
         ("max_inflight_reads", json!(0)),
         ("stage_execution_mode", json!("invalid")),
+        ("stage_execution_mod", json!("batch")),
     ] {
         let dsl = json!(format!("set {key} = {value}"));
         let envelope = json!({"settings":{(key):value}});

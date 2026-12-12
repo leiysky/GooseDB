@@ -84,6 +84,7 @@ roaring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 snap = "1"
+strsim = "0.11"
 subtle = "2"
 tokio = { workspace = true }
 zstd = "0.14"
