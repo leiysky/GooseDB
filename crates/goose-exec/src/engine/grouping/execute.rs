@@ -594,6 +594,10 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         && !use_raw_spill
         && streaming_distinct.is_none()
         && !agg_exec_inner.positional_groups
+        && matches!(
+            agg_exec_inner.mode,
+            HashAggMode::Single | HashAggMode::Partial
+        )
     {
         try_enable_narrow_decimal_scan(&mut source, &agg_exec_inner, &eff_input_schema);
     }
