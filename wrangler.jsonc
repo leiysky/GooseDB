@@ -1,0 +1,15 @@
+{
+  // Workers Builds runs PR previews from the repository root.
+  // Production routes are managed in docs/wrangler.jsonc.
+  "name": "goosedb",
+  "compatibility_date": "2026-12-01",
+  "previews": {},
+  "build": {
+    "command": "npm --prefix docs ci && npm --prefix docs run build"
+  },
+  "assets": {
+    "directory": "docs/.vitepress/dist",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  }
+}
