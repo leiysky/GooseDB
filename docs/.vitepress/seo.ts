@@ -109,7 +109,7 @@ export function seoHead(ctx: TransformContext): HeadConfig[] {
     '@type': 'Organization',
     name: 'GooseDB Developers',
     url: SITE,
-    logo: `${SITE}/apple-touch-icon-180.png`,
+    logo: `${SITE}/brand/apple-touch-icon-180.png`,
     sameAs: [REPO],
   }
 
