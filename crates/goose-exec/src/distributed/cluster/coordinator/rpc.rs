@@ -142,12 +142,23 @@ pub(super) fn send_stage_rpc(
                 ..
             },
             Some(output),
-        ) => crate::distributed::transport::send_result_stage(
-            addr,
-            msg,
-            output,
-            env.stages.coordinator_pool.clone(),
-        ),
+        ) => {
+            let mut first_failure = false;
+            let response = crate::distributed::transport::send_result_stage(
+                addr,
+                msg,
+                output,
+                env.stages.coordinator_pool.clone(),
+                |error| first_failure = env.stages.record_first_failure(error.clone()).1,
+            );
+            if first_failure {
+                broadcast_job_control(
+                    env.worker_addrs,
+                    &WireMessage::CancelJob { job_id: env.job_id },
+                );
+            }
+            response
+        }
         _ => send_rpc_typed_in_pool(addr, msg, &env.stages.coordinator_pool),
     };
     let resp = match response {

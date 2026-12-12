@@ -33,6 +33,53 @@ use super::*;
 use crate::distributed::protocol::WireMessage;
 
 #[test]
+fn root_delivery_error_is_recorded_before_stopping_the_worker() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let recorded = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_frame(&mut socket).unwrap();
+            let row = goose_vector::RowVector::new_with_rows(
+                Arc::new(goose_ir::Schema::empty()),
+                Vec::new(),
+                1,
+            )
+            .unwrap();
+            write_frame(
+                &mut socket,
+                &WireMessage::StageResultBatch {
+                    bytes: goose_vector::encode_row_vector_chunk(&[row]).into(),
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                read_frame(&mut socket).unwrap(),
+                WireMessage::StopResultStream
+            ));
+            assert!(recorded.load(Ordering::Acquire));
+        });
+        let sink: crate::engine::RootOutput =
+            Arc::new(|_| Err(crate::ExecError::transport("output closed").into()));
+        let error = send_result_stage(
+            &addr,
+            &WireMessage::ping(),
+            &sink,
+            crate::MemoryPool::unbounded(),
+            |error| {
+                assert_eq!(error.code, goose_ir::ErrorCode::Transport);
+                assert_eq!(error.message, "output closed");
+                assert!(!recorded.swap(true, Ordering::AcqRel));
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::Transport);
+        worker.join().unwrap();
+    });
+}
+
+#[test]
 fn failed_root_reply_cannot_be_checked_out_for_the_next_rpc() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -61,6 +108,7 @@ fn failed_root_reply_cannot_be_checked_out_for_the_next_rpc() {
         &WireMessage::ping(),
         &sink,
         crate::MemoryPool::unbounded(),
+        |_| panic!("worker reply failed before result delivery"),
     )
     .unwrap_err();
     assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);

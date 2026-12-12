@@ -488,16 +488,10 @@ fn tcp_info_rtt_ns(_stream: &TcpStream) -> Option<u64> {
     None
 }
 
-fn exchange_payload_typed(
-    addr: &str,
-    payload: &[u8],
-    timeout: Duration,
-    credit_scope: Option<u64>,
-    output: Option<(&crate::engine::RootOutput, Arc<crate::MemoryPool>)>,
-    receive_pool: Option<&Arc<crate::MemoryPool>>,
-) -> exn::Result<WireMessage, DistributedError> {
-    exchange_payload_typed_timed(addr, payload, timeout, credit_scope, output, receive_pool)
-        .map(|(msg, _)| msg)
+struct ResultReceiver<'a> {
+    sink: &'a crate::engine::RootOutput,
+    pool: Arc<crate::MemoryPool>,
+    on_failure: &'a mut dyn FnMut(&DistributedError),
 }
 
 fn exchange_payload_typed_timed(
@@ -505,13 +499,12 @@ fn exchange_payload_typed_timed(
     payload: &[u8],
     timeout: Duration,
     credit_scope: Option<u64>,
-    output: Option<(&crate::engine::RootOutput, Arc<crate::MemoryPool>)>,
+    mut output: Option<ResultReceiver<'_>>,
     receive_pool: Option<&Arc<crate::MemoryPool>>,
 ) -> exn::Result<(WireMessage, RpcTiming), DistributedError> {
     // Never replay a partially written request. A checkout error precedes every byte.
     let scope = ConnectionScope::current(credit_scope);
     let pool = crate::ExecGlobalContext::current().rpc_pool();
-    let reply_pool = receive_pool.or_else(|| output.as_ref().map(|(_, pool)| pool));
     let (mut pooled, reused, since) = pool.send_request(addr, &scope, payload, &[])?;
     let result = (|| loop {
         let reply = pooled
@@ -520,18 +513,21 @@ fn exchange_payload_typed_timed(
                 &mut pooled.stream,
                 MAX_FRAME_BYTES,
                 goose_vector::QueryDeadline::current().cap(timeout),
-                reply_pool,
+                receive_pool.or_else(|| output.as_ref().map(|receiver| &receiver.pool)),
             )
             .map_err(|e| prefix_worker_error(addr, e))?;
         let WireMessage::StageResultBatch { bytes } = reply else {
             return Ok(reply);
         };
-        let Some((sink, pool)) = output.as_ref() else {
+        let Some(receiver) = output.as_mut() else {
             exn::bail!(DistributedError::data_corruption(
                 "Unrequested result stream"
             ));
         };
-        if let Err(err) = result_stream::deliver(sink, pool.clone(), bytes) {
+        if let Err(err) = result_stream::deliver(receiver.sink, receiver.pool.clone(), bytes) {
+            // Stopping this stream can immediately cancel an overlapping producer.
+            // Preserve the delivery error before the producer can report cancellation.
+            (receiver.on_failure)(&err);
             let _ = pooled
                 .timeouts
                 .write_frame(&mut pooled.stream, &WireMessage::StopResultStream);
@@ -814,14 +810,19 @@ pub(in super::super) fn send_result_stage(
     msg: &WireMessage,
     output: &crate::engine::RootOutput,
     pool: Arc<crate::MemoryPool>,
+    mut on_failure: impl FnMut(&DistributedError),
 ) -> exn::Result<WireMessage, DistributedError> {
     let _deadline = msg.stage_deadline().enter();
-    let reply = exchange_payload_typed(
+    let (reply, _) = exchange_payload_typed_timed(
         addr,
         &msg.encode(),
         STAGE_TIMEOUT,
         None,
-        Some((output, pool)),
+        Some(ResultReceiver {
+            sink: output,
+            pool,
+            on_failure: &mut on_failure,
+        }),
         None,
     )?;
     unwrap_rpc_response(addr, reply)
