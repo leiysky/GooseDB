@@ -13,7 +13,12 @@
 // limitations under the License.
 
 //! Bounded task and bucket distributions on the coordinator's clock.
+mod critical_path;
+
 use std::collections::BTreeMap;
+
+pub use critical_path::CriticalPath;
+pub use critical_path::StageWindow;
 
 pub(crate) const MAX_STAGES: usize = 64;
 const KEEP: usize = 5;
@@ -165,6 +170,7 @@ impl Attempt {
 
 #[derive(Debug, Default, Clone)]
 pub struct TaskStage {
+    pub window: StageWindow,
     pub exchange: Option<u64>,
     pub is_root: bool,
     pub elapsed: Distribution,
@@ -227,6 +233,7 @@ impl TaskStage {
             .map_or("No dominant measured phase", |i| labels[i])
     }
     pub(crate) fn record(&mut self, attempt: Attempt, detail: bool) {
+        self.window.record(&attempt);
         self.elapsed.add(attempt.wall());
         self.failures += u64::from(!attempt.success);
         self.replays += u64::from(attempt.replay);
@@ -295,6 +302,10 @@ impl BucketSummary {
 pub struct TaskTails {
     pub stages: BTreeMap<u64, TaskStage>,
     pub buckets: BTreeMap<u64, BucketSummary>,
+    /// Executed exchange -> scheduler prerequisites, including filter-only dependencies.
+    pub dependencies: BTreeMap<u64, Vec<u64>>,
+    /// Reserved producer -> consumer stage IDs. Failed reservations run serially.
+    pub pipelines: BTreeMap<u64, u64>,
     pub truncated: bool,
 }
 

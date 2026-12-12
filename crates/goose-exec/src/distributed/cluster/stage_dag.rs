@@ -30,6 +30,7 @@ use super::SHARED_EXCHANGE;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::spawn_rpc;
 use crate::distributed::DistributedError;
+use crate::metrics::tails::MAX_STAGES;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalCteDef;
 use crate::planner::PhysicalPlan;
@@ -1072,6 +1073,38 @@ fn select_next_ready(
     ready.remove(best_pos)
 }
 
+// ReleaseTrace uses one bit per stage in each dependency mask.
+const _: () = assert!(MAX_STAGES <= u64::BITS as usize);
+
+/// Record the edges actually released, including a reversed build decision.
+/// An inlined or declined producer passes its prerequisites through to its
+/// dependents. A deferred pipeline still has a physical dispatch of its own.
+struct ReleaseTrace {
+    exchanges: Vec<u64>,
+    incoming: [u64; MAX_STAGES],
+    dispatched: u64,
+}
+
+impl ReleaseTrace {
+    fn finish(self, state: &StageExchanges<'_>) {
+        let Some(tails) = &state.task_tails else {
+            return;
+        };
+        let mut tails = tails.lock();
+        for (i, &id) in self.exchanges.iter().enumerate() {
+            if self.dispatched & (1 << i) != 0 {
+                let parents = self
+                    .exchanges
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, &parent)| (self.incoming[i] & (1 << j) != 0).then_some(parent))
+                    .collect();
+                tails.dependencies.insert(id, parents);
+            }
+        }
+    }
+}
+
 impl StageDag {
     fn run(
         self,
@@ -1125,6 +1158,12 @@ impl StageDag {
             .collect();
         // One dispatcher owns all pending fragments and completed outputs.
         // Workers take their fragments by value and publish one terminal result.
+        let mut trace =
+            (state.task_tails.is_some() && self.stages.len() <= MAX_STAGES).then(|| ReleaseTrace {
+                exchanges: self.stages.iter().map(|stage| stage.exchange).collect(),
+                incoming: [0; MAX_STAGES],
+                dispatched: 0,
+            });
         let mut outputs = Vec::from_iter((0..self.stages.len()).map(|_| Output::Materialized));
         let mut stages: Vec<_> = self.stages.into_iter().map(Some).collect();
         // The first failure stops sibling stages on the workers at once. Without it, the
@@ -1141,29 +1180,43 @@ impl StageDag {
             state.check_aborted()?;
             work(stage, enabled).map_err(fail)
         };
-        std::thread::scope(|scope| {
+        let result = std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
             let mut running = 0usize;
             let mut running_heavy = 0usize;
-            let mut release =
-                |i: usize, early: bool, after: Option<usize>, ready: &mut VecDeque<usize>| {
-                    downstream[i].retain(|&(child, optional)| {
-                        if early && !optional {
-                            return true;
-                        }
-                        pending[child] -= 1;
-                        if pending[child] == 0 {
-                            ready.push_back(child);
-                        }
-                        false
-                    });
-                    if let Some(build) = after {
-                        // Forward filter edges have been released. Wait for the right
-                        // build's commitment before pricing broadcast of that build.
-                        pending[i] += 1;
-                        downstream[build].push((i, false));
+            let mut release = |i: usize,
+                               output: Option<&Output>,
+                               after: Option<usize>,
+                               ready: &mut VecDeque<usize>| {
+                let early = output.is_none();
+                let released = trace.as_mut().map(|t| {
+                    if matches!(output, None | Some(Output::Inline(_))) {
+                        t.incoming[i]
+                    } else {
+                        t.dispatched |= 1 << i;
+                        1 << i
                     }
-                };
+                });
+                downstream[i].retain(|&(child, optional)| {
+                    if early && !optional {
+                        return true;
+                    }
+                    if let (Some(t), Some(bits)) = (&mut trace, released) {
+                        t.incoming[child] |= bits;
+                    }
+                    pending[child] -= 1;
+                    if pending[child] == 0 {
+                        ready.push_back(child);
+                    }
+                    false
+                });
+                if let Some(build) = after {
+                    // Forward filter edges have been released. Wait for the right
+                    // build's commitment before pricing broadcast of that build.
+                    pending[i] += 1;
+                    downstream[build].push((i, false));
+                }
+            };
             while !ready.is_empty() || running > 0 {
                 while running < MAX_CONCURRENT_STAGES {
                     let Some(i) = select_next_ready(&mut ready, running_heavy, max_heavy, &meta)
@@ -1175,7 +1228,7 @@ impl StageDag {
                     let enabled = observe(&stage, &outputs);
                     if !enabled {
                         let fallback = stage.on_decline.take();
-                        release(i, true, fallback.as_ref().map(|f| f.build), &mut ready);
+                        release(i, None, fallback.as_ref().map(|f| f.build), &mut ready);
                         if let Some(fallback) = fallback {
                             let build = stages[fallback.build]
                                 .as_mut()
@@ -1213,7 +1266,7 @@ impl StageDag {
                         .prepare(&mut stage.plan, &outputs, inline, state.catalog);
                     if ready.is_empty() && running == 0 {
                         outputs[i] = execute(stage, enabled)?;
-                        release(i, false, None, &mut ready);
+                        release(i, Some(&outputs[i]), None, &mut ready);
                         continue;
                     }
                     let is_heavy = !meta[i].is_lightweight;
@@ -1240,11 +1293,15 @@ impl StageDag {
                         running_heavy -= 1;
                     }
                     outputs[i] = result?;
-                    release(i, false, None, &mut ready);
+                    release(i, Some(&outputs[i]), None, &mut ready);
                 }
             }
             Ok(outputs)
-        })
+        });
+        if let Some(trace) = trace {
+            trace.finish(state);
+        }
+        result
     }
 }
 
@@ -1322,9 +1379,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn alternate_build_keeps_its_committed_filter_boundary() {
-        let stage = |exchange| StageSpec {
+    fn empty_stage(exchange: u64) -> StageSpec {
+        StageSpec {
             witness: None,
             exchange,
             plan: PhysicalPlan::EmptyRelation {
@@ -1339,9 +1395,59 @@ mod tests {
             observed_limit: None,
             promote_from: None,
             on_decline: None,
-        };
+        }
+    }
+
+    #[test]
+    fn release_trace_follows_filter_decline_and_inlined_build() {
+        let mut stages: Vec<_> = (10..14).map(empty_stage).collect();
+        stages[1].inputs.data.push(0);
+        stages[1].observed_limit = Some(1.);
+        stages[1].on_decline = Some(Alternate {
+            build: 2,
+            keys: vec![],
+            promote: true,
+            filters: vec![],
+        });
+        stages[2].inputs.filter_edges.push(FilterEdge {
+            producer: 1,
+            producer_slot: 0,
+            scan: 0,
+            column: 0,
+            kind: FilterKind::Equality,
+        });
+        stages[3].inputs.data.push(1);
+        let catalog = HashMap::new();
+        let state = StageExchanges::new(&catalog, None);
+        StageDag {
+            stages,
+            ..Default::default()
+        }
+        .run(
+            &state,
+            &HashMap::new(),
+            2,
+            &|stage, _| stage.observed_limit.is_none(),
+            &|stage, _| {
+                Ok(if stage.exchange == 11 {
+                    Output::Inline(stage.plan)
+                } else {
+                    Output::Materialized
+                })
+            },
+            &|| {},
+        )
+        .unwrap();
+        let trace = state.task_tails.unwrap().into_inner();
+        assert_eq!(trace.dependencies[&12], [10]);
+        assert_eq!(trace.dependencies[&13], [10, 12]);
+        assert!(!trace.dependencies.contains_key(&11));
+    }
+
+    #[test]
+    fn alternate_build_keeps_its_committed_filter_boundary() {
         let mut graph = StageDag {
-            stages: (0..3).map(stage).collect(),
+            stages: (0..3).map(empty_stage).collect(),
             ..Default::default()
         };
         graph.stages[1].on_decline = Some(Alternate {
