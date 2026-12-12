@@ -4,6 +4,7 @@ import { computed, ref } from 'vue'
 import DefaultTheme from 'vitepress/theme-without-fonts'
 import BrandTitle from './components/BrandTitle.vue'
 import PaletteSwitch from './components/PaletteSwitch.vue'
+import MorePosts from './components/MorePosts.vue'
 import PostHeader from './components/PostHeader.vue'
 import { defaultPalette, type Palette } from './palette'
 
@@ -34,6 +35,9 @@ const blogLang = computed(() =>
     </template>
     <template #doc-before>
       <PostHeader />
+    </template>
+    <template #doc-footer-before>
+      <MorePosts v-if="isBlogPost" />
     </template>
   </DefaultTheme.Layout>
 </template>
