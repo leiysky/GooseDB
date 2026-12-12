@@ -37,6 +37,7 @@ use goose_ir::UnaryOp;
 use goose_ir::WindowFunc;
 use goose_vector::Bitmap;
 use goose_vector::DataRange;
+use goose_vector::DictionaryVector;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -138,6 +139,94 @@ pub struct ScalarFuncEntry {
 }
 
 impl ScalarFuncEntry {
+    // Each eligible function maps a NULL first argument to NULL, and the
+    // remaining arguments must be constant. Predicates keep their bitmap
+    // output so filters can consume it directly. Cheap length kernels keep
+    // their flat output and avoid the extra pass over the codes.
+    fn eval_dictionary(
+        &self,
+        dict: &DictionaryVector,
+        rest: &[&Vector],
+        active: Option<&SelectivityVector>,
+        out: &DataType,
+    ) -> Option<Vector> {
+        use ScalarFunc::*;
+
+        let count = dict.values.len();
+        let rows = active.map_or_else(|| dict.indices.len(), SelectivityVector::active_count);
+        // Require at least two rows per entry to amortize marking the used
+        // codes and reading the result through a level of indirection.
+        if count == 0
+            || count > rows / 2
+            || !matches!(dict.values.as_ref(), Vector::Flat(_))
+            || !matches!(
+                self.func,
+                Upper
+                    | Lower
+                    | Hex
+                    | Unhex
+                    | Left
+                    | Right
+                    | Substring
+                    | Trim
+                    | Ltrim
+                    | Rtrim
+                    | Replace
+                    | SplitPart
+                    | Strpos
+                    | Lpad
+                    | Rpad
+                    | Reverse
+                    | Repeat
+                    | ConcatStrict
+                    | StringSplit
+                    | ParseJson
+                    | TryParseJson
+                    | ToJson
+                    | VariantTypeof
+                    | VariantGet
+                    | VariantGetField
+                    | VariantGetStr
+                    | VariantGetFieldStr
+                    | JsonExtract
+                    | JsonExtractString
+                    | JsonExtractScalar
+                    | ArrayElement
+                    | ArraySlice
+                    | ArrayLength
+                    | ObjectKeys
+                    | Strftime
+                    | Strptime
+                    | TryStrptime
+                    | DateParse
+            )
+            || !rest
+                .iter()
+                .all(|v| matches!(v, Vector::Constant(c) if c.len >= count && !c.value.is_null()))
+        {
+            return None;
+        }
+        let (valid, used) = dict.active_codes(active.and_then(SelectivityVector::bitmap));
+        let used = SelectivityVector::from_bitmap(used);
+        let selection = (!used.is_all_selected()).then_some(&used);
+        let input = dict.values.as_ref();
+        // On error, let the ordinary evaluator report the first failing input
+        // row. Physical dictionary order need not match logical row order.
+        let values = if rest.is_empty() {
+            (self.eval)(&[input], selection, out, count)
+        } else {
+            let constants: Vec<_> = rest.iter().map(|v| v.slice(0, count)).collect();
+            let args: Vec<_> = std::iter::once(input).chain(&constants).collect();
+            (self.eval)(&args, selection, out, count)
+        }
+        .ok()?;
+        Some(Vector::Dictionary(DictionaryVector {
+            indices: dict.indices.clone(),
+            values: Arc::new(values),
+            nulls: valid,
+        }))
+    }
+
     /// Preserve the SQL argument spans used by common-type and overload diagnostics.
     pub fn needs_argument_spans(&self) -> bool {
         matches!(
@@ -954,6 +1043,11 @@ impl FuncRegistry {
                 args.len(),
                 entry.sig.name
             )));
+        }
+        if let [Vector::Dictionary(dict), rest @ ..] = args
+            && let Some(result) = entry.eval_dictionary(dict, rest, active, out_type)
+        {
+            return Ok(result);
         }
         let result = (entry.eval)(args, active, out_type, len)?;
         // Specialized scalar kernels may fold a batch to one broadcast value.

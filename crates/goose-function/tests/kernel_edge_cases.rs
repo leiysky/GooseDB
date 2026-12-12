@@ -1976,11 +1976,13 @@ fn kernels_agree_across_layouts_and_skip_unselected_rows() {
             ],
         ),
     ];
+    let mut dictionary_rng = Rng(rng.0);
     for (func, out, args) in &scalar_cases {
         let kernel = |a: &[&Vector], s: Option<&SelectivityVector>, n: usize| {
             reg().eval_scalar(*func, a, s, out, n)
         };
         assert_layout_invariant(&format!("{func}"), &mut rng, args, &kernel);
+        assert_dictionary_matches_flat(*func, &mut dictionary_rng, args, &kernel);
     }
 
     for target in [
@@ -2277,4 +2279,247 @@ fn bucket_grid_is_lazy_and_distinguishes_each_origin() {
     let null_only = selection(&[true, false, false, false]);
     assert!(run(&zero, &fixed, Some(&null_only)).unwrap().is_null(0));
     assert!(run(&zero, &fixed, None).is_err());
+}
+
+#[test]
+fn dictionary_results_share_codes_and_keep_outer_nulls_and_selection() {
+    let values = column(
+        &DataType::Utf8,
+        &[
+            utf8("ab:字"),
+            utf8("cd:é"),
+            ScalarValue::Null(DataType::Utf8),
+        ],
+    );
+    let codes = AlignedBuffer::from_slice(&[0, 1, 0, 2, 1, 1, 0, 2, 0]);
+    let input = Vector::Dictionary(DictionaryVector {
+        indices: codes.clone(),
+        values: values.into(),
+        nulls: Some(Bitmap::from_bools(&[
+            true, true, false, true, true, false, true, true, true,
+        ])),
+    });
+    let active = selection(&[true, false, true, true, true, true, true, true, false]);
+    let sep = Vector::new_constant(utf8(":"), input.len());
+    let idx = Vector::new_constant(int(-1), input.len());
+    let result = reg()
+        .eval_scalar(
+            ScalarFunc::SplitPart,
+            &[&input, &sep, &idx],
+            Some(&active),
+            &DataType::Utf8,
+            input.len(),
+        )
+        .unwrap();
+    let Vector::Dictionary(dict) = &result else {
+        panic!("expected code reuse")
+    };
+    assert_eq!(dict.indices.as_ptr(), codes.as_ptr());
+    assert_eq!(dict.values.len(), 3);
+    let upper = reg()
+        .eval_scalar(
+            ScalarFunc::Upper,
+            &[&result],
+            None,
+            &DataType::Utf8,
+            input.len(),
+        )
+        .unwrap();
+    for row in 0..input.len() {
+        let expected = match row {
+            0 | 6 => utf8("字"),
+            4 => utf8("É"),
+            _ => ScalarValue::Null(DataType::Utf8),
+        };
+        assert_eq!(upper.get_scalar(row), expected, "row {row}");
+    }
+}
+
+#[test]
+fn dictionary_errors_follow_active_row_order_and_ignore_unused_values() {
+    let values = column(&DataType::Utf8, &[utf8("f"), utf8("zz"), utf8("F0")]);
+    let input = Vector::Dictionary(DictionaryVector {
+        indices: AlignedBuffer::from_slice(&[1, 0, 2, 2, 2, 2, 2, 2, 2]),
+        values: values.into(),
+        nulls: None,
+    });
+    let decode = |mask| {
+        reg().eval_scalar(
+            ScalarFunc::Unhex,
+            &[&input],
+            mask,
+            &DataType::Binary,
+            input.len(),
+        )
+    };
+    assert!(
+        decode(None)
+            .unwrap_err()
+            .message
+            .contains("Invalid hex digit")
+    );
+    let skip_first = selection(&[false, true, true, true, true, true, true, true, true]);
+    assert!(
+        decode(Some(&skip_first))
+            .unwrap_err()
+            .message
+            .contains("even number")
+    );
+    let valid = selection(&[false, false, true, true, true, true, true, true, true]);
+    let result = decode(Some(&valid)).unwrap();
+    assert!(result.is_null(0) && result.is_null(1));
+    assert_eq!(result.get_scalar(2), ScalarValue::Binary(vec![0xf0]));
+    assert!(matches!(result, Vector::Dictionary(_)));
+}
+
+/// Run each scalar case with a repeated first input and broadcast parameters.
+/// The ordinary layout sweep uses a permutation, so its dictionary has no reuse.
+fn assert_dictionary_matches_flat(
+    func: ScalarFunc,
+    rng: &mut Rng,
+    args: &[(DataType, Generator<'_>)],
+    kernel: Kernel<'_>,
+) {
+    let Some(((dt, generate), rest)) = args.split_first() else {
+        return;
+    };
+    let n = 131;
+    for _ in 0..8 {
+        let mut entries: Vec<_> = (0..15).map(|_| generate(rng)).collect();
+        entries.push(ScalarValue::Null(dt.clone()));
+        let dictionary = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(
+                &(0..n).map(|_| rng.below(16) as u32).collect::<Vec<_>>(),
+            ),
+            nulls: Some(Bitmap::from_bools(
+                &(0..n).map(|_| rng.below(5) != 0).collect::<Vec<_>>(),
+            )),
+            values: column(dt, &entries).into(),
+        });
+        let flat = Vector::Flat(dictionary.to_flat());
+        let constants: Vec<_> = rest
+            .iter()
+            .map(|(_, gen_value)| Vector::new_constant(gen_value(rng), n))
+            .collect();
+        let mask = sliced_selection(rng, &(0..n).map(|i| i % 3 != 1).collect::<Vec<_>>());
+        let evaluate = |input: &Vector| {
+            let inputs: Vec<_> = std::iter::once(input).chain(&constants).collect();
+            kernel(&inputs, Some(&mask), n)
+        };
+        match (evaluate(&dictionary), evaluate(&flat)) {
+            (Ok(actual), Ok(expected)) => {
+                assert_eq!(actual.data_type(), expected.data_type());
+                for i in 0..n {
+                    assert_eq!(
+                        actual.get_scalar(i),
+                        expected.get_scalar(i),
+                        "{func} row {i}"
+                    );
+                }
+            }
+            (Err(actual), Err(expected)) => {
+                assert_eq!(actual.code, expected.code, "{func}");
+                assert_eq!(actual.message, expected.message, "{func}");
+            }
+            (actual, expected) => panic!("{func} dictionary {actual:?}, flat {expected:?}"),
+        }
+    }
+}
+
+#[test]
+fn dictionary_kernels_propagate_nulls_for_each_result_type() {
+    use DataType::Binary;
+    use DataType::Int32;
+    use DataType::Int64;
+    use DataType::TimestampMicros;
+    use DataType::Utf8;
+    use DataType::Variant;
+    use ScalarFunc::*;
+
+    let check = |func, out, value: &ScalarValue, params: &[ScalarValue]| {
+        let dt = value.data_type();
+        let entries = column(&dt, &[value.clone(), ScalarValue::Null(dt.clone())]);
+        let input = Vector::Dictionary(DictionaryVector {
+            indices: AlignedBuffer::from_slice(&[0, 0, 1, 0, 1, 0]),
+            values: entries.into(),
+            nulls: Some(Bitmap::from_bools(&[true, false, true, true, true, true])),
+        });
+        let constants: Vec<_> = params
+            .iter()
+            .map(|v| Vector::new_constant(v.clone(), input.len()))
+            .collect();
+        let run = |first: &Vector| {
+            let args: Vec<_> = std::iter::once(first).chain(&constants).collect();
+            reg()
+                .eval_scalar(func, &args, None, &out, input.len())
+                .unwrap()
+        };
+        let actual = run(&input);
+        let expected = run(&Vector::Flat(input.to_flat()));
+        if matches!(func, Length | OctetLength) {
+            assert!(matches!(actual, Vector::Flat(_)), "{func}");
+        } else {
+            assert!(matches!(actual, Vector::Dictionary(_)), "{func}");
+        }
+        assert_eq!(actual.data_type(), out, "{func}");
+        assert!(
+            !actual.is_null(0) && actual.is_null(1) && actual.is_null(2),
+            "{func}"
+        );
+        for row in 0..input.len() {
+            assert_eq!(
+                actual.get_scalar(row),
+                expected.get_scalar(row),
+                "{func} row {row}"
+            );
+        }
+    };
+    let text = utf8(" é:字 ");
+    for func in [Upper, Lower, Trim, Ltrim, Rtrim, Reverse, Hex] {
+        check(func, Utf8, &text, &[]);
+    }
+    for func in [Length, OctetLength] {
+        check(func, Int32, &text, &[]);
+    }
+    check(Unhex, Binary, &utf8("ab00"), &[]);
+    for func in [Left, Right, Substring, Repeat] {
+        check(func, Utf8, &text, &[int(2)]);
+    }
+    for func in [Lpad, Rpad] {
+        check(func, Utf8, &text, &[int(7), utf8("x")]);
+    }
+    check(ConcatStrict, Utf8, &text, &[utf8("x")]);
+    check(Replace, Utf8, &text, &[utf8(":"), utf8("x")]);
+    check(SplitPart, Utf8, &text, &[utf8(":"), int(2)]);
+    check(Strpos, Int64, &text, &[utf8(":")]);
+    check(StringSplit, Variant, &text, &[utf8(":")]);
+    let json = r#"{"k":1}"#;
+    let object = parse_json(json).get_scalar(0);
+    let array = parse_json("[1,2]").get_scalar(0);
+    for func in [ParseJson, TryParseJson] {
+        check(func, Variant, &utf8(json), &[]);
+    }
+    check(ToJson, Utf8, &object, &[]);
+    check(VariantTypeof, Utf8, &object, &[]);
+    check(ObjectKeys, Variant, &object, &[]);
+    check(ArrayLength, Int64, &array, &[]);
+    check(ArrayElement, Variant, &array, &[int(1)]);
+    check(ArraySlice, Variant, &array, &[int(1), int(2)]);
+    check(VariantGetField, Variant, &object, &[utf8("k")]);
+    check(VariantGetFieldStr, Utf8, &object, &[utf8("k")]);
+    for func in [VariantGet, JsonExtract] {
+        check(func, Variant, &object, &[utf8("$.k")]);
+    }
+    for func in [VariantGetStr, JsonExtractString, JsonExtractScalar] {
+        check(func, Utf8, &object, &[utf8("$.k")]);
+    }
+    check(Strftime, Utf8, &ts(0), &[utf8("%Y")]);
+    for func in [Strptime, TryStrptime, DateParse] {
+        check(
+            func,
+            TimestampMicros,
+            &utf8("2024-02-29"),
+            &[utf8("%Y-%m-%d")],
+        );
+    }
 }
