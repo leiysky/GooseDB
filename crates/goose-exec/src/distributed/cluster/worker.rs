@@ -269,6 +269,15 @@ impl WorkerNode {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn has_first_chunk(&self, job: u64, attempt: u64) -> bool {
+        self.state
+            .retained
+            .read(job, (attempt, 0, 0))
+            .unwrap()
+            .is_some()
+    }
+
     pub fn instance_id(&self) -> u64 {
         self.state.instance_id
     }

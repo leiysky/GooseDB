@@ -801,6 +801,10 @@ pub(in super::super) fn release_attempts(
     instance_id: u64,
     attempts: Vec<u64>,
 ) {
+    // Bound connection checkout, authentication and writes as well as
+    // the response. Entering a deadline preserves a shorter query deadline.
+    const LIMIT_MS: u64 = 100;
+    let _deadline = goose_vector::QueryDeadline::after_ms(Some(LIMIT_MS)).enter();
     let _ = send_scoped_rpc_typed(
         addr,
         &WireMessage::ReleaseAttempts {
@@ -808,7 +812,7 @@ pub(in super::super) fn release_attempts(
             instance_id,
             attempts,
         },
-        Duration::from_millis(100),
+        Duration::from_millis(LIMIT_MS),
         None,
     );
 }

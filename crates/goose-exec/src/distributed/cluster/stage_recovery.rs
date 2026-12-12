@@ -1022,6 +1022,83 @@ mod tests {
     }
 
     #[test]
+    fn losing_the_child_after_input_release_restarts_before_publication() {
+        use std::sync::Arc;
+        use std::sync::OnceLock;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let workers: [_; 2] = std::array::from_fn(|_| {
+            WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap()
+        });
+        let mut config =
+            ExecutionConfig::default().with_execution_mode(crate::ExecutionMode::DistributedTcp {
+                worker_addrs: workers.each_ref().map(WorkerNode::addr).to_vec(),
+            });
+        config.stage_execution_mode = crate::StageExecutionMode::Batch;
+        let budget = goose_vector::ScanByteBudget::tracked(Some(100));
+        let _scope = budget.enter();
+        let seen = AtomicBool::new(false);
+        let loss = OnceLock::new();
+        let discover = || {
+            if loss.get().is_none() {
+                let mut attempts = budget
+                    .fragment_attempts()
+                    .into_iter()
+                    .filter(|a| a.committed && a.output_chunks > 0);
+                if let Some(parent) = attempts.next() {
+                    let job = budget.distributed_execution_id().unwrap();
+                    let holder = workers.iter().find(|w| w.addr() == parent.worker).unwrap();
+                    if holder.has_first_chunk(job, parent.attempt) {
+                        seen.store(true, Ordering::Release);
+                    } else if let Some(child) = attempts.find(|a| a.stage != parent.stage) {
+                        assert!(seen.load(Ordering::Acquire));
+                        loss.get_or_init(|| (child.worker, job));
+                    }
+                }
+            }
+            workers
+                .iter()
+                .map(|w| {
+                    let changed = loss.get().is_some_and(|(addr, job)| {
+                        w.addr() == *addr && budget.distributed_execution_id() == Some(*job)
+                    });
+                    (
+                        w.addr(),
+                        w.instance_id().wrapping_add(u64::from(changed)),
+                        w.addr(),
+                    )
+                })
+                .collect()
+        };
+        let published = Arc::new(AtomicUsize::new(0));
+        let count = published.clone();
+        let output: crate::engine::RootOutput = Arc::new(move |batch| {
+            assert_eq!(batch.get_row(0), vec![goose_ir::ScalarValue::Int64(17)]);
+            count.fetch_add(batch.num_rows, Ordering::Relaxed);
+            Ok(())
+        });
+        crate::Coordinator::default()
+            .execute_plan_with_output(
+                &interior_pair(),
+                &config,
+                &Default::default(),
+                None,
+                None,
+                Some(StageMembership {
+                    capacity: 2,
+                    discover: &discover,
+                }),
+                Some(&output),
+            )
+            .unwrap();
+        let (_, first_job) = loss.get().expect("parent was released before the root ran");
+        assert_ne!(budget.distributed_execution_id(), Some(*first_job));
+        assert_eq!(published.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn loss_of_committed_interior_pair_restarts_whole_unpublished_query_once() {
         use std::sync::OnceLock;
 
