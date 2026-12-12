@@ -375,3 +375,52 @@ fn optimizes_local_iceberg_data_from_sql() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn remote_directory_reuses_the_qualified_source_only_within_one_lookup() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    #[derive(Debug, Default)]
+    struct CountingDriver(AtomicUsize);
+    impl goose_io::FormatDriver for CountingDriver {
+        fn name(&self) -> &str {
+            "counting"
+        }
+        fn extensions(&self) -> &[&str] {
+            &["counting"]
+        }
+        fn open_table(
+            &self,
+            ctx: &goose_io::FormatOpenContext<'_>,
+        ) -> exn::Result<Arc<dyn TableSource>, IoError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Arc::new(goose_io::MemoryTableSource::new(
+                ctx.name,
+                Schema::new(vec![]),
+                vec![],
+            )))
+        }
+    }
+
+    let mut session = SessionContext::new();
+    let driver = Arc::new(CountingDriver::default());
+    session.register_format_driver(driver.clone()).unwrap();
+    session
+        .edit_workspace(r#"mount archive directory "s3://example/root""#)
+        .unwrap();
+    for expected in 1..=2 {
+        let table = session
+            .inspect_mount_table(
+                "archive",
+                Some("ns"),
+                "event.counting",
+                "archive.ns.event.counting",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(driver.0.load(Ordering::Relaxed), expected);
+        assert_eq!(table.location, "s3://example/root/ns/event.counting");
+        assert_eq!(table.source.name(), "archive.ns.event.counting");
+    }
+}

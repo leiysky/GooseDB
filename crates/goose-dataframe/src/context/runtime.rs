@@ -323,17 +323,7 @@ impl SessionContext {
                 (Arc::new(source), mount.source.clone(), credentials)
             }
             MountKind::Directory => {
-                let Some(location) = self.find_directory_table(mount, namespace, table)? else {
-                    return Ok(None);
-                };
-                let credentials = self.mount_credentials(mount, &location)?;
-                let source = goose_io::open_any_location_with_registry(
-                    name,
-                    &location,
-                    credentials.clone(),
-                    &self.format_registry,
-                )?;
-                (source, location, credentials)
+                return self.open_directory_table(mount, namespace, table, name);
             }
             MountKind::IcebergDirectory => {
                 let credentials = self.mount_credentials(mount, &mount.source)?;
@@ -388,12 +378,27 @@ impl SessionContext {
         }))
     }
 
-    fn find_directory_table(
+    fn open_directory_table(
         &self,
         mount: &MountSpec,
         namespace: Option<&str>,
         table: &str,
-    ) -> exn::Result<Option<String>, IoError> {
+        name: &str,
+    ) -> exn::Result<Option<MountedTable>, IoError> {
+        let open = |location: &str| -> exn::Result<MountedTable, IoError> {
+            let credentials = self.mount_credentials(mount, location)?;
+            let source = goose_io::open_any_location_with_registry(
+                name,
+                location,
+                credentials.clone(),
+                &self.format_registry,
+            )?;
+            Ok(MountedTable {
+                source,
+                location: location.to_owned(),
+                credentials,
+            })
+        };
         let root = namespace
             .map(|ns| safe_child(&mount.source, ns))
             .transpose()?;
@@ -401,16 +406,13 @@ impl SessionContext {
         if !goose_io::is_remote_uri(&location) {
             self.location_policy().check_read_path(&location)?;
             if goose_io::local_path_from_location(&location)?.exists() {
-                return Ok(Some(location));
+                return open(&location).map(Some);
             }
         } else {
-            match goose_io::open_any_location_with_registry(
-                table,
-                &location,
-                self.mount_credentials(mount, &location)?,
-                &self.format_registry,
-            ) {
-                Ok(_) => return Ok(Some(location)),
+            // Opening a remote directory already discovers the schema and reads
+            // the file footers. Keep that exact source for the rest of this bind.
+            match open(&location) {
+                Ok(resolved) => return Ok(Some(resolved)),
                 Err(err) if err.code == ErrorCode::TableNotFound => {}
                 Err(err) => return Err(err),
             }
@@ -429,14 +431,14 @@ impl SessionContext {
                 )?;
                 let candidate_check = candidate.clone();
                 match goose_io::run_io(async move { store.file_len(&candidate_check).await }) {
-                    Ok(_) => return Ok(Some(candidate)),
+                    Ok(_) => return open(&candidate).map(Some),
                     Err(err) if err.code == ErrorCode::TableNotFound => {}
                     Err(err) => return Err(err),
                 }
             } else {
                 self.location_policy().check_read_path(&candidate)?;
                 if goose_io::local_path_from_location(&candidate)?.is_file() {
-                    return Ok(Some(candidate));
+                    return open(&candidate).map(Some);
                 }
             }
         }
