@@ -16,9 +16,9 @@
 //! An independent, single-query diagnostic process installs its observer once.
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::OnceLock;
 
 /// Identity captured when an operator submits synchronous work to the pool.
 #[derive(Clone, Copy, Debug)]

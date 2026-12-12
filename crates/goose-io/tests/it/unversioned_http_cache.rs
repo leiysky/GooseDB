@@ -12,15 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use asyncband::shutdown as async_shutdown;
-use goose_io::caching::CacheSettings;
-use goose_io::caching::CachingObjectStore;
 use goose_io::ObjectStore;
 use goose_io::OpenDalObjectStore;
+use goose_io::caching::CacheSettings;
+use goose_io::caching::CachingObjectStore;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;

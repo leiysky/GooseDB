@@ -17,23 +17,23 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use goose_ir::col;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::col;
 use goose_vector::Vector;
 
 use super::build_sparse_int64_join;
+use crate::ProfileOperatorKind as Kind;
 use crate::config::ExecutionConfig;
-use crate::engine::grouping::deferred_keys::try_defer_unique_join_group_keys;
-use crate::engine::grouping::GroupingRequest;
-use crate::engine::steps::StreamStep;
 use crate::engine::ExecutionContext;
+use crate::engine::grouping::GroupingRequest;
+use crate::engine::grouping::deferred_keys::try_defer_unique_join_group_keys;
+use crate::engine::steps::StreamStep;
 use crate::metrics::ExecutionProfileNode;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
-use crate::ProfileOperatorKind as Kind;
 
 #[test]
 fn q9_shaped_orders_join_skips_uniqueness_scans_in_defer_and_dictionary() {

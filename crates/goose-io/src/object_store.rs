@@ -18,10 +18,10 @@ use std::io::BufReader;
 use std::io::Read;
 use std::io::{self};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
@@ -109,12 +109,20 @@ pub(crate) fn scope_io<F: Future>(
     deadline: goose_vector::QueryDeadline,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    goose_ir::GlobalContext::current().scope(goose_ir::TenantTag::current().scope(
-        IN_IO_SCOPE.scope(
-            (),
-            IO_DEADLINE.scope(deadline, QUERY_SCAN.scope(query_scan(), future)),
-        ),
-    ))
+    goose_ir::GlobalContext::current().scope(
+        goose_ir::TenantTag::current()
+            .scope(IN_IO_SCOPE.scope((), scope_request(query_scan(), deadline, future))),
+    )
+}
+
+/// Carry the caller's budget and deadline into a long-lived I/O task. The
+/// operation decides where it is safe to interrupt a transfer.
+pub(crate) fn scope_request<F: Future>(
+    budget: goose_vector::ScanByteBudget,
+    deadline: goose_vector::QueryDeadline,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    IO_DEADLINE.scope(deadline, QUERY_SCAN.scope(budget, future))
 }
 
 pub(crate) fn io_deadline() -> goose_vector::QueryDeadline {
@@ -619,11 +627,11 @@ pub(crate) fn prepare_coalesced_requests(
             requests.push((span_idx, stripe_idx, s_start, s_len));
         }
     }
-    if let Some(m) = metrics {
-        if striped_total > 0 {
-            m.striped_subrequests
-                .fetch_add(striped_total, Ordering::Relaxed);
-        }
+    if let Some(m) = metrics
+        && striped_total > 0
+    {
+        m.striped_subrequests
+            .fetch_add(striped_total, Ordering::Relaxed);
     }
     Ok(Some(CoalescedPlan { spans, requests }))
 }

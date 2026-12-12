@@ -483,7 +483,11 @@ fn eval_string_scalar(
         }
         (
             ScalarFunc::Replace,
-            [ScalarValue::Utf8(s), ScalarValue::Utf8(from), ScalarValue::Utf8(to)],
+            [
+                ScalarValue::Utf8(s),
+                ScalarValue::Utf8(from),
+                ScalarValue::Utf8(to),
+            ],
         ) => {
             if from.is_empty() {
                 return Ok(ScalarValue::Utf8(s.clone()));
@@ -500,7 +504,11 @@ fn eval_string_scalar(
         }
         (
             ScalarFunc::SplitPart,
-            [ScalarValue::Utf8(s), ScalarValue::Utf8(delim), ScalarValue::Int64(index)],
+            [
+                ScalarValue::Utf8(s),
+                ScalarValue::Utf8(delim),
+                ScalarValue::Int64(index),
+            ],
         ) => {
             let part = if delim.is_empty() {
                 if matches!(index, -1 | 1) {
@@ -659,10 +667,10 @@ fn literal_search(needle: &str) -> Option<std::sync::Arc<regex::bytes::Regex>> {
         static LAST: std::cell::RefCell<Option<Search>> = const { std::cell::RefCell::new(None) };
     }
     LAST.with_borrow_mut(|last| {
-        if let Some((key, re)) = last {
-            if key == needle {
-                return Some(re.clone());
-            }
+        if let Some((key, re)) = last
+            && key == needle
+        {
+            return Some(re.clone());
         }
         let re = std::sync::Arc::new(regex::bytes::Regex::new(&regex::escape(needle)).ok()?);
         *last = Some((needle.to_owned(), re.clone()));
@@ -847,14 +855,14 @@ pub fn match_literal_like(
     active: Option<&SelectivityVector>,
 ) -> exn::Result<Vector, FunctionError> {
     let mut matcher = LiteralLikeMatcher::new(pattern, input.len());
-    if !lowercase && active.is_none_or(|v| v.active_count() >= input.len().div_ceil(2)) {
-        if let ConcreteVector::Flat(flat) = input {
-            if let Some(result) = matcher.match_flat(flat) {
-                return result
-                    .with_active_rows(active.and_then(SelectivityVector::bitmap))
-                    .map_err(FunctionError::from_vector);
-            }
-        }
+    if !lowercase
+        && active.is_none_or(|v| v.active_count() >= input.len().div_ceil(2))
+        && let ConcreteVector::Flat(flat) = input
+        && let Some(result) = matcher.match_flat(flat)
+    {
+        return result
+            .with_active_rows(active.and_then(SelectivityVector::bitmap))
+            .map_err(FunctionError::from_vector);
     }
     let mut text_buffer = String::new();
     match_text(input, active, |s| {
@@ -876,10 +884,13 @@ fn eval_typed_text(
 ) -> exn::Result<Vector, FunctionError> {
     if let (
         ScalarFunc::Like,
-        [input, ConcreteVector::Const {
-            value: Some(pattern),
-            ..
-        }],
+        [
+            input,
+            ConcreteVector::Const {
+                value: Some(pattern),
+                ..
+            },
+        ],
     ) = (func, inputs)
     {
         return match_literal_like(input, pattern, false, active);

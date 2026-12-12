@@ -30,13 +30,13 @@ use goose_vector::RowVector;
 use goose_vector::ScanMorsels;
 use goose_vector::TableSource;
 
-use super::scheduling::run_sink_driver_tasks_quanta;
 use super::PipelineSinkKind;
+use super::scheduling::run_sink_driver_tasks_quanta;
+use crate::engine::ExecutionContext;
 use crate::engine::pipeline::scan_timer::ScanReadTimer;
-use crate::engine::steps::pipeline_limit_exhausted;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::StreamStep;
-use crate::engine::ExecutionContext;
+use crate::engine::steps::pipeline_limit_exhausted;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
@@ -335,13 +335,13 @@ pub(super) fn run_table_source<'a>(
     let retire_active_morsel = |active: ActiveMorsel| {
         source_metrics.record_scan_timing(&active.timer.timing);
         source_metrics.add_morsels(1);
-        if let Some(pass) = &scan_pass {
-            if let Some(bytes) = active.planned_bytes {
-                if early_stop_bytes.is_some() {
-                    retired.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-                }
-                pass.complete(budget, bytes);
+        if let Some(pass) = &scan_pass
+            && let Some(bytes) = active.planned_bytes
+        {
+            if early_stop_bytes.is_some() {
+                retired.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
             }
+            pass.complete(budget, bytes);
         }
         budget.finish_split();
     };
@@ -737,45 +737,42 @@ pub(super) fn run_table_source<'a>(
                         && guard.lookahead.is_none()
                         && guard.prefetcher.is_some()
                         && unclaimed.load(Ordering::Relaxed) >= lookahead_tail_cutoff
-                    {
-                        if let ClaimedSplit::Ready(next_morsel, next_prepaid) =
+                        && let ClaimedSplit::Ready(next_morsel, next_prepaid) =
                             pop_next_split(worker, *driver)?
+                    {
+                        let prefetch_budget = if decoder_slot > 0 {
+                            (decoder_slot / 2).max(1)
+                        } else {
+                            ctx.memory_pool.as_ref().map_or(max_bytes, |pool| {
+                                max_bytes
+                                    .min((pool.available_bytes() / effective_drivers / 2).max(1))
+                            })
+                        };
+                        let reserve_bytes = next_morsel
+                            .planned_scan_bytes()
+                            .and_then(|b| usize::try_from(b).ok())
+                            .unwrap_or(prefetch_budget)
+                            .min(prefetch_budget);
+                        let mut lookahead_res = MemoryReservation::new(
+                            ctx.memory_pool.clone(),
+                            "MorselScanExec lookahead",
+                        );
+                        let (handle, res_opt) = if next_morsel.waiting_for_io()
+                            || (reserve_bytes > 0
+                                && lookahead_res.try_resize(reserve_bytes).is_err())
                         {
-                            let prefetch_budget = if decoder_slot > 0 {
-                                (decoder_slot / 2).max(1)
-                            } else {
-                                ctx.memory_pool.as_ref().map_or(max_bytes, |pool| {
-                                    max_bytes.min(
-                                        (pool.available_bytes() / effective_drivers / 2).max(1),
-                                    )
-                                })
-                            };
-                            let reserve_bytes = next_morsel
-                                .planned_scan_bytes()
-                                .and_then(|b| usize::try_from(b).ok())
-                                .unwrap_or(prefetch_budget)
-                                .min(prefetch_budget);
-                            let mut lookahead_res = MemoryReservation::new(
-                                ctx.memory_pool.clone(),
-                                "MorselScanExec lookahead",
-                            );
-                            let (handle, res_opt) = if next_morsel.waiting_for_io()
-                                || (reserve_bytes > 0
-                                    && lookahead_res.try_resize(reserve_bytes).is_err())
-                            {
-                                (None, None)
-                            } else {
-                                let _scope = ctx.config.query_deadline.enter();
-                                let _budget = budget.enter();
-                                let h = guard
-                                    .prefetcher
-                                    .as_mut()
-                                    .and_then(|p| p.prefetch(&next_morsel, reserve_bytes));
-                                let r = h.is_some().then_some(lookahead_res);
-                                (h, r)
-                            };
-                            guard.lookahead = Some((next_morsel, next_prepaid, handle, res_opt));
-                        }
+                            (None, None)
+                        } else {
+                            let _scope = ctx.config.query_deadline.enter();
+                            let _budget = budget.enter();
+                            let h = guard
+                                .prefetcher
+                                .as_mut()
+                                .and_then(|p| p.prefetch(&next_morsel, reserve_bytes));
+                            let r = h.is_some().then_some(lookahead_res);
+                            (h, r)
+                        };
+                        guard.lookahead = Some((next_morsel, next_prepaid, handle, res_opt));
                     }
 
                     *active = Some(open_active_morsel(

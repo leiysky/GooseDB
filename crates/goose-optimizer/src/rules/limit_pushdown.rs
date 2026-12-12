@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::transform_plan_up;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::Transformed;
+use goose_ir::transform_plan_up;
 
 use crate::OptimizerRule;
 
@@ -63,19 +63,18 @@ impl OptimizerRule for LimitPushdown {
                 input: child,
                 exprs,
             } = ordered
+                && let Some(bound) = skip.checked_add(*fetch)
             {
-                if let Some(bound) = skip.checked_add(*fetch) {
-                    *ordered = LogicalPlan::TopN {
-                        input: Box::new(child.take()),
-                        exprs: std::mem::take(exprs),
-                        fetch: bound,
-                    };
-                    return Ok(Transformed::yes(if *skip == 0 {
-                        input.take()
-                    } else {
-                        node
-                    }));
-                }
+                *ordered = LogicalPlan::TopN {
+                    input: Box::new(child.take()),
+                    exprs: std::mem::take(exprs),
+                    fetch: bound,
+                };
+                return Ok(Transformed::yes(if *skip == 0 {
+                    input.take()
+                } else {
+                    node
+                }));
             }
             Ok(Transformed::no(node))
         })?;

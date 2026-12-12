@@ -19,13 +19,13 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use super::sink::build_driver_sink;
 use super::PipelineSinkKind;
+use super::sink::build_driver_sink;
+use crate::engine::ExecutionContext;
 use crate::engine::grouping::partial::PartialSink;
-use crate::engine::steps::pipeline_limit_exhausted;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::StreamStep;
-use crate::engine::ExecutionContext;
+use crate::engine::steps::pipeline_limit_exhausted;
 use crate::error::ExecError;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_join::JoinProbeScratch;

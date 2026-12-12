@@ -24,14 +24,14 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
+use goose_io::OpenDalObjectStore;
 use goose_io::credentials::StorageCredentials;
 use goose_io::write_parquet_file;
-use goose_io::OpenDalObjectStore;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
@@ -494,11 +494,13 @@ async fn safe_purge_no_tmp_fallback_and_s3_mount() {
             .execute_sql("DROP TABLE meta_ptr PURGE", Some(10))
             .unwrap_err();
         assert_eq!(ptr_err.code, ErrorCode::InvalidSql);
-        assert!(s3_bg
-            .objects
-            .read()
-            .unwrap()
-            .contains_key("wh/a+b/metadata/v2.metadata.json"));
+        assert!(
+            s3_bg
+                .objects
+                .read()
+                .unwrap()
+                .contains_key("wh/a+b/metadata/v2.metadata.json")
+        );
 
         // Register a pinned snapshot -> PURGE must be rejected!
         let snap_id = writer_ctrl
@@ -520,11 +522,13 @@ async fn safe_purge_no_tmp_fallback_and_s3_mount() {
             .execute_sql("DROP TABLE pinned_tbl PURGE", Some(10))
             .unwrap_err();
         assert_eq!(pin_err.code, ErrorCode::InvalidSql);
-        assert!(s3_bg
-            .objects
-            .read()
-            .unwrap()
-            .contains_key("wh/a+b/metadata/v2.metadata.json"));
+        assert!(
+            s3_bg
+                .objects
+                .read()
+                .unwrap()
+                .contains_key("wh/a+b/metadata/v2.metadata.json")
+        );
     })
     .await
     .unwrap();

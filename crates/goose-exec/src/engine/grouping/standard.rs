@@ -28,23 +28,23 @@ use goose_vector::RowVector;
 
 use super::bare_column_index;
 use super::dictionary::GroupDictionary;
-use crate::engine::pipeline::run_decomposed_pipeline;
+use crate::engine::ExecutionContext;
 use crate::engine::pipeline::PipelineSinkKind;
+use crate::engine::pipeline::run_decomposed_pipeline;
 use crate::engine::steps::GlobalSinkResult;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
-use crate::engine::ExecutionContext;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::distinct::SetResources;
 use crate::operators::filter::FilterOp;
-use crate::operators::hash_agg::spill::AggSpillCoordinator;
-use crate::operators::hash_agg::spill::DistinctAggregation;
 use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
+use crate::operators::hash_agg::spill::AggSpillCoordinator;
+use crate::operators::hash_agg::spill::DistinctAggregation;
 use crate::operators::project::ProjectOp;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
@@ -400,10 +400,10 @@ pub(super) fn execute_raw_spill_grouping(
             bind_arg(&mut sort.expr, &dt);
         }
         // The HLL accuracy argument is configuration read from a literal.
-        if !spec.capabilities().config_extra_arg {
-            if let Some(expr) = &mut spec.extra_arg {
-                bind_arg(expr, &spec.extra_type);
-            }
+        if !spec.capabilities().config_extra_arg
+            && let Some(expr) = &mut spec.extra_arg
+        {
+            bind_arg(expr, &spec.extra_type);
         }
     }
     let projected = OperatorMetrics::new_arc();

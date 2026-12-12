@@ -246,10 +246,10 @@ fn eval_cached_arg<'a>(
     }
     if matches!(e, Expr::BinaryExpr { .. }) {
         for (spec, arg) in specs.iter().zip(earlier) {
-            if let (Some(previous), Argument::Ordinary(Some(v))) = (&spec.arg_expr, arg) {
-                if crate::expr_eval::same_fixed_point_operand(previous, e) {
-                    return Ok(Arc::clone(v));
-                }
+            if let (Some(previous), Argument::Ordinary(Some(v))) = (&spec.arg_expr, arg)
+                && crate::expr_eval::same_fixed_point_operand(previous, e)
+            {
+                return Ok(Arc::clone(v));
             }
         }
     }
@@ -300,11 +300,9 @@ impl PreparedArguments {
                 if spec.filter_expr.is_some() || spec.func.is_extended() {
                     return None;
                 }
-                if global {
-                    if let Some(sum) = ShiftedSum::compile(spec) {
-                        // A subtotal cannot be reused as a materialized binary operand.
-                        return Some(Program::ShiftedSum(sum));
-                    }
+                if global && let Some(sum) = ShiftedSum::compile(spec) {
+                    // A subtotal cannot be reused as a materialized binary operand.
+                    return Some(Program::ShiftedSum(sum));
                 }
                 let expr = spec.arg_expr.as_ref()?;
                 let Expr::BinaryExpr {
@@ -465,13 +463,12 @@ fn arguments_with_programs<'a>(
                 });
             }
         }
-        if let Some(expr @ Expr::BinaryExpr { .. }) = &spec.arg_expr {
-            if let Some((_, value)) = cache
+        if let Some(expr @ Expr::BinaryExpr { .. }) = &spec.arg_expr
+            && let Some((_, value)) = cache
                 .iter()
                 .find(|(key, _)| crate::expr_eval::same_fixed_point_operand(key, expr))
-            {
-                return Ok(Argument::Ordinary(Some(Arc::clone(value))));
-            }
+        {
+            return Ok(Argument::Ordinary(Some(Arc::clone(value))));
         }
         match programs.get(index).and_then(Option::as_ref) {
             Some(Program::ShiftedSum(sum)) => {
@@ -480,7 +477,7 @@ fn arguments_with_programs<'a>(
                 }
             }
             Some(Program::Integer(program)) => {
-                return Ok(Argument::Ordinary(Some(program.evaluate(batch)?)))
+                return Ok(Argument::Ordinary(Some(program.evaluate(batch)?)));
             }
             Some(Program::Binary { left, right }) => {
                 let Some(Expr::BinaryExpr {
@@ -522,34 +519,31 @@ fn arguments_with_programs<'a>(
             }
             None => {}
         }
-        if !spec.distinct && spec.order_by.is_empty() {
-            if let Some(Expr::Column {
+        if !spec.distinct
+            && spec.order_by.is_empty()
+            && let Some(Expr::Column {
                 id,
                 qualifier,
                 name,
                 ..
             }) = spec.arg_expr.as_ref()
-            {
-                if matches!(
-                    spec.func,
-                    AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max | AggFunc::Count
-                ) {
-                    if let Some(idx) = batch.schema.resolve_column(*id, qualifier.as_deref(), name)
-                    {
-                        let schema_dt = &batch.schema.field(idx).data_type;
-                        let col_vec = &batch.columns[idx];
-                        let is_narrow_dec = matches!(schema_dt, DataType::Decimal(1..=18, _))
-                            && col_vec.data_type() == DataType::Int64;
-                        let passthrough_ok = !is_narrow_dec
-                            || (allow_narrow_decimal
-                                && (spec.func == AggFunc::Count
-                                    || (super::numeric::NumericAcc::new(spec).is_some()
-                                        && spec.input_type == *schema_dt)));
-                        if passthrough_ok {
-                            return Ok(Argument::Ordinary(Some(Arc::clone(col_vec))));
-                        }
-                    }
-                }
+            && matches!(
+                spec.func,
+                AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max | AggFunc::Count
+            )
+            && let Some(idx) = batch.schema.resolve_column(*id, qualifier.as_deref(), name)
+        {
+            let schema_dt = &batch.schema.field(idx).data_type;
+            let col_vec = &batch.columns[idx];
+            let is_narrow_dec = matches!(schema_dt, DataType::Decimal(1..=18, _))
+                && col_vec.data_type() == DataType::Int64;
+            let passthrough_ok = !is_narrow_dec
+                || (allow_narrow_decimal
+                    && (spec.func == AggFunc::Count
+                        || (super::numeric::NumericAcc::new(spec).is_some()
+                            && spec.input_type == *schema_dt)));
+            if passthrough_ok {
+                return Ok(Argument::Ordinary(Some(Arc::clone(col_vec))));
             }
         }
         Ok(Argument::Ordinary(
@@ -843,10 +837,10 @@ pub(super) fn update(
 
 #[cfg(test)]
 mod tests {
+    use goose_ir::BinaryOp;
     use goose_ir::binary;
     use goose_ir::col;
     use goose_ir::lit;
-    use goose_ir::BinaryOp;
     use goose_vector::SelectivityVector;
 
     use super::*;
@@ -1388,8 +1382,8 @@ mod mask_tests {
 
     #[test]
     fn int_ranges_share_expression_and_match_ordinary_case() {
-        use goose_ir::binary;
         use goose_ir::BinaryOp;
+        use goose_ir::binary;
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("ship", DataType::Int32, true),
@@ -1482,8 +1476,8 @@ mod mask_tests {
 
     #[test]
     fn filtered_batch_int_ranges_skip_inactive_overflow_and_handle_empty_buckets() {
-        use goose_ir::binary;
         use goose_ir::BinaryOp;
+        use goose_ir::binary;
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("ship", DataType::Int32, true),
@@ -1552,9 +1546,11 @@ mod mask_tests {
                 .collect::<Vec<_>>(),
         );
         let routed = arguments(&specs, &batch).unwrap();
-        assert!(routed
-            .iter()
-            .all(|a| matches!(a, Argument::Filtered { .. })));
+        assert!(
+            routed
+                .iter()
+                .all(|a| matches!(a, Argument::Filtered { .. }))
+        );
         let active_rows = [0usize, 2, 3, 4];
         let gids = [0u32, 0, 1, 2];
         let mut acc = ColumnarAccs::new(specs.clone());

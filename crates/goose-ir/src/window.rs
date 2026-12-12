@@ -275,12 +275,12 @@ impl WindowExpr {
         for key in &self.order_by {
             key.expr.data_type(schema)?;
         }
-        if let Some(filter) = &self.filter {
-            if self.func.aggregate().is_none() || filter.data_type(schema)? != DataType::Boolean {
-                return Err(IrError::invalid_sql(
-                    "Window FILTER requires a Boolean predicate and aggregate",
-                ));
-            }
+        if let Some(filter) = &self.filter
+            && (self.func.aggregate().is_none() || filter.data_type(schema)? != DataType::Boolean)
+        {
+            return Err(IrError::invalid_sql(
+                "Window FILTER requires a Boolean predicate and aggregate",
+            ));
         }
         if self.func.is_value() {
             let valid = if self.func.is_offset() {
@@ -307,7 +307,7 @@ impl WindowExpr {
                 return Err(IrError::invalid_sql(format!(
                     "Invalid argument count for {:?}",
                     self.func
-                )))
+                )));
             }
         };
         let dt = match (self.func, arg) {
@@ -330,7 +330,7 @@ impl WindowExpr {
             (func, arg) => {
                 return Err(IrError::type_mismatch(format!(
                     "Unsupported window argument {arg:?} for {func:?}"
-                )))
+                )));
             }
         };
         Ok(Field::new(

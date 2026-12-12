@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::aws_credentials::chain::expiry;
 use crate::aws_credentials::chain::Resolver;
+use crate::aws_credentials::chain::expiry;
 use crate::error::IoError;
 
 type GrantEntry = (ScopedGrant, Option<i64>);

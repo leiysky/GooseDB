@@ -69,7 +69,7 @@ pub(crate) fn scatter_batch(
             return Ok(());
         }
         Partitioning::Hash(exprs, _) if num_partitions <= 1 || exprs.is_empty() => {
-            return emit(0, batch.into_compact())
+            return emit(0, batch.into_compact());
         }
         Partitioning::Hash(exprs, _) => exprs,
     };
@@ -141,11 +141,11 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use goose_ir::col;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
+    use goose_ir::col;
     use goose_vector::RowVector;
     use goose_vector::Vector;
 

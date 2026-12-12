@@ -41,8 +41,9 @@ const OPTIONS: &[u8] = if cfg!(target_arch = "aarch64") {
     b"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0,narenas_ratio:1,prof:true,prof_active:false,lg_prof_sample:19\0"
 };
 
-// jemalloc reads this thin pointer to a NUL-terminated string at startup.
-#[export_name = "_rjem_malloc_conf"]
+// SAFETY: This is the sole definition of the prefixed jemalloc configuration symbol.
+// It points to a static NUL-terminated string at startup.
+#[unsafe(export_name = "_rjem_malloc_conf")]
 static MALLOC_CONF: &u8 = &OPTIONS[0];
 
 #[cfg(test)]

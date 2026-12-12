@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_io::execution_log::event;
 use goose_io::execution_log::TARGET;
+use goose_io::execution_log::event;
 use logforth::filter::rustlog::RustLogFilterBuilder;
 use serde_json::json;
 
@@ -120,11 +120,11 @@ fn count_fds() -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-fn start_fd_sampler(
-) -> std::io::Result<std::sync::mpsc::Sender<std::sync::Weak<std::sync::atomic::AtomicU64>>> {
+fn start_fd_sampler()
+-> std::io::Result<std::sync::mpsc::Sender<std::sync::Weak<std::sync::atomic::AtomicU64>>> {
     use std::sync::atomic::Ordering;
-    use std::sync::mpsc::channel;
     use std::sync::mpsc::RecvTimeoutError;
+    use std::sync::mpsc::channel;
     let (sender, receiver) = channel::<std::sync::Weak<std::sync::atomic::AtomicU64>>();
     std::thread::Builder::new()
         .name("goose-fd-samples".into())
@@ -218,13 +218,13 @@ pub(super) fn observe(worker: String) -> goose_exec::distributed::cluster::Fragm
                         fields["outcome"] = json!("failed");
                         fields["error_code"] = json!(code.as_str());
                         fields["errno"] = json!(goose_io::execution_log::os_errno(message));
-                        fields["file_category"] =
-                            json!(
-                                ["sender_retained_frame", "receiver_batch", "operator_spill"]
-                                    .into_iter()
-                                    .find(|category| message
-                                        .ends_with(&format!("[resource={category}]")))
-                            );
+                        fields["file_category"] = json!(
+                            ["sender_retained_frame", "receiver_batch", "operator_spill"]
+                                .into_iter()
+                                .find(
+                                    |category| message.ends_with(&format!("[resource={category}]"))
+                                )
+                        );
                     }
                     _ => fields["outcome"] = json!("unexpected_reply"),
                 }

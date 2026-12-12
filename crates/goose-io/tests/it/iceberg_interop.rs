@@ -18,28 +18,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use goose_io::child_uri;
-use goose_io::commit_sink;
-use goose_io::iceberg::manifest::read_manifest_file;
-use goose_io::iceberg::manifest::read_manifest_list;
-use goose_io::iceberg::manifest::write_manifest_file;
-use goose_io::iceberg::manifest::write_manifest_list_with_meta;
-use goose_io::iceberg::manifest::DataFileEntry;
-use goose_io::iceberg::manifest::ManifestEntry;
-use goose_io::iceberg::manifest::ManifestListEntry;
-use goose_io::iceberg::metadata::path_to_file_uri;
-use goose_io::iceberg::metadata::resolve_iceberg_path_with_location;
-use goose_io::iceberg::metadata::IcebergField;
-use goose_io::iceberg::metadata::IcebergSchema;
-use goose_io::iceberg::metadata::IcebergSnapshot;
-use goose_io::iceberg::metadata::IcebergTableMetadata;
-use goose_io::iceberg::metadata::PartitionField;
-use goose_io::iceberg::metadata::PartitionSpec;
-use goose_io::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
-use goose_io::iceberg::writer::POS_DELETE_POS_FIELD_ID;
-use goose_io::staging_dir_for;
-use goose_io::write_parquet_file;
-use goose_io::write_parquet_file_with_field_ids;
 use goose_io::DriverSinkWriter;
 use goose_io::IcebergTableSource;
 use goose_io::IcebergTableWriter;
@@ -50,6 +28,28 @@ use goose_io::SinkConfig;
 use goose_io::SinkFormat;
 use goose_io::SinkWriteMode;
 use goose_io::TableSource;
+use goose_io::child_uri;
+use goose_io::commit_sink;
+use goose_io::iceberg::manifest::DataFileEntry;
+use goose_io::iceberg::manifest::ManifestEntry;
+use goose_io::iceberg::manifest::ManifestListEntry;
+use goose_io::iceberg::manifest::read_manifest_file;
+use goose_io::iceberg::manifest::read_manifest_list;
+use goose_io::iceberg::manifest::write_manifest_file;
+use goose_io::iceberg::manifest::write_manifest_list_with_meta;
+use goose_io::iceberg::metadata::IcebergField;
+use goose_io::iceberg::metadata::IcebergSchema;
+use goose_io::iceberg::metadata::IcebergSnapshot;
+use goose_io::iceberg::metadata::IcebergTableMetadata;
+use goose_io::iceberg::metadata::PartitionField;
+use goose_io::iceberg::metadata::PartitionSpec;
+use goose_io::iceberg::metadata::path_to_file_uri;
+use goose_io::iceberg::metadata::resolve_iceberg_path_with_location;
+use goose_io::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
+use goose_io::iceberg::writer::POS_DELETE_POS_FIELD_ID;
+use goose_io::staging_dir_for;
+use goose_io::write_parquet_file;
+use goose_io::write_parquet_file_with_field_ids;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -155,18 +155,22 @@ fn writer_embeds_parquet_field_ids_absolute_uris_and_spec_metadata() {
     // Inspect metadata.json for spec-required fields & file:// URIs
     let meta_raw = std::fs::read_to_string(dir.join("metadata/v1.metadata.json")).unwrap();
     let meta_json: serde_json::Value = serde_json::from_str(&meta_raw).unwrap();
-    assert!(meta_json["location"]
-        .as_str()
-        .unwrap()
-        .starts_with("file:///"));
+    assert!(
+        meta_json["location"]
+            .as_str()
+            .unwrap()
+            .starts_with("file:///")
+    );
     assert_eq!(meta_json["refs"]["main"]["type"], "branch");
     assert_eq!(meta_json["refs"]["main"]["snapshot-id"], 1);
     assert!(meta_json["snapshot-log"].as_array().unwrap().len() == 1);
     assert!(meta_json["properties"].is_object());
-    assert!(meta_json["snapshots"][0]["manifest-list"]
-        .as_str()
-        .unwrap()
-        .starts_with("file:///"));
+    assert!(
+        meta_json["snapshots"][0]["manifest-list"]
+            .as_str()
+            .unwrap()
+            .starts_with("file:///")
+    );
 
     // Inspect manifest-list and manifest entries for file:// URIs and column stats
     let meta = IcebergTableMetadata::load_from_table_dir(&dir).unwrap();
@@ -1445,24 +1449,30 @@ fn manifest_omits_bounds_when_a_row_group_lacks_statistics() {
     write_partial_stats_parquet(&staged_path);
     let reader = SerializedFileReader::new(PreadFile::open(&staged_path).unwrap()).unwrap();
     assert_eq!(reader.metadata().num_row_groups(), 2);
-    assert!(reader
-        .metadata()
-        .row_group(0)
-        .column(0)
-        .statistics()
-        .is_some());
-    assert!(reader
-        .metadata()
-        .row_group(1)
-        .column(0)
-        .statistics()
-        .is_none());
-    assert!(reader
-        .metadata()
-        .row_group(1)
-        .column(1)
-        .statistics()
-        .is_some());
+    assert!(
+        reader
+            .metadata()
+            .row_group(0)
+            .column(0)
+            .statistics()
+            .is_some()
+    );
+    assert!(
+        reader
+            .metadata()
+            .row_group(1)
+            .column(0)
+            .statistics()
+            .is_none()
+    );
+    assert!(
+        reader
+            .metadata()
+            .row_group(1)
+            .column(1)
+            .statistics()
+            .is_some()
+    );
     drop(reader);
 
     let schema = Schema::new(vec![

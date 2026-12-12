@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use nom::error::ContextError;
-use nom::error::ErrorKind;
-use nom::error::ParseError;
 use nom::Err;
 use nom::Input;
 use nom::Needed;
 use nom::Parser;
+use nom::error::ContextError;
+use nom::error::ErrorKind;
+use nom::error::ParseError;
 
 use super::Result;
 use super::SourceSpan;

@@ -19,11 +19,11 @@ use goose_ir::civil_from_days;
 use goose_ir::types::days_from_civil_wide;
 use goose_vector::TimestampMicros;
 
+use super::DAY;
 use super::checked_day;
 use super::day_of;
 use super::iso_weekday;
 use super::timestamp;
-use super::DAY;
 use crate::error::FunctionError;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

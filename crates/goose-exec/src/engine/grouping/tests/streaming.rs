@@ -17,21 +17,21 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use goose_ir::col;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
+use goose_ir::col;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
+use crate::ProfileOperatorKind as Kind;
 use crate::config::ExecutionConfig;
-use crate::engine::grouping::streaming::expr_is_order_independent_mergeable_agg;
 use crate::engine::ExecutionContext;
+use crate::engine::grouping::streaming::expr_is_order_independent_mergeable_agg;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
-use crate::ProfileOperatorKind as Kind;
 
 #[test]
 fn streaming_child_agg_guards_order_sensitive_aggs_and_handles_spill() {

@@ -14,29 +14,29 @@
 
 use std::collections::HashMap;
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use fastant::Instant;
 use goose_ir::Partitioning;
-use goose_vector::encode_row_vector_chunk;
 use goose_vector::RowVector;
+use goose_vector::encode_row_vector_chunk;
 use parking_lot::Mutex;
 
+use super::Coordinator;
+use super::SHARED_EXCHANGE;
+use super::WorkerNode;
 use super::coordinator::run_workers;
 use super::exchange_stream::StageExchanges;
 use super::worker::handle_worker_request;
-use super::Coordinator;
-use super::WorkerNode;
-use super::SHARED_EXCHANGE;
 use crate::config::ExecutionConfig;
 use crate::config::ExecutionMode;
+use crate::distributed::DistributedError;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::send_rpc;
 use crate::distributed::transport::start_listener;
-use crate::distributed::DistributedError;
 use crate::planner::PhysicalPlan;
 
 #[test]
@@ -366,11 +366,11 @@ fn shared_ctes_bind_nested_names_and_reject_only_reachable_cycles() {
 
 #[test]
 fn shared_hash_cte_stays_on_its_producer_workers_without_remote_pushes() {
-    use goose_ir::col;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
+    use goose_ir::col;
     let base = ExecutionConfig::default().with_num_drivers(2);
     let mut workers = Vec::new();
     let mut observed = Vec::new();
@@ -522,10 +522,12 @@ fn over_limit_wire_push_keeps_worker_reachable_and_late_chunks_are_rejected() {
         bucket_id: 0,
         chunk_bytes: encode_row_vector_chunk(&[batch]),
     };
-    assert!(send_rpc(&addr, &push)
-        .unwrap_err()
-        .message
-        .contains("Worker shuffle inbox memory limit exceeded"));
+    assert!(
+        send_rpc(&addr, &push)
+            .unwrap_err()
+            .message
+            .contains("Worker shuffle inbox memory limit exceeded")
+    );
     assert!(matches!(
         send_rpc(&addr, &WireMessage::ping()),
         Ok(WireMessage::Pong { .. })
@@ -543,9 +545,10 @@ fn direct_worker_explains_registration_version_mismatch() {
     let wrong = super::super::protocol::PROTOCOL_VERSION + 1;
     let err = send_rpc(&worker.addr(), &WireMessage::Ping { version: wrong }).unwrap_err();
     assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
-    assert!(err
-        .message
-        .contains("Incompatible distributed protocol version"));
+    assert!(
+        err.message
+            .contains("Incompatible distributed protocol version")
+    );
     assert!(matches!(
         send_rpc(&worker.addr(), &WireMessage::ping()).unwrap(),
         WireMessage::Pong { .. }
@@ -788,10 +791,12 @@ fn direct_exchange_loss_retries_once_materialized_and_respects_cancellation() {
             expected.sort();
             assert_eq!(actual, expected);
             assert_eq!(jobs.lock().len(), 2);
-            assert!(profile
-                .exchange_profiles
-                .values()
-                .all(|p| !p.operator.contains("0 retained")));
+            assert!(
+                profile
+                    .exchange_profiles
+                    .values()
+                    .all(|p| !p.operator.contains("0 retained"))
+            );
         }
     }
 }
@@ -940,10 +945,12 @@ fn incompatible_worker_layouts_are_rejected_before_job_admission() {
         if let Some(marker) = marker {
             bytes.extend(marker);
         }
-        assert!(WireMessage::decode(&bytes)
-            .unwrap_err()
-            .to_string()
-            .contains("worker layout"));
+        assert!(
+            WireMessage::decode(&bytes)
+                .unwrap_err()
+                .to_string()
+                .contains("worker layout")
+        );
         let mut socket = TcpStream::connect(worker.addr()).unwrap();
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(2)))
@@ -968,11 +975,11 @@ fn incompatible_worker_layouts_are_rejected_before_job_admission() {
 
 #[test]
 fn two_workers_return_exchange_profile_by_peer() {
-    use goose_ir::col;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
+    use goose_ir::col;
 
     use crate::metrics::shuffle::ShuffleMetric as M;
     let base = ExecutionConfig::default().with_num_drivers(2);
@@ -1077,11 +1084,11 @@ fn committed_producer_loss_after_root_publication_does_not_restart() {
 fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
     use std::sync::OnceLock;
 
-    use goose_ir::col;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
+    use goose_ir::col;
 
     let mut cfg = ExecutionConfig::default().with_num_drivers(1);
     cfg.stage_execution_mode = crate::config::StageExecutionMode::Batch;
@@ -1114,18 +1121,16 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
                 // Model a volatile producer with a controlled change after loss. Each
                 // evaluation keeps the same row count and duplicates, with visibly
                 // different keys so a mixed read cannot satisfy the result oracle.
-                if failed.load(Ordering::Acquire) {
-                    if let WireMessage::RunStage {
+                if failed.load(Ordering::Acquire)
+                    && let WireMessage::RunStage {
                         plan: PhysicalPlan::Limit { input, .. },
                         ..
                     } = &mut msg
-                    {
-                        if let PhysicalPlan::Values { rows, .. } = input.as_mut() {
-                            for row in rows {
-                                if let ScalarValue::Int64(k) = &mut row[0] {
-                                    *k += 10_000;
-                                }
-                            }
+                    && let PhysicalPlan::Values { rows, .. } = input.as_mut()
+                {
+                    for row in rows {
+                        if let ScalarValue::Int64(k) = &mut row[0] {
+                            *k += 10_000;
                         }
                     }
                 }
@@ -1146,10 +1151,10 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
                         shutting_down.store(true, Ordering::Release);
                         return WireMessage::error(goose_ir::ErrorCode::Transport, "producer lost");
                     }
-                    if first_run.get().is_none() {
-                        if let WireMessage::ReadCommittedChunks { keys, .. } = &mut msg {
-                            keys.truncate(1);
-                        }
+                    if first_run.get().is_none()
+                        && let WireMessage::ReadCommittedChunks { keys, .. } = &mut msg
+                    {
+                        keys.truncate(1);
                     }
                     let reply =
                         super::worker::handle_stage_request(msg, &state, &shutting_down, stream);
@@ -1262,13 +1267,17 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
             .iter()
             .find(|a| a.attempt == first_run.get().unwrap().2)
             .unwrap();
-        assert!(replayed
-            .iter()
-            .any(|a| a.stage == original.stage && a.shard == original.shard));
-        assert!(replayed
-            .iter()
-            .filter(|a| a.stage == original.stage)
-            .all(|a| a.shard == original.shard));
+        assert!(
+            replayed
+                .iter()
+                .any(|a| a.stage == original.stage && a.shard == original.shard)
+        );
+        assert!(
+            replayed
+                .iter()
+                .filter(|a| a.stage == original.stage)
+                .all(|a| a.shard == original.shard)
+        );
         assert_eq!(actual, rows);
     } else {
         let expected = (0..4096)
@@ -1356,10 +1365,6 @@ impl goose_vector::WorkerStorageProvider for ScratchStorage {
 /// so it must spill instead of failing, with and without overlapped stages.
 #[test]
 fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
-    use goose_ir::binary;
-    use goose_ir::col;
-    use goose_ir::col_ref;
-    use goose_ir::lit;
     use goose_ir::AggFunc;
     use goose_ir::BinaryOp;
     use goose_ir::DataType;
@@ -1367,6 +1372,10 @@ fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
+    use goose_ir::binary;
+    use goose_ir::col;
+    use goose_ir::col_ref;
+    use goose_ir::lit;
 
     use crate::operators::hash_agg::AggSpec;
     use crate::operators::hash_agg::HashAggMode;

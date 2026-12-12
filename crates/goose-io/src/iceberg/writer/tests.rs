@@ -22,22 +22,22 @@ use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
+use super::CommitArtifacts;
+use super::IcebergCommitMode;
+use super::IcebergStagedFile;
+use super::IcebergTableWriter;
 use super::compute_partition_summaries;
 use super::load_existing_metadata_version;
 use super::prepare::new_empty_metadata;
 use super::schema::resolve_iceberg_write_field_ids;
 use super::write_metadata_and_hint;
-use super::CommitArtifacts;
-use super::IcebergCommitMode;
-use super::IcebergStagedFile;
-use super::IcebergTableWriter;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
-use crate::iceberg::metadata::path_to_file_uri;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::PartitionField;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::path_to_file_uri;
 use crate::parquet_writer::write_parquet_file_with_field_ids;
 use crate::sink::SinkWriteMode;
 

@@ -34,51 +34,51 @@ use goose_vector::TableSource;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::DATA_START;
+use super::FRAGMENT_TABLE;
+use super::GooseDb;
 use super::catalog;
-use super::catalog::encode_delta_fb;
-use super::catalog::encode_snapshot_fb;
-use super::catalog::summarize_columns;
+use super::catalog::ASSIGNED_FIELD_IDS_KEY;
 use super::catalog::CatalogRead;
 use super::catalog::ColumnSummaries;
 use super::catalog::DeltaMutation;
 use super::catalog::MergedColumnSummary;
 use super::catalog::OwnedCatalog;
 use super::catalog::OwnedTableEntry;
-use super::catalog::ASSIGNED_FIELD_IDS_KEY;
+use super::catalog::encode_delta_fb;
+use super::catalog::encode_snapshot_fb;
+use super::catalog::summarize_columns;
 use super::codec::CodecChoice;
 use super::encoding::EncodingChoice;
 use super::io_error;
 use super::paged;
+use super::root::LocationReader;
+use super::root::Root;
 use super::root::check_ro_compat_writable;
 use super::root::read_committed_catalog;
 use super::root::read_local_root;
 use super::root::root_from_tail;
 use super::root::write_footer;
 use super::root::write_slot;
-use super::root::LocationReader;
-use super::root::Root;
 use super::schema::GooseSchema;
 use super::schema::TableHll;
 use super::stripe;
 use super::stripe::BlockSpan;
+use super::stripe::READ_BATCH_ROWS;
 use super::stripe::StripeDeltaCollector;
 use super::stripe::StripeMeta;
 use super::stripe::StripeOptions;
 use super::stripe::StripeSizing;
 use super::stripe::StripeWriter;
-use super::stripe::READ_BATCH_ROWS;
-use super::GooseDb;
-use super::DATA_START;
-use super::FRAGMENT_TABLE;
-use crate::adaptive_encoder::EncoderProfile;
-use crate::credentials::StorageCredentials;
-use crate::object_store::run_io;
-use crate::sink::lock_sink_target;
-use crate::sink::new_run_id;
-use crate::sink::SinkWriteMode;
 use crate::IoError;
 use crate::OpenDalObjectStore;
 use crate::PreadFile;
+use crate::adaptive_encoder::EncoderProfile;
+use crate::credentials::StorageCredentials;
+use crate::object_store::run_io;
+use crate::sink::SinkWriteMode;
+use crate::sink::lock_sink_target;
+use crate::sink::new_run_id;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -398,12 +398,11 @@ pub(super) fn drop_table_local_locked(path: &Path, name: &str) -> Result<(), IoE
 }
 
 fn encode_put_table(read: &CatalogRead, table: OwnedTableEntry) -> Result<Vec<u8>, IoError> {
-    if !read.catalog.tables.is_empty() {
-        if let Some(delta) =
+    if !read.catalog.tables.is_empty()
+        && let Some(delta) =
             encode_delta_fb((read.root, read.chain), DeltaMutation::PutTable(&table))?
-        {
-            return Ok(delta);
-        }
+    {
+        return Ok(delta);
     }
     let mut owned = read.catalog.materialize_owned()?;
     owned.tables.insert(table.name.clone(), table);
@@ -430,50 +429,49 @@ pub(super) fn write_table_local_locked(
             .map_err(io_error)?;
         let existing = read.catalog.tables.get(name);
         // Fast zero-materialization delta append when appending to an existing table!
-        if mode == SinkWriteMode::Append {
-            if let Some(loc) = existing {
-                if !loc.ir_schema.same_layout(schema) {
-                    exn::bail!(IoError::type_mismatch(format!(
-                        "Schema of append does not match Goose table '{name}'"
-                    )));
-                }
-                let mut collector = StripeDeltaCollector::new(loc.next_stripe_id, schema.len());
-                let mut target = WriteTarget::Delta {
-                    options: loc.options.clone(),
-                    collector: &mut collector,
-                };
-                write_fn(&mut file, &mut target)?;
-                let payload = match encode_delta_fb(
-                    (read.root, read.chain),
-                    DeltaMutation::AppendStripes {
-                        table_name: name,
-                        stripes: &collector.stripes,
-                        delta_summaries: &collector.summaries,
-                        added_rows: collector.added_rows,
-                        added_storage_bytes: collector.added_storage_bytes,
-                    },
-                )? {
-                    Some(delta) => delta,
-                    None => {
-                        let mut owned = read.catalog.materialize_owned()?;
-                        let tbl = owned.tables.get_mut(name).unwrap();
-                        tbl.next_stripe_id = collector.next_stripe_id;
-                        tbl.total_rows = tbl.total_rows.saturating_add(collector.added_rows);
-                        tbl.total_storage_bytes = tbl
-                            .total_storage_bytes
-                            .saturating_add(collector.added_storage_bytes);
-                        tbl.stripes.extend(collector.stripes);
-                        for (dst, src) in tbl.column_summaries.iter_mut().zip(&collector.summaries)
-                        {
-                            dst.merge_from(src);
-                        }
-                        encode_snapshot_fb(&owned)?
-                    }
-                };
-                publish_local(&mut file, generation, &payload)?;
-                crate::caching::invalidate_process_cache_version(&path.to_string_lossy());
-                return Ok(());
+        if mode == SinkWriteMode::Append
+            && let Some(loc) = existing
+        {
+            if !loc.ir_schema.same_layout(schema) {
+                exn::bail!(IoError::type_mismatch(format!(
+                    "Schema of append does not match Goose table '{name}'"
+                )));
             }
+            let mut collector = StripeDeltaCollector::new(loc.next_stripe_id, schema.len());
+            let mut target = WriteTarget::Delta {
+                options: loc.options.clone(),
+                collector: &mut collector,
+            };
+            write_fn(&mut file, &mut target)?;
+            let payload = match encode_delta_fb(
+                (read.root, read.chain),
+                DeltaMutation::AppendStripes {
+                    table_name: name,
+                    stripes: &collector.stripes,
+                    delta_summaries: &collector.summaries,
+                    added_rows: collector.added_rows,
+                    added_storage_bytes: collector.added_storage_bytes,
+                },
+            )? {
+                Some(delta) => delta,
+                None => {
+                    let mut owned = read.catalog.materialize_owned()?;
+                    let tbl = owned.tables.get_mut(name).unwrap();
+                    tbl.next_stripe_id = collector.next_stripe_id;
+                    tbl.total_rows = tbl.total_rows.saturating_add(collector.added_rows);
+                    tbl.total_storage_bytes = tbl
+                        .total_storage_bytes
+                        .saturating_add(collector.added_storage_bytes);
+                    tbl.stripes.extend(collector.stripes);
+                    for (dst, src) in tbl.column_summaries.iter_mut().zip(&collector.summaries) {
+                        dst.merge_from(src);
+                    }
+                    encode_snapshot_fb(&owned)?
+                }
+            };
+            publish_local(&mut file, generation, &payload)?;
+            crate::caching::invalidate_process_cache_version(&path.to_string_lossy());
+            return Ok(());
         }
         // New table or Overwrite: check ErrorIfExists, write new table entry, emit PutTable delta.
         if mode == SinkWriteMode::ErrorIfExists && existing.is_some() {
@@ -1125,54 +1123,53 @@ pub(crate) fn commit_goose_remote(
                 .checked_add(1)
                 .ok_or_else(|| IoError::overflow("Goose generation overflow"))?;
             let existing_loc = read.catalog.tables.get(name);
-            if mode == SinkWriteMode::Append {
-                if let Some(loc) = existing_loc {
-                    if !loc.ir_schema.same_layout(schema) {
-                        exn::bail!(IoError::type_mismatch(format!(
-                            "Schema of append does not match Goose table '{name}'"
-                        )));
-                    }
-                    let mut collector = StripeDeltaCollector::new(loc.next_stripe_id, schema.len());
-                    let mut target = WriteTarget::Delta {
-                        options: loc.options.clone(),
-                        collector: &mut collector,
-                    };
-                    for fragment in fragments {
-                        let uri = fragment.remote_uri.as_deref().ok_or_else(|| {
-                            IoError::data_corruption("Missing remote Goose fragment location")
-                        })?;
-                        append_fragment(out, &mut target, schema, &reader, uri, None)?;
-                    }
-                    let payload = match encode_delta_fb(
-                        (read.root, read.chain),
-                        DeltaMutation::AppendStripes {
-                            table_name: name,
-                            stripes: &collector.stripes,
-                            delta_summaries: &collector.summaries,
-                            added_rows: collector.added_rows,
-                            added_storage_bytes: collector.added_storage_bytes,
-                        },
-                    )? {
-                        Some(delta) => delta,
-                        None => {
-                            let mut owned = read.catalog.materialize_owned()?;
-                            let tbl = owned.tables.get_mut(name).unwrap();
-                            tbl.next_stripe_id = collector.next_stripe_id;
-                            tbl.total_rows = tbl.total_rows.saturating_add(collector.added_rows);
-                            tbl.total_storage_bytes = tbl
-                                .total_storage_bytes
-                                .saturating_add(collector.added_storage_bytes);
-                            tbl.stripes.extend(collector.stripes);
-                            for (dst, src) in
-                                tbl.column_summaries.iter_mut().zip(&collector.summaries)
-                            {
-                                dst.merge_from(src);
-                            }
-                            encode_snapshot_fb(&owned)?
-                        }
-                    };
-                    return Ok((payload, generation));
+            if mode == SinkWriteMode::Append
+                && let Some(loc) = existing_loc
+            {
+                if !loc.ir_schema.same_layout(schema) {
+                    exn::bail!(IoError::type_mismatch(format!(
+                        "Schema of append does not match Goose table '{name}'"
+                    )));
                 }
+                let mut collector = StripeDeltaCollector::new(loc.next_stripe_id, schema.len());
+                let mut target = WriteTarget::Delta {
+                    options: loc.options.clone(),
+                    collector: &mut collector,
+                };
+                for fragment in fragments {
+                    let uri = fragment.remote_uri.as_deref().ok_or_else(|| {
+                        IoError::data_corruption("Missing remote Goose fragment location")
+                    })?;
+                    append_fragment(out, &mut target, schema, &reader, uri, None)?;
+                }
+                let payload = match encode_delta_fb(
+                    (read.root, read.chain),
+                    DeltaMutation::AppendStripes {
+                        table_name: name,
+                        stripes: &collector.stripes,
+                        delta_summaries: &collector.summaries,
+                        added_rows: collector.added_rows,
+                        added_storage_bytes: collector.added_storage_bytes,
+                    },
+                )? {
+                    Some(delta) => delta,
+                    None => {
+                        let mut owned = read.catalog.materialize_owned()?;
+                        let tbl = owned.tables.get_mut(name).unwrap();
+                        tbl.next_stripe_id = collector.next_stripe_id;
+                        tbl.total_rows = tbl.total_rows.saturating_add(collector.added_rows);
+                        tbl.total_storage_bytes = tbl
+                            .total_storage_bytes
+                            .saturating_add(collector.added_storage_bytes);
+                        tbl.stripes.extend(collector.stripes);
+                        for (dst, src) in tbl.column_summaries.iter_mut().zip(&collector.summaries)
+                        {
+                            dst.merge_from(src);
+                        }
+                        encode_snapshot_fb(&owned)?
+                    }
+                };
+                return Ok((payload, generation));
             }
             if mode == SinkWriteMode::ErrorIfExists && existing_loc.is_some() {
                 exn::bail!(IoError::cas_conflict(format!(

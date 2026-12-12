@@ -20,14 +20,14 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use super::check_key;
-use super::ident;
 use super::AuthMode;
 use super::WorkspaceMount;
 use super::WorkspaceParseMode;
 use super::WorkspacePosture;
 use super::WorkspaceSecret;
 use super::WorkspaceSpec;
+use super::check_key;
+use super::ident;
 use crate::IoError;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -69,10 +69,10 @@ impl<'a> Parser<'a> {
     }
     fn advance(&mut self) -> exn::Result<Token<'a>, IoError> {
         let prev = self.token;
-        if !prev.text.is_empty() {
-            if let Some(doc) = &mut self.document {
-                doc.tokens.push(prev.offset..prev.offset + prev.text.len());
-            }
+        if !prev.text.is_empty()
+            && let Some(doc) = &mut self.document
+        {
+            doc.tokens.push(prev.offset..prev.offset + prev.text.len());
         }
         let mut rest = &self.input[self.end..];
         loop {
@@ -182,11 +182,11 @@ impl<'a> Parser<'a> {
         }
         let mut base = base_dir.to_owned();
         let mut relative = path.strip_prefix(".").unwrap_or(path);
-        if let Ok(rest) = path.strip_prefix("~") {
-            if let Some(home) = goose_ir::GlobalContext::current().home_dir() {
-                base = home;
-                relative = rest;
-            }
+        if let Ok(rest) = path.strip_prefix("~")
+            && let Some(home) = goose_ir::GlobalContext::current().home_dir()
+        {
+            base = home;
+            relative = rest;
         }
         if !relative.as_os_str().is_empty() {
             base.push(relative);
@@ -339,30 +339,31 @@ impl<'a> Parser<'a> {
             .document
             .as_ref()
             .and_then(|doc| doc.sources.get(&(mount, name.into())))
+            && !mount
+            && aws.is_some()
+            && values.contains_key("sources")
         {
-            if !mount && aws.is_some() && values.contains_key("sources") {
-                if fields.contains_key("sts_endpoint") {
-                    values.remove("sts_endpoint");
-                } else if fields.contains_key("region") {
-                    if let Some(endpoint) = values.get("sts_endpoint").and_then(Value::as_str) {
-                        let host = reqwest::Url::parse(endpoint)
-                            .ok()
-                            .and_then(|url| url.host_str().map(str::to_owned))
-                            .unwrap_or_default();
-                        let region = host
-                            .strip_prefix("sts.")
-                            .and_then(|s| {
-                                s.strip_suffix(".amazonaws.com.cn")
-                                    .or_else(|| s.strip_suffix(".amazonaws.com"))
-                            })
-                            .unwrap_or(if host.ends_with(".cn") {
-                                "cn-north-1"
-                            } else {
-                                "us-east-1"
-                            });
-                        values.insert("region".into(), Value::String(region.into()));
-                    }
-                }
+            if fields.contains_key("sts_endpoint") {
+                values.remove("sts_endpoint");
+            } else if fields.contains_key("region")
+                && let Some(endpoint) = values.get("sts_endpoint").and_then(Value::as_str)
+            {
+                let host = reqwest::Url::parse(endpoint)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let region = host
+                    .strip_prefix("sts.")
+                    .and_then(|s| {
+                        s.strip_suffix(".amazonaws.com.cn")
+                            .or_else(|| s.strip_suffix(".amazonaws.com"))
+                    })
+                    .unwrap_or(if host.ends_with(".cn") {
+                        "cn-north-1"
+                    } else {
+                        "us-east-1"
+                    });
+                values.insert("region".into(), Value::String(region.into()));
             }
         }
         if let Some(profile) = aws {
@@ -390,10 +391,10 @@ impl<'a> Parser<'a> {
                     ("session_token", c.session_token),
                     ("region", c.region),
                 ] {
-                    if let Some(v) = v {
-                        if values.insert(k.into(), Value::String(v)).is_some() {
-                            exn::bail!(self.error("Duplicate credential field"));
-                        }
+                    if let Some(v) = v
+                        && values.insert(k.into(), Value::String(v)).is_some()
+                    {
+                        exn::bail!(self.error("Duplicate credential field"));
                     }
                 }
             }

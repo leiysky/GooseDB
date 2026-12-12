@@ -192,17 +192,17 @@ impl<'a> TextOp<'a> {
         flags: &str,
     ) -> exn::Result<Vector, FunctionError> {
         let active = active.and_then(SelectivityVector::bitmap);
-        if let Vector::Dictionary(d) = input {
-            if d.values.len() < input.len() {
-                // Inactive and unreferenced codes must not trigger replacement overflow.
-                let (valid, used) = d.active_codes(active);
-                let values = self.eval_rows(&d.values, Some(&used), pattern, flags)?;
-                return Ok(Vector::Dictionary(DictionaryVector {
-                    indices: d.indices.clone(),
-                    values: std::sync::Arc::new(values),
-                    nulls: valid,
-                }));
-            }
+        if let Vector::Dictionary(d) = input
+            && d.values.len() < input.len()
+        {
+            // Inactive and unreferenced codes must not trigger replacement overflow.
+            let (valid, used) = d.active_codes(active);
+            let values = self.eval_rows(&d.values, Some(&used), pattern, flags)?;
+            return Ok(Vector::Dictionary(DictionaryVector {
+                indices: d.indices.clone(),
+                values: std::sync::Arc::new(values),
+                nulls: valid,
+            }));
         }
         self.eval_rows(input, active, pattern, flags)
     }
@@ -273,23 +273,22 @@ pub(crate) fn eval_regex(
         _ => None,
     };
     if let (Some(ScalarValue::Utf8(pattern)), Some(flags)) = (literal(1), flags) {
-        if func == ScalarFunc::RegexpMatches {
-            if let Some(text) = args[0].downcast::<Utf8Type>() {
-                let mut compiled = None;
-                return crate::string::match_text(&text, active, |s| {
-                    let p = Program::get(&mut compiled, pattern, flags, false)?;
-                    Ok(p.regex.is_match(s))
-                });
-            }
+        if func == ScalarFunc::RegexpMatches
+            && let Some(text) = args[0].downcast::<Utf8Type>()
+        {
+            let mut compiled = None;
+            return crate::string::match_text(&text, active, |s| {
+                let p = Program::get(&mut compiled, pattern, flags, false)?;
+                Ok(p.regex.is_match(s))
+            });
         }
         // The scalar path already folds all-constant batches to one value.
         if !matches!(args[0], Vector::Constant(_))
             && args[0].data_type() == DataType::Utf8
             && (args.len() == 2 || literal(2).is_some())
+            && let Some(op) = TextOp::from_arg(func, literal(2))
         {
-            if let Some(op) = TextOp::from_arg(func, literal(2)) {
-                return op.eval(args[0], active, pattern, flags);
-            }
+            return op.eval(args[0], active, pattern, flags);
         }
     }
     let cacheable = literal(1).is_some() && flags.is_some();
@@ -299,7 +298,12 @@ pub(crate) fn eval_regex(
         if row.iter().any(ScalarValue::is_null) {
             return Ok(ScalarValue::Null(out_type.clone()));
         }
-        let [ScalarValue::Utf8(text), ScalarValue::Utf8(pattern), rest @ ..] = row else {
+        let [
+            ScalarValue::Utf8(text),
+            ScalarValue::Utf8(pattern),
+            rest @ ..,
+        ] = row
+        else {
             exn::bail!(FunctionError::type_mismatch(
                 "Expected strings for regex matching"
             ));

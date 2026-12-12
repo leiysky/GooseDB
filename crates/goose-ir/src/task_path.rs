@@ -111,10 +111,10 @@ impl Sample {
         }
         self.driver_tail_ns += other.driver_tail_ns;
         self.breakdown.merge(other.breakdown);
-        if let Some(skew) = other.skew {
-            if self.skew.is_none_or(|old| old.span_ns < skew.span_ns) {
-                self.skew = Some(skew);
-            }
+        if let Some(skew) = other.skew
+            && self.skew.is_none_or(|old| old.span_ns < skew.span_ns)
+        {
+            self.skew = Some(skew);
         }
         if let Some(ttff) = other.first_frame_ns {
             self.first_frame_ns = Some(self.first_frame_ns.map_or(ttff, |old| old.max(ttff)));
@@ -262,19 +262,19 @@ impl ScopeMeasurement {
 
     fn sample(&self, drivers: usize) -> Sample {
         let mut result = self.sample;
-        if drivers > 1 && self.completed == drivers {
-            if let (Some(first), Some(zero), Some((last, driver))) =
+        if drivers > 1
+            && self.completed == drivers
+            && let (Some(first), Some(zero), Some((last, driver))) =
                 (self.first, self.zero, self.last)
-            {
-                result.merge(Sample {
-                    driver_tail_ns: last - zero,
-                    skew: Some(DriverSkew {
-                        span_ns: last - first,
-                        last_driver: driver as u64,
-                    }),
-                    ..Default::default()
-                });
-            }
+        {
+            result.merge(Sample {
+                driver_tail_ns: last - zero,
+                skew: Some(DriverSkew {
+                    span_ns: last - first,
+                    last_driver: driver as u64,
+                }),
+                ..Default::default()
+            });
         }
         result
     }
@@ -411,25 +411,25 @@ impl Drop for Fork {
             // Attribute post-completion thread wake / scope join latency (`done_cv` /
             // `handle.join`) to `os_off_cpu_ns`, bounded by the fork's actual
             // unexplained wall slack.
-            if sums.completed == self.drivers {
-                if let Some((last_ts, _)) = sums.last {
-                    let fork_wall = drop_now.saturating_sub(c.since);
-                    let accounted = sub
-                        .phases
-                        .into_iter()
-                        .chain([
-                            sub.driver_tail_ns,
-                            sub.breakdown.stage_setup_ns,
-                            sub.breakdown.scan_io_ns,
-                            sub.breakdown.pool_queue_wait_ns,
-                            sub.breakdown.os_off_cpu_ns,
-                            sub.breakdown.exchange_finish_ns,
-                        ])
-                        .fold(0u64, u64::saturating_add);
-                    let slack = fork_wall.saturating_sub(accounted);
-                    let post_complete = drop_now.saturating_sub(last_ts).min(slack);
-                    sub.breakdown.os_off_cpu_ns += post_complete;
-                }
+            if sums.completed == self.drivers
+                && let Some((last_ts, _)) = sums.last
+            {
+                let fork_wall = drop_now.saturating_sub(c.since);
+                let accounted = sub
+                    .phases
+                    .into_iter()
+                    .chain([
+                        sub.driver_tail_ns,
+                        sub.breakdown.stage_setup_ns,
+                        sub.breakdown.scan_io_ns,
+                        sub.breakdown.pool_queue_wait_ns,
+                        sub.breakdown.os_off_cpu_ns,
+                        sub.breakdown.exchange_finish_ns,
+                    ])
+                    .fold(0u64, u64::saturating_add);
+                let slack = fork_wall.saturating_sub(accounted);
+                let post_complete = drop_now.saturating_sub(last_ts).min(slack);
+                sub.breakdown.os_off_cpu_ns += post_complete;
             }
             drop(sums);
             c.sample.merge(sub);

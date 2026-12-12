@@ -15,12 +15,12 @@
 //! A single use stays inline so ordinary predicate and projection pushdown can cross it.
 use std::collections::HashMap;
 
-use goose_ir::transform_expr_up;
-use goose_ir::transform_plan_up;
 use goose_ir::CteDef;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::Transformed;
+use goose_ir::transform_expr_up;
+use goose_ir::transform_plan_up;
 
 use crate::OptimizerRule;
 
@@ -429,10 +429,9 @@ impl OptimizerRule for SharedCteFilters {
                         &[k].into_iter().collect(),
                         &Default::default(),
                         None,
-                    ) {
-                        if !conditions.contains(&bound) {
-                            conditions.push(bound);
-                        }
+                    ) && !conditions.contains(&bound)
+                    {
+                        conditions.push(bound);
                     }
                 }
                 predicates.insert(id, combine_conjunction(conditions).unwrap());

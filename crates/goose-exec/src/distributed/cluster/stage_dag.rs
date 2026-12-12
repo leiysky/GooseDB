@@ -20,16 +20,16 @@ use std::sync::mpsc;
 
 use goose_ir::Partitioning;
 
+use super::Coordinator;
+use super::SHARED_EXCHANGE;
+use super::StageExchanges;
+use super::TcpExecEnv;
 use super::join_filter::FilterKind;
 use super::join_filter::ScanDomain;
 use super::stage_join::FilterKeySpec;
-use super::Coordinator;
-use super::StageExchanges;
-use super::TcpExecEnv;
-use super::SHARED_EXCHANGE;
+use crate::distributed::DistributedError;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::spawn_rpc;
-use crate::distributed::DistributedError;
 use crate::metrics::tails::MAX_STAGES;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalCteDef;
@@ -135,12 +135,11 @@ impl Inputs {
             match p {
                 PhysicalPlan::Scan { spec } => {
                     for edge in edges.iter().filter(|edge| edge.scan == *ordinal) {
-                        if let Output::Filters(domains) = &outputs[edge.producer] {
-                            if let Some((_, domain)) =
+                        if let Output::Filters(domains) = &outputs[edge.producer]
+                            && let Some((_, domain)) =
                                 domains.iter().find(|(slot, _)| *slot == edge.producer_slot)
-                            {
-                                domain.attach_kind(spec, edge.column, edge.kind, catalog);
-                            }
+                        {
+                            domain.attach_kind(spec, edge.column, edge.kind, catalog);
                         }
                     }
                     *ordinal += 1;
@@ -303,7 +302,7 @@ impl StageDag {
                     _ => {
                         return Err(DistributedError::internal(
                             "Missing or cyclic CTE definition",
-                        ))
+                        ));
                     }
                 };
                 self.definitions[id] = Definition::Resolving;
@@ -691,13 +690,14 @@ impl StageDag {
         ) {
             return None;
         }
-        let rows = crate::engine::plan_base_rows(node, env.stages.catalog)?;
+        let rows = crate::planner::cardinality::plan_base_rows(node, env.stages.catalog)?;
         let budget = env.direct_exchange_budget();
         if rows.saturating_mul(node.schema().nominal_row_bytes() as u64) > budget {
             return None;
         }
         let rows =
-            crate::engine::estimated_filter_rows(&stage.plan, env.stages.catalog)?.ceil() as u64;
+            crate::planner::cardinality::estimated_filter_rows(&stage.plan, env.stages.catalog)?
+                .ceil() as u64;
         let output = rows.saturating_mul(stage.plan.schema().nominal_row_bytes().max(1) as u64);
         (output <= budget).then_some((rows, output))
     }
@@ -776,10 +776,12 @@ impl StageDag {
                     uses[source] += 1;
                 }
                 for (i, stage) in graph.stages.iter().enumerate() {
-                    if available[i] && uses[i] == 1 && !pipelines.contains(&stage.exchange) {
-                        if let Some(bytes) = Self::short_push(stage, env) {
-                            pushes.insert(stage.exchange, bytes);
-                        }
+                    if available[i]
+                        && uses[i] == 1
+                        && !pipelines.contains(&stage.exchange)
+                        && let Some(bytes) = Self::short_push(stage, env)
+                    {
+                        pushes.insert(stage.exchange, bytes);
                     }
                 }
             }
@@ -915,11 +917,14 @@ impl StageDag {
                                     .total_bytes
                                     .saturating_add(ce.total_rows.saturating_mul(20));
                                 let probe_bytes =
-                                    crate::engine::estimated_filter_rows(&plan, env.stages.catalog)
-                                        .map(|rows| {
-                                            (rows * plan.schema().nominal_row_bytes() as f64).ceil()
-                                                as u64
-                                        });
+                                    crate::planner::cardinality::estimated_filter_rows(
+                                        &plan,
+                                        env.stages.catalog,
+                                    )
+                                    .map(|rows| {
+                                        (rows * plan.schema().nominal_row_bytes() as f64).ceil()
+                                            as u64
+                                    });
                                 build_est <= limit
                                     && aqe_broadcast_worthwhile(
                                         ce.total_bytes,
@@ -1029,14 +1034,14 @@ impl StageScheduleMeta {
             );
         let mut est_bytes = 0u64;
         stage.plan.visit(&mut |node| {
-            if let PhysicalPlan::Scan { spec } = node {
-                if let Some(source) = catalog.get(&spec.table_name) {
-                    let bytes = source
-                        .estimated_scan_input_bytes(spec.projection.as_deref(), &spec.filters)
-                        .or_else(|| source.estimated_size_bytes())
-                        .unwrap_or(0);
-                    est_bytes = est_bytes.saturating_add(bytes);
-                }
+            if let PhysicalPlan::Scan { spec } = node
+                && let Some(source) = catalog.get(&spec.table_name)
+            {
+                let bytes = source
+                    .estimated_scan_input_bytes(spec.projection.as_deref(), &spec.filters)
+                    .or_else(|| source.estimated_size_bytes())
+                    .unwrap_or(0);
+                est_bytes = est_bytes.saturating_add(bytes);
             }
         });
         Self {
@@ -1530,8 +1535,8 @@ mod tests {
 
     #[test]
     fn stage_dag_enforces_heavy_cap_allows_lightweight_overlap_and_never_deadlocks() {
-        use std::sync::atomic::AtomicUsize;
         use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
         use std::time::Duration;
 
         let make_stage = |exchange, partitioning, data: Vec<usize>| StageSpec {

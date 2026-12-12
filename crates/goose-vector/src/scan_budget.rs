@@ -15,19 +15,19 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::sync::Mutex;
 
 mod cpu;
-pub use cpu::current_thread_flow_op;
-pub use cpu::enter_thread_flow_op;
+pub use cpu::NO_FLOW_OP;
 pub use cpu::QueryCpuScope;
 pub use cpu::ThreadCpuSnapshot;
 pub use cpu::ThreadFlowOpGuard;
-pub use cpu::NO_FLOW_OP;
+pub use cpu::current_thread_flow_op;
+pub use cpu::enter_thread_flow_op;
 mod read_limits;
 mod work;
 use read_limits::ReadAdmission;
@@ -220,23 +220,23 @@ impl ScanByteBudget {
 
     #[inline]
     pub fn add_prefetch_bytes(&self, bytes: u64) {
-        if bytes != 0 {
-            if let Some(p) = &self.1 {
-                p.prefetch_resident_bytes
-                    .fetch_add(bytes, Ordering::Relaxed);
-            }
+        if bytes != 0
+            && let Some(p) = &self.1
+        {
+            p.prefetch_resident_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
     #[inline]
     pub fn sub_prefetch_bytes(&self, bytes: u64) {
-        if bytes != 0 {
-            if let Some(p) = &self.1 {
-                p.prefetch_resident_bytes
-                    .update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                        v.saturating_sub(bytes)
-                    });
-            }
+        if bytes != 0
+            && let Some(p) = &self.1
+        {
+            p.prefetch_resident_bytes
+                .update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    v.saturating_sub(bytes)
+                });
         }
     }
 
@@ -249,10 +249,10 @@ impl ScanByteBudget {
 
     #[inline]
     pub fn observe_s3_read(&self, bytes: u64) {
-        if bytes != 0 {
-            if let Some(p) = &self.1 {
-                p.s3_bytes_read.fetch_add(bytes, Ordering::Relaxed);
-            }
+        if bytes != 0
+            && let Some(p) = &self.1
+        {
+            p.s3_bytes_read.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
@@ -533,10 +533,10 @@ impl ScanByteBudget {
     }
 
     pub fn charge(&self, bytes: usize) -> Result<(), IoError> {
-        if bytes > 0 {
-            if let Some(remote) = &self.2 {
-                remote(bytes)?;
-            }
+        if bytes > 0
+            && let Some(remote) = &self.2
+        {
+            remote(bytes)?;
         }
         let Some(state) = &self.0 else {
             return Ok(());

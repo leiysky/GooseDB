@@ -152,36 +152,36 @@ fn coalesce_column_ranges(
 
 #[cfg(target_os = "linux")]
 mod imp {
+    use std::alloc::Layout;
     use std::alloc::alloc;
     use std::alloc::dealloc;
     use std::alloc::handle_alloc_error;
-    use std::alloc::Layout;
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::fs::File;
     use std::io;
     use std::os::fd::AsRawFd;
     use std::ptr::NonNull;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use std::sync::OnceLock;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use bytes::Bytes;
     use goose_vector::io_scheduler::WeightedIoPermit;
+    use io_uring::IoUring;
     use io_uring::opcode;
     use io_uring::types;
-    use io_uring::IoUring;
     use parking_lot::Mutex;
 
-    use super::coalesce_column_ranges;
-    use super::is_permanent_uring_unavailable_errno;
+    use super::COALESCE_MAX_GAP_BYTES;
     use super::CoalescedSpan;
     use super::ColumnRangeReq;
-    use super::LocalIoMode;
-    use super::COALESCE_MAX_GAP_BYTES;
     use super::DIRECT_MIN_FILE_BYTES;
+    use super::LocalIoMode;
+    use super::coalesce_column_ranges;
+    use super::is_permanent_uring_unavailable_errno;
     use crate::error::IoError;
     use crate::pread::ColumnChunkSlice;
     use crate::pread::PreadFile;
@@ -329,20 +329,19 @@ mod imp {
             self.cap = 0;
             if cap <= MAX_POOLED_ALIGNED_BYTES {
                 let retained = ALIGNED_BUF_POOL.try_with(|pool| {
-                    if let Ok(mut p) = pool.try_borrow_mut() {
-                        if p.len() < MAX_POOLED_ALIGNED_BUFS_PER_THREAD {
-                            if let Some(charge) = goose_vector::ContainerMemory::try_retain_buffer(
-                                self.budget.take(),
-                                cap,
-                            ) {
-                                p.push(IdleAlignedBuf {
-                                    ptr,
-                                    cap,
-                                    _charge: charge,
-                                });
-                                return true;
-                            }
-                        }
+                    if let Ok(mut p) = pool.try_borrow_mut()
+                        && p.len() < MAX_POOLED_ALIGNED_BUFS_PER_THREAD
+                        && let Some(charge) = goose_vector::ContainerMemory::try_retain_buffer(
+                            self.budget.take(),
+                            cap,
+                        )
+                    {
+                        p.push(IdleAlignedBuf {
+                            ptr,
+                            cap,
+                            _charge: charge,
+                        });
+                        return true;
                     }
                     false
                 });
@@ -965,11 +964,11 @@ mod imp {
                 }
             }
             for slot_idx in resubmits {
-                if let Err(err) = self.push_read_sqe(slot_idx) {
-                    if let Some(op) = self.slots[slot_idx].op.as_mut() {
-                        op.permit = None;
-                        op.outcome = Some(SlotOutcome::Err(err));
-                    }
+                if let Err(err) = self.push_read_sqe(slot_idx)
+                    && let Some(op) = self.slots[slot_idx].op.as_mut()
+                {
+                    op.permit = None;
+                    op.outcome = Some(SlotOutcome::Err(err));
                 }
             }
         }
@@ -1219,18 +1218,16 @@ mod imp {
                 return Err(err);
             }
 
-            if submitted_any {
-                if let Err(err) = self.submit_ignoring_eintr(0) {
-                    let handle = UringBatchHandle {
-                        batch_id,
-                        file: file.clone(),
-                        file_len,
-                        slot_indices,
-                        deferred,
-                    };
-                    self.discard_batch(handle);
-                    exn::bail!(IoError::transport(format!("io_uring submit: {err}")));
-                }
+            if submitted_any && let Err(err) = self.submit_ignoring_eintr(0) {
+                let handle = UringBatchHandle {
+                    batch_id,
+                    file: file.clone(),
+                    file_len,
+                    slot_indices,
+                    deferred,
+                };
+                self.discard_batch(handle);
+                exn::bail!(IoError::transport(format!("io_uring submit: {err}")));
             }
 
             Ok(UringBatchHandle {
@@ -1391,19 +1388,20 @@ mod imp {
 
         fn cancel_and_drain_slots(&mut self, slot_indices: &[usize], batch_id: BatchId) {
             for &idx in slot_indices {
-                if let Some(op) = self.slots[idx].op.as_mut() {
-                    if op.batch_id == batch_id {
-                        op.cancelled = true;
-                    }
+                if let Some(op) = self.slots[idx].op.as_mut()
+                    && op.batch_id == batch_id
+                {
+                    op.cancelled = true;
                 }
             }
             self.reap_ready_cqes();
             let mut cancel_targets = Vec::new();
             for &idx in slot_indices {
-                if let Some(op) = self.slots[idx].op.as_ref() {
-                    if op.batch_id == batch_id && op.kernel_in_flight {
-                        cancel_targets.push(op.user_data);
-                    }
+                if let Some(op) = self.slots[idx].op.as_ref()
+                    && op.batch_id == batch_id
+                    && op.kernel_in_flight
+                {
+                    cancel_targets.push(op.user_data);
                 }
             }
             for target in cancel_targets {
@@ -1450,12 +1448,12 @@ mod imp {
                         // than risking a use-after-free.
                         self.poisoned = true;
                         for &idx in slot_indices {
-                            if let Some(op) = self.slots[idx].op.take() {
-                                if op.kernel_in_flight {
-                                    self.in_flight = self.in_flight.saturating_sub(1);
-                                    std::mem::forget(op.buf);
-                                    std::mem::forget(op.file);
-                                }
+                            if let Some(op) = self.slots[idx].op.take()
+                                && op.kernel_in_flight
+                            {
+                                self.in_flight = self.in_flight.saturating_sub(1);
+                                std::mem::forget(op.buf);
+                                std::mem::forget(op.file);
                             }
                         }
                         return;
@@ -1669,10 +1667,10 @@ mod imp {
     }
 }
 
-pub(crate) use imp::uring_unavailable;
 pub(crate) use imp::PooledUring;
 pub(crate) use imp::ScanStrategyCache;
 pub(crate) use imp::UringBatchHandle;
+pub(crate) use imp::uring_unavailable;
 
 #[cfg(test)]
 mod tests {
@@ -2217,9 +2215,9 @@ mod tests {
     #[test]
     fn scan_strategy_cache_shares_single_probe_across_drivers_and_clears_on_return() {
         use std::io::Write;
+        use std::sync::Arc;
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
-        use std::sync::Arc;
 
         // Create a sparse >= 8 MiB file so `ScanStrategyCache` admits it as a large file.
         let mut tmp = tempfile::NamedTempFile::new().unwrap();

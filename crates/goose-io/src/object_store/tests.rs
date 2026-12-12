@@ -101,16 +101,18 @@ fn short_stripes_and_footers_return_errors() {
     let store: Arc<dyn ObjectStore> = Arc::new(ShortReadStore { len: 128 });
     let key = "virtual.parquet";
     for stripe_size_bytes in [0, 16] {
-        assert!(io_runtime()
-            .block_on(store.get_ranges_coalesced(
-                key,
-                &[ByteRange::new(0, 64)],
-                CoalesceOptions {
-                    stripe_size_bytes,
-                    ..Default::default()
-                },
-            ))
-            .is_err());
+        assert!(
+            io_runtime()
+                .block_on(store.get_ranges_coalesced(
+                    key,
+                    &[ByteRange::new(0, 64)],
+                    CoalesceOptions {
+                        stripe_size_bytes,
+                        ..Default::default()
+                    },
+                ))
+                .is_err()
+        );
     }
     assert!(load_parquet_metadata_from_store(&store, key).is_err());
     let store: Arc<dyn ObjectStore> = Arc::new(MemObjectStore {
@@ -165,10 +167,11 @@ fn cancelled_request_preserves_live_metrics_across_reset() {
     let metrics = store.metrics().unwrap();
     io_runtime().block_on(async {
         let mut read = store.get_range("virtual.parquet", 0, 32);
-        assert!(read
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending());
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
         assert_eq!(metrics.snapshot().inflight_current, 1);
         assert_eq!(metrics.snapshot().bytes_transferred, 0);
 
@@ -180,20 +183,25 @@ fn cancelled_request_preserves_live_metrics_across_reset() {
 
         let limiter = AsyncTokenBucket::new(1.0);
         let mut transfer = Box::pin(limiter.transfer(60_000_000));
-        assert!(transfer
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending());
+        assert!(
+            transfer
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
         let mut middle = Box::pin(limiter.transfer(60_000_000));
         let mut next = Box::pin(limiter.transfer(1));
-        assert!(middle
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending());
-        assert!(next
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending());
+        assert!(
+            middle
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(
+            next.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
         drop(middle);
         drop(transfer);
         tokio::time::timeout(Duration::from_secs(1), next)
@@ -373,9 +381,11 @@ async fn cancelling_one_scan_drops_its_read_and_releases_the_slot() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Cancelled);
     assert_eq!(slot.available_permits(), 1);
-    assert!(query_read(&budget, deadline, async { Ok(()) })
-        .await
-        .is_err());
+    assert!(
+        query_read(&budget, deadline, async { Ok(()) })
+            .await
+            .is_err()
+    );
     let independent = goose_vector::ScanByteBudget::tracked(None);
     query_read(&independent, deadline, async {
         let _permit = slot.acquire(1).await;

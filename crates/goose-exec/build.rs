@@ -59,10 +59,10 @@ fn read_packed_ref(common_dir: &Path, ref_name: &str) -> Option<String> {
             continue;
         }
         let mut parts = line.split_whitespace();
-        if let (Some(sha), Some(name)) = (parts.next(), parts.next()) {
-            if name == ref_name {
-                return Some(sha.to_string());
-            }
+        if let (Some(sha), Some(name)) = (parts.next(), parts.next())
+            && name == ref_name
+        {
+            return Some(sha.to_string());
         }
     }
     None

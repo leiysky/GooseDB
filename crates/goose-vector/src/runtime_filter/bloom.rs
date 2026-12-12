@@ -14,9 +14,9 @@
 
 //! Probabilistic membership tests and their optional complete list of pruning keys.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use goose_ir::hash::hash_u64;
 

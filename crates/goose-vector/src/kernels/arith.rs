@@ -932,32 +932,30 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                 }
                 // Fused single-pass Decimal128 / constant -> Float64 (avoids intermediate
                 // Float64 cast buffer, Constant expansion, and software i128->f64).
-                if op == BinaryOp::Div {
-                    if let Vector::Flat(FlatVector::Decimal128 { values, scale, .. }) = lhs {
-                        let slice = values.as_slice();
-                        if decimal_magnitude_bound(slice) <= i64::MAX as u128 {
-                            let _phase = goose_ir::timeline::phase("decimal fused div const");
-                            let d = 10f64.powi(i32::from(*scale));
-                            let exact_pow2 = y.is_finite()
+                if op == BinaryOp::Div
+                    && let Vector::Flat(FlatVector::Decimal128 { values, scale, .. }) = lhs
+                {
+                    let slice = values.as_slice();
+                    if decimal_magnitude_bound(slice) <= i64::MAX as u128 {
+                        let _phase = goose_ir::timeline::phase("decimal fused div const");
+                        let d = 10f64.powi(i32::from(*scale));
+                        let exact_pow2 = y.is_finite()
                                 && y != 0.0
                                 && (y.to_bits() & ((1u64 << 52) - 1)) == 0
                                 && (-18..=18).contains(scale)
                                 && y.abs() >= f64::from_bits(0x39B0_0000_0000_0000) // 2^-100
                                 && y.abs() <= f64::from_bits(0x4630_0000_0000_0000); // 2^100
-                            let out = if exact_pow2 {
-                                let denom = d * y;
-                                crate::AlignedBuffer::from_fn(len, |i| {
-                                    (slice[i] as i64) as f64 / denom
-                                })
-                            } else if *scale == 0 {
-                                crate::AlignedBuffer::from_fn(len, |i| (slice[i] as i64) as f64 / y)
-                            } else {
-                                crate::AlignedBuffer::from_fn(len, |i| {
-                                    ((slice[i] as i64) as f64 / d) / y
-                                })
-                            };
-                            return Ok(Vector::Flat(FlatVector::Float64 { values: out, nulls }));
-                        }
+                        let out = if exact_pow2 {
+                            let denom = d * y;
+                            crate::AlignedBuffer::from_fn(len, |i| (slice[i] as i64) as f64 / denom)
+                        } else if *scale == 0 {
+                            crate::AlignedBuffer::from_fn(len, |i| (slice[i] as i64) as f64 / y)
+                        } else {
+                            crate::AlignedBuffer::from_fn(len, |i| {
+                                ((slice[i] as i64) as f64 / d) / y
+                            })
+                        };
+                        return Ok(Vector::Flat(FlatVector::Float64 { values: out, nulls }));
                     }
                 }
                 let left = cast_vector(lhs, &dt)?.to_flat();
@@ -2322,15 +2320,17 @@ mod overflow_tests {
         // Dictionary NULLs that differ from the active rows are not fused.
         let other = Bitmap::from_bools(&(0..n).map(|i| i != 3).collect::<Vec<_>>());
         let mismatched = decimal_dict(&entries, &codes, Some(other));
-        assert!(try_adjusted_decimal_product_selected(
-            &flat_price(None),
-            &mismatched,
-            &lit,
-            (BinaryOp::Sub, true),
-            &inter,
-            &out_dt,
-            None,
-        )
-        .is_none());
+        assert!(
+            try_adjusted_decimal_product_selected(
+                &flat_price(None),
+                &mismatched,
+                &lit,
+                (BinaryOp::Sub, true),
+                &inter,
+                &out_dt,
+                None,
+            )
+            .is_none()
+        );
     }
 }

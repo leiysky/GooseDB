@@ -263,9 +263,11 @@ fn sample_coordinator_commits_durable_and_temp_sinks_and_reports_catalog_kind() 
         assert_eq!(record.location, "sample://market?sf=0.01");
         assert!(record.paths.is_empty());
     }
-    assert!(control
-        .describe_catalog_table("demo_market.other.instruments")
-        .is_err());
+    assert!(
+        control
+            .describe_catalog_table("demo_market.other.instruments")
+            .is_err()
+    );
     let error = control
         .execute_sql("OPTIMIZE TABLE demo_market.instruments", None)
         .unwrap_err();

@@ -17,8 +17,8 @@ use std::sync::Arc;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
-use goose_io::write_parquet_file;
 use goose_io::IcebergTableWriter;
+use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::LogicalPlan;
@@ -90,11 +90,11 @@ fn qualify_reuses_the_projected_window_and_pushes_partition_limit() {
 
 #[test]
 fn scalar_subquery_preserves_direct_aggregate_output_after_adding_correlation_keys() {
+    use goose_ir::Expr;
+    use goose_ir::LogicalPlan;
     use goose_ir::col;
     use goose_ir::count_star;
     use goose_ir::lit;
-    use goose_ir::Expr;
-    use goose_ir::LogicalPlan;
     let ctx = SessionContext::new();
     let input = |name: &str, values: &[i64]| LogicalPlan::Values {
         schema: Schema::new(vec![Field::new(name, DataType::Int64, false)]),
@@ -155,12 +155,13 @@ fn scalar_subquery_preserves_direct_aggregate_output_after_adding_correlation_ke
         exprs: vec![Expr::ScalarSubquery(Box::new(two))],
         schema: Schema::new(vec![Field::new("v", DataType::Int64, true)]),
     };
-    assert!(ctx
-        .execute_logical_plan(invalid)
-        .map(|(batches, _)| batches)
-        .unwrap_err()
-        .message
-        .contains("exactly one"));
+    assert!(
+        ctx.execute_logical_plan(invalid)
+            .map(|(batches, _)| batches)
+            .unwrap_err()
+            .message
+            .contains("exactly one")
+    );
 }
 
 #[test]
@@ -231,7 +232,9 @@ fn grouped_probe_filters_dimension_and_checks_duplicate_keys_before_skipping_fin
         )
         .unwrap();
         ctx.register_parquet(table, vec![dim]).unwrap();
-        let sql = format!("SELECT dk, label, COUNT(fk) FROM fact JOIN {table} ON fk = dk GROUP BY dk, label ORDER BY dk");
+        let sql = format!(
+            "SELECT dk, label, COUNT(fk) FROM fact JOIN {table} ON fk = dk GROUP BY dk, label ORDER BY dk"
+        );
         let (rows, profile) = ctx
             .fixture_query(&sql)
             .unwrap()
@@ -585,12 +588,13 @@ fn unused_ctes_do_not_read_files_and_used_ctes_bind_in_their_declaring_scope() {
             "{sql}"
         );
     }
-    assert!(ctx
-        .fixture_query(&format!(
+    assert!(
+        ctx.fixture_query(&format!(
             "WITH bad AS ({bad}), live AS (SELECT * FROM bad)
                                         SELECT (SELECT COUNT(*) FROM live)"
         ))
-        .is_err());
+        .is_err()
+    );
 }
 
 #[test]
@@ -822,11 +826,13 @@ fn exact_coercion_validation_iterative_drop_and_oracle_case() {
         ),
         vec![vec!["false".to_string()]]
     );
-    assert!(collect_formatted(
-        &ctx,
-        "SELECT f FROM nums WHERE f BETWEEN 9007199254740993 AND 9007199254740995"
-    )
-    .is_empty());
+    assert!(
+        collect_formatted(
+            &ctx,
+            "SELECT f FROM nums WHERE f BETWEEN 9007199254740993 AND 9007199254740995"
+        )
+        .is_empty()
+    );
     assert_eq!(
         collect_formatted(
             &ctx,
@@ -834,11 +840,13 @@ fn exact_coercion_validation_iterative_drop_and_oracle_case() {
         ),
         vec![vec!["false".to_string()]]
     );
-    assert!(collect_formatted(
-        &ctx,
-        "SELECT f FROM nums WHERE f IN (9007199254740994, 9007199254740996)"
-    )
-    .is_empty());
+    assert!(
+        collect_formatted(
+            &ctx,
+            "SELECT f FROM nums WHERE f IN (9007199254740994, 9007199254740996)"
+        )
+        .is_empty()
+    );
     assert_eq!(
         collect_formatted(
             &ctx,
@@ -1134,11 +1142,12 @@ fn column_id_flip_join_agg_subquery_orderby_insert_dataframe() {
     let u = local
         .fixture_query("SELECT * FROM t1 UNION ALL SELECT * FROM t2")
         .unwrap();
-    assert!(u
-        .schema()
-        .field(0)
-        .id
-        .is_some_and(goose_ir::ColumnId::is_bound));
+    assert!(
+        u.schema()
+            .field(0)
+            .id
+            .is_some_and(goose_ir::ColumnId::is_bound)
+    );
     assert_eq!(
         u.collect()
             .unwrap()
@@ -1155,10 +1164,10 @@ fn column_id_eq_union_flatten_join_reorder_cte_window_wire_and_pinned_iceberg() 
     use std::hash::Hash;
     use std::hash::Hasher;
 
-    use goose_exec::distributed::protocol::decode_physical_plan;
-    use goose_exec::distributed::protocol::encode_physical_plan;
     use goose_exec::distributed::protocol::BufReader;
     use goose_exec::distributed::protocol::BufWriter;
+    use goose_exec::distributed::protocol::decode_physical_plan;
+    use goose_exec::distributed::protocol::encode_physical_plan;
     use goose_exec::planner::PhysicalPlan;
     use goose_exec::planner::PhysicalPlanner;
     use goose_io::iceberg::metadata::IcebergTableMetadata;
@@ -1281,9 +1290,11 @@ fn column_id_eq_union_flatten_join_reorder_cte_window_wire_and_pinned_iceberg() 
         walk(p)
     };
     let orig_window_ids = find_window_ids(&phys).expect("expected PhysicalPlan::Window");
-    assert!(orig_window_ids
-        .iter()
-        .all(|id| id.is_some_and(ColumnId::is_bound)));
+    assert!(
+        orig_window_ids
+            .iter()
+            .all(|id| id.is_some_and(ColumnId::is_bound))
+    );
     let mut w = BufWriter::new();
     encode_physical_plan(&mut w, &phys);
     let mut r = BufReader::new(&w.buf);
@@ -1327,9 +1338,10 @@ fn column_id_eq_union_flatten_join_reorder_cte_window_wire_and_pinned_iceberg() 
         let missing = format!("SELECT * FROM {relation} VERSION AS OF {}", i64::MAX);
         assert!(ctx.fixture_query(&missing).is_err());
     }
-    assert!(ctx
-        .fixture_query("INSERT INTO ice_pinned SELECT id FROM small_t")
-        .is_err());
+    assert!(
+        ctx.fixture_query("INSERT INTO ice_pinned SELECT id FROM small_t")
+            .is_err()
+    );
 }
 
 #[test]
@@ -1412,25 +1424,27 @@ fn lifted_cte_topo_and_elided_join_projection_keys() {
 fn required_aggregate_slots_and_unique_join_properties() {
     let ctx = SessionContext::new();
     let query = "SELECT k,n FROM (SELECT k,COUNT(*) n,ARRAY_AGG(v ORDER BY v) unused FROM (VALUES (1,'x'),(1,'z'),(2,'y')) t(k,v) GROUP BY k) s ORDER BY k";
-    assert!(!ctx
-        .fixture_query(query)
-        .unwrap()
-        .optimized_plan()
-        .unwrap()
-        .display_tree()
-        .contains("ARRAY_AGG"));
+    assert!(
+        !ctx.fixture_query(query)
+            .unwrap()
+            .optimized_plan()
+            .unwrap()
+            .display_tree()
+            .contains("ARRAY_AGG")
+    );
     assert_eq!(collect_formatted(&ctx, query), [["1", "2"], ["2", "1"]]);
     let left = "(VALUES(1),(2),(2)) l(j)";
     let right = "(SELECT k,COUNT(*) n FROM (VALUES(1),(1),(NULL)) i(k) GROUP BY k) r";
     let query = format!("SELECT COUNT(*) FROM {left} LEFT JOIN {right} ON l.j=r.k");
     assert_eq!(collect_formatted(&ctx, &query), [["3"]]);
-    assert!(!ctx
-        .fixture_query(&query)
-        .unwrap()
-        .optimized_plan()
-        .unwrap()
-        .display_tree()
-        .contains("Join (Left)"));
+    assert!(
+        !ctx.fixture_query(&query)
+            .unwrap()
+            .optimized_plan()
+            .unwrap()
+            .display_tree()
+            .contains("Join (Left)")
+    );
     let multiplied =
         format!("SELECT COUNT(*) FROM {left} LEFT JOIN (VALUES(1),(1)) r(k) ON l.j=r.k");
     assert_eq!(collect_formatted(&ctx, &multiplied), [["4"]]);
@@ -1603,41 +1617,58 @@ fn every_applied_rewrite_preserves_typed_rows_and_proven_bounds() {
         let plan = ctx.query_logical_plan(sql).unwrap();
         let ordered = plan_is_ordered(&plan);
         let evaluate = |p: &LogicalPlan| {
-            eval_oracle(p, &ctx).map(|mut rows| {
-                if !ordered {
-                    rows.sort();
-                }
-                rows
-            }).map_err(|e| e.code)
+            eval_oracle(p, &ctx)
+                .map(|mut rows| {
+                    if !ordered {
+                        rows.sort();
+                    }
+                    rows
+                })
+                .map_err(|e| e.code)
         };
         let expected = evaluate(&plan);
         let schema = plan.schema();
         let check = |rule: &str, p: &LogicalPlan| {
             let observed = p.schema();
-            let fields = |s: Schema| s.fields.into_iter()
-                .map(|f| (f.name, f.data_type, f.nullable)).collect::<Vec<_>>();
-            assert_eq!(fields(observed), fields(schema.clone()), "{rule} changed schema: {sql}");
+            let fields = |s: Schema| {
+                s.fields
+                    .into_iter()
+                    .map(|f| (f.name, f.data_type, f.nullable))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                fields(observed),
+                fields(schema.clone()),
+                "{rule} changed schema: {sql}"
+            );
             let actual = evaluate(p);
             assert_eq!(actual, expected, "{rule} changed rows or error: {sql}");
             if let Ok(rows) = actual {
                 let facts = LogicalProperties::derive(p);
-                assert!(rows.len() >= facts.min_rows && facts.max_rows.is_none_or(|max| rows.len() <= max),
-                        "{rule} derived invalid cardinality {facts:?}: {sql}");
+                assert!(
+                    rows.len() >= facts.min_rows
+                        && facts.max_rows.is_none_or(|max| rows.len() <= max),
+                    "{rule} derived invalid cardinality {facts:?}: {sql}"
+                );
                 for key in facts.candidate_keys() {
                     let mut seen = HashSet::new();
                     for row in &rows {
-                        assert!(seen.insert(key.iter().map(|&i| &row[i]).collect::<Vec<_>>()),
-                                "{rule} derived a duplicate key {key:?}: {sql}");
+                        assert!(
+                            seen.insert(key.iter().map(|&i| &row[i]).collect::<Vec<_>>()),
+                            "{rule} derived a duplicate key {key:?}: {sql}"
+                        );
                     }
                 }
             }
         };
-        let optimized = ctx.optimizer().optimize_with_observer(plan.clone(), None, |_, rule, changed, p| {
-            if changed {
-                rules_seen.insert(rule);
-                check(rule,p);
-            }
-        });
+        let optimized =
+            ctx.optimizer()
+                .optimize_with_observer(plan.clone(), None, |_, rule, changed, p| {
+                    if changed {
+                        rules_seen.insert(rule);
+                        check(rule, p);
+                    }
+                });
         match optimized {
             Ok(p) => check("final", &p),
             Err(e) => assert_eq!(expected.unwrap_err(), e.code(), "{sql}"),
@@ -1752,13 +1783,15 @@ fn distributed_join_subset_witnesses_reuse_partitions_for_equivalent_sql_orders(
         );
     }
     let sql = "SELECT COUNT(*) FROM f JOIN a ON f.x=a.ax JOIN b ON f.y=b.by JOIN c ON f.x=c.cx";
-    assert!(broadcast
-        .fixture_query(sql)
-        .unwrap()
-        .physical_plan()
-        .unwrap()
-        .display_tree()
-        .contains("Broadcast"));
+    assert!(
+        broadcast
+            .fixture_query(sql)
+            .unwrap()
+            .physical_plan()
+            .unwrap()
+            .display_tree()
+            .contains("Broadcast")
+    );
     assert_eq!(collect_formatted(&broadcast, sql), vec![vec!["404"]]);
 }
 
@@ -1876,12 +1909,13 @@ fn semi_and_anti_preserve_candidate_multiplicity_with_unequal_witnesses() {
         let general = "SELECT c.id FROM candidates c WHERE EXISTS (SELECT 1 FROM witnesses w WHERE c.k=w.k AND (c.x<>w.x OR w.x IS NULL)) ORDER BY c.id";
         let expected = [1, 1, 3, 4, 4, 8, 9, 10].map(|id| vec![id.to_string()]);
         assert_eq!(collect_formatted(&ctx, general), expected);
-        assert!(!ctx
-            .fixture_query(general)
-            .unwrap()
-            .explain_analyze()
-            .unwrap()
-            .contains("candidate extrema"));
+        assert!(
+            !ctx.fixture_query(general)
+                .unwrap()
+                .explain_analyze()
+                .unwrap()
+                .contains("candidate extrema")
+        );
         for (operator, flipped, matching) in [
             ("<>", "<>", vec![3, 4, 8, 9]),
             ("<", ">", vec![4, 9]),
@@ -2236,12 +2270,13 @@ fn range_grouping_joins_cross_file_endpoints_and_declines_null_statistics() {
         collect_formatted(&ctx, sql),
         vec![vec![actual.to_string(), "4".into()]]
     );
-    assert!(!ctx
-        .fixture_query(sql)
-        .unwrap()
-        .explain_analyze()
-        .unwrap()
-        .contains("disjoint key ranges="));
+    assert!(
+        !ctx.fixture_query(sql)
+            .unwrap()
+            .explain_analyze()
+            .unwrap()
+            .contains("disjoint key ranges=")
+    );
 }
 
 #[test]
@@ -2431,12 +2466,14 @@ fn offset_equality_uses_only_certified_domains_for_early_evaluation() {
         format!("{error:?}").to_lowercase().contains("overflow"),
         "{error:?}"
     );
-    assert!(collect_formatted(
-        &ctx,
-        "SELECT a.v FROM (VALUES (9, 1)) a(k,v), extreme b
+    assert!(
+        collect_formatted(
+            &ctx,
+            "SELECT a.v FROM (VALUES (9, 1)) a(k,v), extreme b
          WHERE a.k=b.k AND a.v=b.v+1",
-    )
-    .is_empty());
+        )
+        .is_empty()
+    );
     let ranks = "WITH r AS (SELECT k, RANK() OVER (PARTITION BY k ORDER BY v) AS rn FROM bounded)
         SELECT a.rn FROM r a, r b WHERE a.k=b.k AND a.rn=b.rn+1";
     let plan = ctx.fixture_query(ranks).unwrap().optimized_plan().unwrap();
@@ -2526,7 +2563,7 @@ fn fact_partial_preserves_conditional_sum_and_count_states() {
         write_parquet_file(&path, &schema, &[batch], 128).unwrap();
         ctx.register_parquet(name, vec![path]).unwrap();
     }
-    let sql="SELECT week, SUM(CASE WHEN day=2 THEN v END), SUM(CASE WHEN day=2 THEN v ELSE CAST(0 AS BIGINT) END), COUNT(CASE WHEN day=2 THEN v END), COUNT(CASE WHEN day=2 THEN v ELSE CAST(0 AS BIGINT) END) FROM f JOIN d ON fk=dk GROUP BY week ORDER BY week";
+    let sql = "SELECT week, SUM(CASE WHEN day=2 THEN v END), SUM(CASE WHEN day=2 THEN v ELSE CAST(0 AS BIGINT) END), COUNT(CASE WHEN day=2 THEN v END), COUNT(CASE WHEN day=2 THEN v ELSE CAST(0 AS BIGINT) END) FROM f JOIN d ON fk=dk GROUP BY week ORDER BY week";
     let profile = ctx
         .fixture_query(sql)
         .unwrap()
@@ -2628,7 +2665,9 @@ fn eager_case_subtraction_preserves_overflow_on_matched_and_unmatched_rows() {
         let p = dir.join(format!("{name}.parquet"));
         write_parquet_file(&p, &schema, &[rows], 64).unwrap();
         ctx.register_parquet(name, vec![p]).unwrap();
-        let sql=format!("SELECT label,SUM(CASE WHEN a-b>1 THEN 1 ELSE 0 END) FROM {name} JOIN d ON fk=dk GROUP BY label");
+        let sql = format!(
+            "SELECT label,SUM(CASE WHEN a-b>1 THEN 1 ELSE 0 END) FROM {name} JOIN d ON fk=dk GROUP BY label"
+        );
         let df = ctx.fixture_query(&sql).unwrap();
         if name == "matched" {
             assert!(df.collect().is_err());
@@ -2765,7 +2804,9 @@ fn group_dictionary_decodes_labels_and_keeps_text_used_by_an_aggregate() {
         .collect();
     assert_eq!(actual, first_four);
     for (extra, should_encode) in [("", true), (", min(label)", false)] {
-        let sql = format!("SELECT label, bucket, SUM(units*price){extra} FROM f JOIN d ON fk=dk GROUP BY label, bucket");
+        let sql = format!(
+            "SELECT label, bucket, SUM(units*price){extra} FROM f JOIN d ON fk=dk GROUP BY label, bucket"
+        );
         let (batches, profile) = ctx
             .fixture_query(&sql)
             .unwrap()
@@ -2935,9 +2976,10 @@ fn multi_column_build_dictionaries_preserve_groups_and_spill() {
                 let ScalarValue::Int64(sum) = r[5] else {
                     panic!("expected sum")
                 };
-                assert!(got
-                    .insert((text(&r[0]), text(&r[1]), text(&r[2]), yr, moy), sum)
-                    .is_none());
+                assert!(
+                    got.insert((text(&r[0]), text(&r[1]), text(&r[2]), yr, moy), sum)
+                        .is_none()
+                );
             }
         }
         got

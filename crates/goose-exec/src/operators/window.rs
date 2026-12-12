@@ -39,9 +39,9 @@ use super::ordering::concat_batches;
 use crate::config::ExecutionConfig;
 use crate::error::ExecError;
 use crate::expr_eval::eval_expr;
-use crate::memory_pool::estimate_batches_bytes;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::memory_pool::estimate_batches_bytes;
 use crate::operators::filter::FilterOp;
 use crate::operators::hash_agg::AggSlot;
 use crate::operators::hash_agg::AggSpec;
@@ -932,22 +932,22 @@ fn order_partition(
     let total_order = |a: &u32, b: &u32| compare(*a as usize, *b as usize).then_with(|| a.cmp(b));
     // The Kth row bounds RANK as well as ROW_NUMBER. RANK retains every peer
     // of that boundary. DENSE_RANK instead stops after K distinct keys.
-    if let Some(k) = limit.filter(|k| *k > 0 && *k < rows.len()) {
-        if matches!(bound_func, Some(WindowFunc::Rank | WindowFunc::RowNumber)) {
-            let (_, boundary, _) = rows.select_nth_unstable_by(k - 1, total_order);
-            let boundary = *boundary as usize;
-            if bound_func == Some(WindowFunc::RowNumber) {
-                len = k;
-            } else {
-                let mut kept = 0;
-                for pos in 0..rows.len() {
-                    if compare(rows[pos] as usize, boundary).is_le() {
-                        rows.swap(kept, pos);
-                        kept += 1;
-                    }
+    if let Some(k) = limit.filter(|k| *k > 0 && *k < rows.len())
+        && matches!(bound_func, Some(WindowFunc::Rank | WindowFunc::RowNumber))
+    {
+        let (_, boundary, _) = rows.select_nth_unstable_by(k - 1, total_order);
+        let boundary = *boundary as usize;
+        if bound_func == Some(WindowFunc::RowNumber) {
+            len = k;
+        } else {
+            let mut kept = 0;
+            for pos in 0..rows.len() {
+                if compare(rows[pos] as usize, boundary).is_le() {
+                    rows.swap(kept, pos);
+                    kept += 1;
                 }
-                len = kept;
             }
+            len = kept;
         }
     }
     let rows = &mut rows[..len];
@@ -996,10 +996,10 @@ fn endpoint(bound: Bound, row: usize, peer: usize, len: usize, end: bool, range:
 mod prefilter_tests {
     use std::collections::BTreeMap;
 
-    use goose_ir::col;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::SortExpr;
+    use goose_ir::col;
 
     use super::*;
 

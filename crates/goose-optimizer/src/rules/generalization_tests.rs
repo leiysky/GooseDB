@@ -15,12 +15,12 @@
 use goose_ir::*;
 
 use super::*;
+use crate::OptimizerRule;
 use crate::test_utils::count_nodes;
 use crate::test_utils::filter;
 use crate::test_utils::join;
 use crate::test_utils::project;
 use crate::test_utils::scan;
-use crate::OptimizerRule;
 
 fn scalar(p: LogicalPlan, name: &str) -> LogicalPlan {
     let agg = count_star();
@@ -648,7 +648,7 @@ fn inner_below_left_preserves_fields_and_rebinds_only_preserved_columns() {
     };
     assert_eq!(*filter, Some(col("a.v").gt(col("b.k"))));
     assert!(
-        matches!(left.as_ref(),LogicalPlan::Join{join_type:JoinType::Inner,ref on,..} if on == &[(col("a.k"),col("c.k"))])
+        matches!(left.as_ref(),LogicalPlan::Join{join_type:JoinType::Inner,on,..} if on == &[(col("a.k"),col("c.k"))])
     );
     // Strengthening may independently make a null-rejecting join inner. Neither
     // the B-dependent key nor residual can be pushed through the outer join.

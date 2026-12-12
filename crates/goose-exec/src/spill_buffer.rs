@@ -18,9 +18,9 @@ use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::Arc;
 
-use goose_ir::hash::TableSet;
 use goose_ir::ErrorCode;
 use goose_ir::Schema;
+use goose_ir::hash::TableSet;
 use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
@@ -40,7 +40,7 @@ struct BufferedBatch {
     reservation: Option<MemoryReservation>,
 }
 
-pub(crate) type CheckCancelled<'a> = &'a dyn Fn() -> exn::Result<(), ExecError>;
+pub(crate) use crate::spill_arbiter::CheckCancelled;
 type PullBatch =
     Box<dyn FnMut(CheckCancelled<'_>) -> exn::Result<Option<RowVector>, ExecError> + Send>;
 type SharedPullBatch =

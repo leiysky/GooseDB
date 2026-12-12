@@ -29,11 +29,11 @@ mod scope;
 #[cfg(test)]
 mod test_support;
 
-pub use catalog::parse_context_sql;
 pub use catalog::ContextOptions;
 pub use catalog::ContextStatement;
 pub use catalog::ContextTarget;
 pub use catalog::OptimizeKind;
+pub use catalog::parse_context_sql;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
@@ -354,10 +354,12 @@ impl<'a> SqlBinder<'a> {
                     Statement::Create(c)
                         if matches!(c.source, crate::syntax::ddl::CreateSource::Columns(_)) =>
                     {
-                        exn::bail!(SqlError::invalid_sql(
-                            "EXPLAIN is not supported for empty CREATE TABLE statements"
+                        exn::bail!(
+                            SqlError::invalid_sql(
+                                "EXPLAIN is not supported for empty CREATE TABLE statements"
+                            )
+                            .with_span(keyword)
                         )
-                        .with_span(keyword))
                     }
                     _ => {}
                 }

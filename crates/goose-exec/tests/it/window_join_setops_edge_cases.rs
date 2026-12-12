@@ -25,9 +25,6 @@ use std::sync::Arc;
 use goose_exec::*;
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
-use goose_ir::binary;
-use goose_ir::col_typed;
-use goose_ir::lit;
 use goose_ir::AsofJoinType;
 use goose_ir::AsofMatchOp;
 use goose_ir::BinaryOp;
@@ -47,11 +44,14 @@ use goose_ir::WindowFrame;
 use goose_ir::WindowFrameBound as Bound;
 use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
+use goose_ir::binary;
+use goose_ir::col_typed;
+use goose_ir::lit;
 use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
 
-use crate::common::make_batch;
 use crate::common::TestDir;
+use crate::common::make_batch;
 
 type Catalog = HashMap<String, Arc<dyn TableSource>>;
 type Row = Vec<ScalarValue>;
@@ -112,7 +112,7 @@ fn execute(logical: &LogicalPlan, catalog: &Catalog, mode: Mode) -> Outcome {
             return Outcome {
                 rows: Err((e.code, e.message.clone())),
                 spilled: 0,
-            }
+            };
         }
     };
     let collect = |batches: Vec<RowVector>| -> Vec<Row> {
@@ -2031,11 +2031,7 @@ fn asof_reference(left: &[Row], right: &[Row], op: AsofMatchOp, kind: AsofJoinTy
             })
             .max_by(|a, b| {
                 let ord = sql_cmp(as_float(&a[1]).unwrap(), as_float(&b[1]).unwrap());
-                if backward {
-                    ord
-                } else {
-                    ord.reverse()
-                }
+                if backward { ord } else { ord.reverse() }
             });
         match (best, kind) {
             (Some(r), _) => out.push(l.iter().chain(r).cloned().collect()),

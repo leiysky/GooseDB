@@ -20,8 +20,8 @@ use std::path::PathBuf;
 use clap::Args;
 use clap::Subcommand;
 use clap::ValueEnum;
-use goose_io::workspace::document::Document;
 use goose_io::workspace::WorkspacePosture;
+use goose_io::workspace::document::Document;
 use serde_json::json;
 
 #[derive(Debug, Subcommand)]
@@ -118,11 +118,11 @@ pub fn run(args: &Tools) -> i32 {
     let output = match args {
         Tools::Fmt { check: true, .. } => return i32::from(input != inspection.formatted),
         Tools::Fmt { write: true, .. } => {
-            if input != inspection.formatted {
-                if let Err(err) = rewrite(file, &inspection.formatted) {
-                    eprintln!("{}: {err}", file.display());
-                    return 2;
-                }
+            if input != inspection.formatted
+                && let Err(err) = rewrite(file, &inspection.formatted)
+            {
+                eprintln!("{}: {err}", file.display());
+                return 2;
             }
             return 0;
         }

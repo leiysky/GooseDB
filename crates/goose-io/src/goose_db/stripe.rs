@@ -16,11 +16,11 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::io::Seek;
 use std::io::Write;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::sync::Arc;
 
 use exn::Result;
 use goose_ir::DataType;
@@ -35,15 +35,15 @@ use super::catalog::MergedColumnSummary;
 use super::catalog::OwnedTableEntry;
 use super::catalog_generated::goose::format as fb;
 use super::codec::CodecChoice;
+use super::encoding::EncodingChoice;
 use super::encoding::fixed_bytes;
 use super::encoding::lane_payload;
-use super::encoding::EncodingChoice;
 use super::io_error;
-use super::paged::write_paged_column;
 use super::paged::PagedColumnMeta;
+use super::paged::write_paged_column;
 use super::schema::TableHll;
-use crate::adaptive_encoder::EncoderProfile;
 use crate::IoError;
+use crate::adaptive_encoder::EncoderProfile;
 
 pub(super) const READ_BATCH_ROWS: usize = 65_536;
 pub(super) const MAX_STRIPE_ROWS: usize = 1_048_576;
@@ -315,19 +315,25 @@ pub(super) fn write_stripe_with_threads(
             for _ in 0..threads.min(num_cols) {
                 let tx = tx.clone();
                 let (next, failed) = (&next, &failed);
-                scope.spawn(move || loop {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    if idx >= num_cols || failed.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let mut buf = Cursor::new(Vec::new());
-                    let res =
-                        encode_column(&mut buf, &schema.fields[idx], &batch.columns[idx], options);
-                    if res.is_err() {
-                        failed.store(true, Ordering::Relaxed);
-                    }
-                    if tx.send((idx, res.map(|r| (buf.into_inner(), r)))).is_err() {
-                        break;
+                scope.spawn(move || {
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= num_cols || failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let mut buf = Cursor::new(Vec::new());
+                        let res = encode_column(
+                            &mut buf,
+                            &schema.fields[idx],
+                            &batch.columns[idx],
+                            options,
+                        );
+                        if res.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                        if tx.send((idx, res.map(|r| (buf.into_inner(), r)))).is_err() {
+                            break;
+                        }
                     }
                 });
             }
@@ -726,9 +732,9 @@ impl StripeWriter {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
-    use std::sync::Barrier;
 
     use super::EncodeThreads;
 

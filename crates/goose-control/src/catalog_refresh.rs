@@ -18,11 +18,11 @@ use std::sync::Arc;
 
 use goose_io::discover_parquet_files;
 
-use crate::catalog::Registration;
-use crate::catalog::TableRecord;
 use crate::ControlCatalog;
 use crate::ControlError;
 use crate::ControlPlane;
+use crate::catalog::Registration;
+use crate::catalog::TableRecord;
 
 impl ControlPlane {
     pub(super) fn refresh_query_sources(&self, sql: &str) -> exn::Result<(), ControlError> {
@@ -337,17 +337,17 @@ impl ControlCatalog {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
-    use std::sync::Arc;
 
     use bytes::Bytes;
     use goose_io::BoxFuture;
     use goose_io::IoError;
     use goose_io::ObjectStore;
 
-    use super::location_stamps;
     use super::STAMP_PROBE_CONCURRENCY;
+    use super::location_stamps;
 
     /// Versions `s3://fixture/part-<n>` as length `n` and version `10 * n`, leaving part 13
     /// unversioned. Each probe yields once so concurrent probes overlap.

@@ -15,12 +15,12 @@
 //! Reduce SUM(x ± constant) from a single batch sum and non-NULL count.
 //! The declared source range must prove that every row operation fits in i64.
 
-use goose_ir::hash::TableMap;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
+use goose_ir::hash::TableMap;
+use goose_vector::concrete::Int8Type;
 use goose_vector::concrete::Int16Type;
 use goose_vector::concrete::Int32Type;
-use goose_vector::concrete::Int8Type;
 
 use super::*;
 

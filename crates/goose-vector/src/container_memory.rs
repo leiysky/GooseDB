@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
@@ -113,10 +113,13 @@ impl ContainerMemory {
                 .active
                 .try_update(Ordering::AcqRel, Ordering::Acquire, reserve)
         {
-            exn::bail!(VectorError::new(ErrorCode::MemoryLimitExceeded, format!(
-                "{owner} requested {bytes} bytes with {used} bytes charged to the shared container memory budget of {} bytes",
-                limit
-            )));
+            exn::bail!(VectorError::new(
+                ErrorCode::MemoryLimitExceeded,
+                format!(
+                    "{owner} requested {bytes} bytes with {used} bytes charged to the shared container memory budget of {} bytes",
+                    limit
+                )
+            ));
         }
         Ok(())
     }
@@ -162,9 +165,11 @@ mod tests {
         budget
             .try_reserve_spill_workspace(headroom, "codec")
             .unwrap();
-        assert!(budget
-            .try_reserve_spill_workspace(1, "another writer")
-            .is_err());
+        assert!(
+            budget
+                .try_reserve_spill_workspace(1, "another writer")
+                .is_err()
+        );
         budget.release(headroom);
         budget.release(budget.limit() - headroom);
         budget
@@ -194,10 +199,12 @@ mod tests {
                     budget.try_reserve(64, "first database").unwrap();
                     barrier.wait();
                     let _right = right.enter();
-                    assert!(ContainerMemory::current()
-                        .unwrap()
-                        .try_reserve(1, "sibling database")
-                        .is_err());
+                    assert!(
+                        ContainerMemory::current()
+                            .unwrap()
+                            .try_reserve(1, "sibling database")
+                            .is_err()
+                    );
                     budget.release(64);
                 });
             }

@@ -24,12 +24,6 @@ use goose_exec::*;
 use goose_io::DiskSpillRuntime;
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
-use goose_ir::col;
-use goose_ir::count_star;
-use goose_ir::stats::Estimate;
-use goose_ir::stats::Provenance;
-use goose_ir::stats::TableStatistics;
-use goose_ir::sum;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::JoinType;
@@ -41,12 +35,18 @@ use goose_ir::StatisticsProvider;
 use goose_ir::TableScanSpec;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
+use goose_ir::col;
+use goose_ir::count_star;
+use goose_ir::stats::Estimate;
+use goose_ir::stats::Provenance;
+use goose_ir::stats::TableStatistics;
+use goose_ir::sum;
 use goose_optimizer::Optimizer;
 use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
 
-use crate::common::make_batch;
 use crate::common::TestDir;
+use crate::common::make_batch;
 
 const BATCH_ROWS: usize = 2048;
 

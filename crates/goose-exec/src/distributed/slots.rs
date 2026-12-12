@@ -14,9 +14,9 @@
 
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 use fastant::Instant;
@@ -28,6 +28,7 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 use crate::error::ExecError;
+use crate::pool::DriverUsage;
 
 /// Stage admission is bounded by the handler pool and the worker's execution memory budget.
 pub fn worker_capacity(drivers: usize, stage_memory_bytes: Option<usize>) -> usize {
@@ -84,14 +85,6 @@ pub struct SlotEvent {
     pub action: SlotAction,
     pub occupied: usize,
     pub pending: usize,
-}
-
-#[derive(Clone, Debug)]
-pub struct DriverUsage {
-    pub tenant: String,
-    pub weight: u32,
-    pub service_ns: u64,
-    pub runnable: usize,
 }
 
 #[derive(Clone, Debug)]

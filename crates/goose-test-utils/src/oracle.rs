@@ -141,12 +141,11 @@ pub fn eval_oracle(
                     if fields.len() > arrays.len() {
                         expanded.push(ScalarValue::Int64((index + 1) as i64));
                     }
-                    if let Some(on) = outer_on {
-                        if eval_expr(Some(ctx), on, &output_schema, &expanded)?
+                    if let Some(on) = outer_on
+                        && eval_expr(Some(ctx), on, &output_schema, &expanded)?
                             != ScalarValue::Boolean(true)
-                        {
-                            continue;
-                        }
+                    {
+                        continue;
                     }
                     out.push(expanded);
                 }
@@ -404,7 +403,7 @@ pub fn eval_oracle(
                                 return Err(TestUtilError::invalid_sql(
                                     "Scalar subquery returned more than one row",
                                 )
-                                .into())
+                                .into());
                             }
                         },
                         JoinType::LeftMarkIn if matches.is_empty() && unknown => {
@@ -502,7 +501,7 @@ pub fn eval_oracle(
                     r_rows
                         .iter()
                         .zip(&r_matched)
-                        .filter(|(_, &matched)| matched)
+                        .filter(|&(_, &matched)| matched)
                         .map(|(rr, _)| rr.clone()),
                 );
             }
@@ -618,11 +617,7 @@ fn compare_order_keys(ka: &[ScalarValue], kb: &[ScalarValue], exprs: &[SortExpr]
                 let base = ka[i]
                     .sql_partial_cmp(&kb[i])
                     .unwrap_or_else(|| ka[i].cmp(&kb[i]));
-                if se.asc {
-                    base
-                } else {
-                    base.reverse()
-                }
+                if se.asc { base } else { base.reverse() }
             }
         };
         if ord != Ordering::Equal {
@@ -804,10 +799,10 @@ fn eval_oracle_agg(
     let mut selected = 0_i64;
     let mut input = Vec::new();
     for r in rows {
-        if let Some(predicate) = filter {
-            if eval_expr(Some(ctx), predicate, schema, r)? != ScalarValue::Boolean(true) {
-                continue;
-            }
+        if let Some(predicate) = filter
+            && eval_expr(Some(ctx), predicate, schema, r)? != ScalarValue::Boolean(true)
+        {
+            continue;
         }
         let keys = order_by
             .iter()
@@ -1178,11 +1173,11 @@ fn bind_oracle_outer(
     row: &[ScalarValue],
     depth: usize,
 ) -> exn::Result<LogicalPlan, TestUtilError> {
+    use goose_ir::IrError;
+    use goose_ir::Transformed;
     use goose_ir::transform_expr_up;
     use goose_ir::transform_plan_exprs;
     use goose_ir::transform_plan_up;
-    use goose_ir::IrError;
-    use goose_ir::Transformed;
     Ok(transform_plan_up(plan.clone(), &mut |p| {
         transform_plan_exprs(p, &mut |e| {
             transform_expr_up(e, &mut |mut node| {
@@ -1305,11 +1300,7 @@ fn scalar_integer_binary(
             if op == IntDiv && signed && a == -(1i128 << (bits - 1)) && b == -1 {
                 exn::bail!(overflow());
             }
-            if op == IntDiv {
-                a / b
-            } else {
-                a % b
-            }
+            if op == IntDiv { a / b } else { a % b }
         }
         BitAnd => a & b,
         BitOr => a | b,

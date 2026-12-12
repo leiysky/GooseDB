@@ -93,7 +93,7 @@ impl Column {
             _ => {
                 return Err(exn::Exn::new(ExecError::type_mismatch(
                     "Window result type mismatch",
-                )))
+                )));
             }
         };
         self.present(valid);
@@ -577,13 +577,14 @@ mod tests {
             ScalarValue::Decimal128(1100, 5, 2)
         );
         // Narrower precision (3, 2) maxes at 999 -> must report overflow.
-        assert!(acc
-            .finalize_scalar(
+        assert!(
+            acc.finalize_scalar(
                 WindowFunc::Sum,
                 &DataType::Decimal(5, 2),
                 &DataType::Decimal(3, 2),
             )
-            .is_err());
+            .is_err()
+        );
 
         let mut f = SlidingNumericAcc::default();
         f.add_scalar(WindowFunc::Sum, ScalarValue::Float64(1e16), 1);

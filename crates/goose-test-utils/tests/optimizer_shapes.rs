@@ -28,13 +28,13 @@ use std::sync::Arc;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::PhysicalPlanner;
-use goose_ir::stats::cardinality::estimate_cardinality;
 use goose_ir::BinaryOp;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::GlobalContext;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
+use goose_ir::stats::cardinality::estimate_cardinality;
 use goose_optimizer::Optimizer;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::concat_batches_to_rows;
@@ -128,7 +128,7 @@ impl Mismatch {
                         expected: expected.as_ref().err().copied(),
                         actual: actual.as_ref().err().copied(),
                     },
-                })
+                });
             }
         };
         if expected == actual {
@@ -305,7 +305,14 @@ impl Input {
             if estimate > baseline {
                 violations += 1;
                 if violations == 1 {
-                    eprintln!("CERT {} seed {} at {label}: {baseline} -> {estimate}\n{}\n{unrestricted}\n{restricted}\n{}\n{}", self.direction, self.seed, self.setup, before.display_tree(), after.display_tree());
+                    eprintln!(
+                        "CERT {} seed {} at {label}: {baseline} -> {estimate}\n{}\n{unrestricted}\n{restricted}\n{}\n{}",
+                        self.direction,
+                        self.seed,
+                        self.setup,
+                        before.display_tree(),
+                        after.display_tree()
+                    );
                 }
             }
         };
@@ -476,7 +483,8 @@ fn run(direction: &'static str, start: u64, count: u64, workers: usize, threshol
         let changes = combined.rewrites.get(name).copied().unwrap_or_default();
         eprintln!(
             "{direction} workers={workers} broadcast={threshold} {name} {}/{count} hits={hit_percent:.2}% rewrites_per_seed={:.3}",
-            totals.get(name).unwrap_or(&0), changes as f64 / count as f64
+            totals.get(name).unwrap_or(&0),
+            changes as f64 / count as f64
         );
     }
     assert_eq!(
@@ -485,8 +493,10 @@ fn run(direction: &'static str, start: u64, count: u64, workers: usize, threshol
     );
     for &(name, percent) in generator::thresholds(direction) {
         let hits = totals.get(name).copied().unwrap_or_default();
-        assert!(u128::from(hits)*100>=u128::from(count)*u128::from(percent),
-            "{direction} start={start} workers={workers} threshold={threshold}: {name} changed {hits}/{count}, minimum {percent}%");
+        assert!(
+            u128::from(hits) * 100 >= u128::from(count) * u128::from(percent),
+            "{direction} start={start} workers={workers} threshold={threshold}: {name} changed {hits}/{count}, minimum {percent}%"
+        );
     }
 }
 

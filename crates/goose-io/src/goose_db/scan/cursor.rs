@@ -20,8 +20,8 @@
 //! without ever blocking an executor worker thread on `run_io`.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use exn::Result;
@@ -46,23 +46,30 @@ use goose_vector::ScanByteBudget;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use super::coalesce::CoalescePolicy;
-use super::coalesce::CoalescedReadPlan;
-use super::packed_exec::page_always_true_in_index;
-use super::packed_exec::try_eval_page_predicates_packed;
-use super::packed_exec::try_update_packed_agg_on_page;
-use super::packed_exec::PackedColPage;
-use super::prefetch::check_coalesce_whole_col;
-use super::prefetch::slice_coalesced_paged_col;
-use super::prefetch::verified_page_dict_mask;
-use super::prefetch::wanted_page_dict_mask;
-use super::prefetch::PAGE_DICT_MASK_SLOT;
 use super::GooseFilterStage;
 use super::GooseMorsel;
 use super::GooseMorselLease;
 use super::GoosePushedAggPlan;
 use super::SharedColMeta;
+use super::coalesce::CoalescePolicy;
+use super::coalesce::CoalescedReadPlan;
+use super::packed_exec::PackedColPage;
+use super::packed_exec::page_always_true_in_index;
+use super::packed_exec::try_eval_page_predicates_packed;
+use super::packed_exec::try_update_packed_agg_on_page;
+use super::prefetch::PAGE_DICT_MASK_SLOT;
+use super::prefetch::check_coalesce_whole_col;
+use super::prefetch::slice_coalesced_paged_col;
+use super::prefetch::verified_page_dict_mask;
+use super::prefetch::wanted_page_dict_mask;
+use crate::IoError;
 use crate::goose_db::fsst::FsstTable;
+use crate::goose_db::paged::PageCodec;
+use crate::goose_db::paged::PageDecodeScratch;
+use crate::goose_db::paged::PageEncoding;
+use crate::goose_db::paged::PageIndex;
+use crate::goose_db::paged::V2PageDecompressor;
+use crate::goose_db::paged::V2StripeDecomp;
 use crate::goose_db::paged::decode_dict_vector;
 use crate::goose_db::paged::decode_sub_block_raw;
 use crate::goose_db::paged::decode_v2_page;
@@ -72,12 +79,6 @@ use crate::goose_db::paged::decode_v2_sub_blocks;
 use crate::goose_db::paged::eval_v2_page_predicates;
 use crate::goose_db::paged::page_pruned_by_predicates;
 use crate::goose_db::paged::precompute_dict_pred_mask;
-use crate::goose_db::paged::PageCodec;
-use crate::goose_db::paged::PageDecodeScratch;
-use crate::goose_db::paged::PageEncoding;
-use crate::goose_db::paged::PageIndex;
-use crate::goose_db::paged::V2PageDecompressor;
-use crate::goose_db::paged::V2StripeDecomp;
 use crate::goose_db::root::LocationReader;
 use crate::goose_db::skip_index::pages_with_selected_codes;
 use crate::goose_db::skip_index::predicates_reject_nulls;
@@ -92,7 +93,6 @@ use crate::pread::ColumnChunkSlice;
 use crate::table_source::AdaptiveFilterFeedback;
 use crate::uring::ColumnRangeReq;
 use crate::uring::PooledUring;
-use crate::IoError;
 
 const WIDE_DECIMAL_RADIX: i128 = 10_000_000_000_000_000_000;
 
@@ -846,32 +846,30 @@ impl GooseMorselCursor {
             let p = &self.columns[i].paged;
             let is_layout_only =
                 !self.output_needed_set[i] && !self.stages.iter().any(|st| st.local_col == i);
-            if !is_layout_only {
-                if let Some(pre_slice) = self.get_prefetched_slice(i).cloned() {
-                    let (data, idx, dict, fsst, zdict) =
-                        slice_coalesced_paged_col(p, pre_slice.data())?;
-                    self.morsel
-                        .source_ctx
-                        .scan_metrics
-                        .bytes_read
-                        .fetch_add(pre_slice.data().len() as u64, Ordering::Relaxed);
-                    let (shared_data, local_data) = if has_shared {
-                        (Some(data), None)
-                    } else {
-                        (None, Some(data))
-                    };
-                    self.install_decoded_col_meta(
-                        i,
-                        idx,
-                        dict,
-                        fsst,
-                        zdict.map(|b| Bytes::copy_from_slice(&b)),
-                        None,
-                        shared_data,
-                        local_data,
-                    )?;
-                    continue;
-                }
+            if !is_layout_only && let Some(pre_slice) = self.get_prefetched_slice(i).cloned() {
+                let (data, idx, dict, fsst, zdict) =
+                    slice_coalesced_paged_col(p, pre_slice.data())?;
+                self.morsel
+                    .source_ctx
+                    .scan_metrics
+                    .bytes_read
+                    .fetch_add(pre_slice.data().len() as u64, Ordering::Relaxed);
+                let (shared_data, local_data) = if has_shared {
+                    (Some(data), None)
+                } else {
+                    (None, Some(data))
+                };
+                self.install_decoded_col_meta(
+                    i,
+                    idx,
+                    dict,
+                    fsst,
+                    zdict.map(|b| Bytes::copy_from_slice(&b)),
+                    None,
+                    shared_data,
+                    local_data,
+                )?;
+                continue;
             }
             let can_whole = allow_whole_coalesce
                 && !is_layout_only
@@ -1176,16 +1174,16 @@ impl GooseMorselCursor {
         let meta = self.col_metas[col_idx]
             .as_mut()
             .ok_or_else(|| IoError::internal("Missing Goose column page metadata"))?;
-        if decode_field.data_type == DataType::Int64 && meta.narrow_dict.is_none() {
-            if let Some(Vector::Flat(FlatVector::Decimal128 { values, nulls, .. })) =
+        if decode_field.data_type == DataType::Int64
+            && meta.narrow_dict.is_none()
+            && let Some(Vector::Flat(FlatVector::Decimal128 { values, nulls, .. })) =
                 meta.shared.dict.as_deref()
-            {
-                let i64s: Vec<i64> = values.as_slice().iter().map(|&v| v as i64).collect();
-                meta.narrow_dict = Some(Arc::new(Vector::Flat(FlatVector::Int64 {
-                    values: AlignedBuffer::from_slice(&i64s),
-                    nulls: nulls.clone(),
-                })));
-            }
+        {
+            let i64s: Vec<i64> = values.as_slice().iter().map(|&v| v as i64).collect();
+            meta.narrow_dict = Some(Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&i64s),
+                nulls: nulls.clone(),
+            })));
         }
         let payload_dict: Option<&Arc<Vector>> =
             if decode_field.data_type == DataType::Int64 && meta.narrow_dict.is_some() {
@@ -1752,19 +1750,18 @@ fn update_page_pushed_agg(
                     values,
                     nulls: None,
                 }) = vec.as_ref()
+                    && matches!(spec.op, ScanAggOp::SumCol { .. })
                 {
-                    if matches!(spec.op, ScanAggOp::SumCol { .. }) {
-                        let slice = values.as_slice();
-                        let s: i128 = slice.iter().map(|&x| i128::from(x)).sum();
-                        *count += slice.len() as u64;
-                        *acc = Some(match *acc {
-                            Some(cur) => cur
-                                .checked_add(s)
-                                .ok_or_else(|| IoError::overflow("SUM accumulator overflow"))?,
-                            None => s,
-                        });
-                        return Ok(());
-                    }
+                    let slice = values.as_slice();
+                    let s: i128 = slice.iter().map(|&x| i128::from(x)).sum();
+                    *count += slice.len() as u64;
+                    *acc = Some(match *acc {
+                        Some(cur) => cur
+                            .checked_add(s)
+                            .ok_or_else(|| IoError::overflow("SUM accumulator overflow"))?,
+                        None => s,
+                    });
+                    return Ok(());
                 }
                 for r in 0..vec.len() {
                     if let Some(v) = extract_vec_i128(vec, r) {
@@ -1779,10 +1776,10 @@ fn update_page_pushed_agg(
                 }
             } else if let Some(s) = sel {
                 for r in 0..p_rows {
-                    if s.is_selected(r) {
-                        if let Some(v) = extract_vec_i128(vec, r) {
-                            fold_one(v)?;
-                        }
+                    if s.is_selected(r)
+                        && let Some(v) = extract_vec_i128(vec, r)
+                    {
+                        fold_one(v)?;
                     }
                 }
             } else {
@@ -1819,8 +1816,8 @@ fn update_page_pushed_agg(
 
             // Fast non-null 64-bit slice path when both operands are dense Int64 buffers
             // (e.g. TPC-H Q06 sparse surviving rows of `l_extendedprice * l_discount`).
-            if l_dense == r_dense {
-                if let (
+            if l_dense == r_dense
+                && let (
                     Vector::Flat(FlatVector::Int64 {
                         values: l_vals,
                         nulls: None,
@@ -1830,38 +1827,37 @@ fn update_page_pushed_agg(
                         nulls: None,
                     }),
                 ) = (lv.as_ref(), rv.as_ref())
-                {
-                    if l_dense {
-                        let ls = l_vals.as_slice();
-                        let rs = r_vals.as_slice();
-                        let mut page_sum = 0i128;
-                        for (&a, &b) in ls.iter().zip(rs.iter()) {
-                            page_sum += i128::from(a) * apply_adj(i128::from(b));
-                        }
-                        *count += ls.len() as u64;
-                        *acc = Some(match *acc {
-                            Some(cur) => cur
-                                .checked_add(page_sum)
-                                .ok_or_else(|| IoError::overflow("Decimal SUM overflow"))?,
-                            None => page_sum,
-                        });
-                        return Ok(());
-                    } else if sel.is_none() {
-                        let ls = &l_vals.as_slice()[..p_rows];
-                        let rs = &r_vals.as_slice()[..p_rows];
-                        let mut page_sum = 0i128;
-                        for (&a, &b) in ls.iter().zip(rs.iter()) {
-                            page_sum += i128::from(a) * apply_adj(i128::from(b));
-                        }
-                        *count += p_rows as u64;
-                        *acc = Some(match *acc {
-                            Some(cur) => cur
-                                .checked_add(page_sum)
-                                .ok_or_else(|| IoError::overflow("Decimal SUM overflow"))?,
-                            None => page_sum,
-                        });
-                        return Ok(());
+            {
+                if l_dense {
+                    let ls = l_vals.as_slice();
+                    let rs = r_vals.as_slice();
+                    let mut page_sum = 0i128;
+                    for (&a, &b) in ls.iter().zip(rs.iter()) {
+                        page_sum += i128::from(a) * apply_adj(i128::from(b));
                     }
+                    *count += ls.len() as u64;
+                    *acc = Some(match *acc {
+                        Some(cur) => cur
+                            .checked_add(page_sum)
+                            .ok_or_else(|| IoError::overflow("Decimal SUM overflow"))?,
+                        None => page_sum,
+                    });
+                    return Ok(());
+                } else if sel.is_none() {
+                    let ls = &l_vals.as_slice()[..p_rows];
+                    let rs = &r_vals.as_slice()[..p_rows];
+                    let mut page_sum = 0i128;
+                    for (&a, &b) in ls.iter().zip(rs.iter()) {
+                        page_sum += i128::from(a) * apply_adj(i128::from(b));
+                    }
+                    *count += p_rows as u64;
+                    *acc = Some(match *acc {
+                        Some(cur) => cur
+                            .checked_add(page_sum)
+                            .ok_or_else(|| IoError::overflow("Decimal SUM overflow"))?,
+                        None => page_sum,
+                    });
+                    return Ok(());
                 }
             }
 
@@ -2730,11 +2726,11 @@ impl MorselBatchCursor for GooseMorselCursor {
                                 }
                             };
                             let mut direct = false;
-                            if let Some(s) = sel {
-                                if s.active_count() < p_rows {
-                                    batch = batch.with_selection(s);
-                                    direct = true;
-                                }
+                            if let Some(s) = sel
+                                && s.active_count() < p_rows
+                            {
+                                batch = batch.with_selection(s);
+                                direct = true;
                             }
                             (batch, direct)
                         };
@@ -2829,9 +2825,9 @@ mod tests {
     use goose_vector::TableSource;
 
     use super::*;
-    use crate::goose_db::scan::with_goose_delete_positions;
     use crate::goose_db::GooseDb;
     use crate::goose_db::Schema;
+    use crate::goose_db::scan::with_goose_delete_positions;
 
     #[test]
     fn roaring64_deletion_vectors_skip_deleted_pages_and_mask_pushed_aggregates_and_rows() {

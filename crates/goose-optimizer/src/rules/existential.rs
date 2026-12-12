@@ -16,14 +16,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::col_ref;
-use goose_ir::col_with_id;
-use goose_ir::combine_conjunction;
-use goose_ir::is_not_null;
-use goose_ir::max;
-use goose_ir::min;
-use goose_ir::next_column_id;
-use goose_ir::split_conjunction;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
 use goose_ir::ColumnKey;
@@ -33,11 +25,19 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
+use goose_ir::col_ref;
+use goose_ir::col_with_id;
+use goose_ir::combine_conjunction;
+use goose_ir::is_not_null;
+use goose_ir::max;
+use goose_ir::min;
+use goose_ir::next_column_id;
+use goose_ir::split_conjunction;
 
 use super::bindings::unalias;
-use crate::cardinality::estimate_cardinality_with_ctes;
-use crate::cardinality::CardinalityEstimate;
 use crate::OptimizerRule;
+use crate::cardinality::CardinalityEstimate;
+use crate::cardinality::estimate_cardinality_with_ctes;
 
 pub struct ExistentialSelfJoin;
 fn child_mode(p: &LogicalPlan, insensitive: bool, index: usize) -> bool {
@@ -628,15 +628,15 @@ impl OptimizerRule for ExistentialSelfJoin {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::SetOp;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
 
     use super::*;
-    use crate::test_utils::count_nodes;
     use crate::test_utils::MockStats;
+    use crate::test_utils::count_nodes;
 
     #[test]
     fn deduplicates_large_unprojected_join_side_under_intersect() {

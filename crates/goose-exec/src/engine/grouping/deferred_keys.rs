@@ -27,10 +27,10 @@ use goose_ir::SortExpr;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::bare_column_index;
 use super::GroupingRequest;
-use crate::engine::steps::StreamStep;
+use super::bare_column_index;
 use crate::engine::ExecutionContext;
+use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::HashAggMode;

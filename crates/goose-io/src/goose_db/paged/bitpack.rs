@@ -17,8 +17,8 @@ use goose_vector::Bitmap;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 
-use super::PageCodec;
 use super::MAX_ZSTD_WINDOW_LOG;
+use super::PageCodec;
 use crate::IoError;
 
 #[inline]

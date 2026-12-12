@@ -25,12 +25,12 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::IoError;
+use crate::LocationPolicy;
 use crate::mounts::MountKind;
 use crate::mounts::MountSpec;
 use crate::secrets::SecretSpec;
 use crate::secrets::SecretType;
-use crate::IoError;
-use crate::LocationPolicy;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceParseMode {
@@ -489,15 +489,14 @@ impl WorkspaceSpec {
     }
 
     fn validate_fields(&self, posture: WorkspacePosture) -> exn::Result<(), IoError> {
-        if let Some(name) = &self.database {
-            if *name != name.to_ascii_lowercase()
+        if let Some(name) = &self.database
+            && (*name != name.to_ascii_lowercase()
                 || !name.split('.').all(ident)
-                || name.split('.').count() > 2
-            {
-                exn::bail!(IoError::invalid_sql(
-                    "Invalid workspace catalog or namespace"
-                ));
-            }
+                || name.split('.').count() > 2)
+        {
+            exn::bail!(IoError::invalid_sql(
+                "Invalid workspace catalog or namespace"
+            ));
         }
         self.stage_execution_mode()?;
         self.max_cell_input_rows()?;
@@ -691,9 +690,11 @@ mod tests {
             "fixture-id"
         );
         assert!(secret.confined().is_err());
-        assert!(spec.secrets["data"]
-            .compile("data", RemoteUntrusted)
-            .is_err());
+        assert!(
+            spec.secrets["data"]
+                .compile("data", RemoteUntrusted)
+                .is_err()
+        );
     }
 
     #[test]
@@ -859,13 +860,21 @@ mod tests {
     #[test]
     fn remote_workspace_confines_host_capabilities_and_preserves_auth_mode() {
         for dsl in [
-            "mount work goose \"./test.goose\"", "mount dir directory \"/tmp\"",
-            "secret k s3 {auth=aws_chain()}", "secret k bearer {token_file=\"/token\"}",
-            "secret k s3 {credential_path=\"/cred\"}", "secret k bearer {token=file(\"/token\")}",
+            "mount work goose \"./test.goose\"",
+            "mount dir directory \"/tmp\"",
+            "secret k s3 {auth=aws_chain()}",
+            "secret k bearer {token_file=\"/token\"}",
+            "secret k s3 {credential_path=\"/cred\"}",
+            "secret k bearer {token=file(\"/token\")}",
             "mount lake iceberg_rest \"http://127.0.0.1\"",
             "secret s s3 {endpoint=\"http://169.254.169.254\"}",
             "secret s s3 {}; mount lake iceberg_rest \"https://catalog.example.com\" {auth=secret.s}",
-        ] {assert!(WorkspaceSpec::parse(dsl,File,RemoteUntrusted).is_err(),"{dsl}");}
+        ] {
+            assert!(
+                WorkspaceSpec::parse(dsl, File, RemoteUntrusted).is_err(),
+                "{dsl}"
+            );
+        }
         for mode in ["passthrough", "oidc_sts"] {
             let spec = WorkspaceSpec::parse(
                 &format!(
@@ -898,9 +907,11 @@ mod tests {
         let limits = spec.read_limits().unwrap();
         assert_eq!(limits.max_inflight.unwrap().get(), 64);
         assert_eq!(limits.stores["s3://events"].get(), 12);
-        assert!(serde_json::from_value::<WorkspaceSpec>(serde_json::json!({
-            "settings":{"max_inflight_reads":0}
-        }))
-        .is_err());
+        assert!(
+            serde_json::from_value::<WorkspaceSpec>(serde_json::json!({
+                "settings":{"max_inflight_reads":0}
+            }))
+            .is_err()
+        );
     }
 }

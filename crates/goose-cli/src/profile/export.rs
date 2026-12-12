@@ -146,7 +146,7 @@ pub(super) fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<
         _ => {
             return Err(io::Error::other(
                 "choose a .html report or .svg preview destination",
-            ))
+            ));
         }
     };
     // Local captures can predate the kind field. Keep their validation path intact.
@@ -159,27 +159,27 @@ pub(super) fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<
             operators: Option<ProfileNodeDto>,
             shuffle: Option<goose_control::ShuffleProfileDto>,
         }
-        if let Ok(mut remote) = read::<Distributed>(&dir.join("profile.json")) {
-            if remote.kind == "distributed" {
-                if svg {
-                    return Err(io::Error::other("distributed captures support HTML export"));
-                }
-                if let Some(root) = &mut remote.operators {
-                    root.shuffle = remote.shuffle;
-                    prepare_tree(root, no_sql, false);
-                }
-                return write_report(
-                    path,
-                    Report {
-                        query_id: remote.query_id,
-                        wall_ms: remote.wall_ms,
-                        sql: capture_sql(dir, no_sql)?,
-                        profile: remote.operators,
-                        ..Default::default()
-                    },
-                    false,
-                );
+        if let Ok(mut remote) = read::<Distributed>(&dir.join("profile.json"))
+            && remote.kind == "distributed"
+        {
+            if svg {
+                return Err(io::Error::other("distributed captures support HTML export"));
             }
+            if let Some(root) = &mut remote.operators {
+                root.shuffle = remote.shuffle;
+                prepare_tree(root, no_sql, false);
+            }
+            return write_report(
+                path,
+                Report {
+                    query_id: remote.query_id,
+                    wall_ms: remote.wall_ms,
+                    sql: capture_sql(dir, no_sql)?,
+                    profile: remote.operators,
+                    ..Default::default()
+                },
+                false,
+            );
         }
     }
     let summary: Summary = read(&dir.join("profile.json"))?;
@@ -499,9 +499,11 @@ mod tests {
         from_capture(dir.path(), &dir.path().join("profile.svg"), false).unwrap();
         let html = std::fs::read_to_string(dir.path().join("profile.html")).unwrap();
         let charset = b"<meta charset=\"UTF-8\"";
-        assert!(html.as_bytes()[..1024]
-            .windows(charset.len())
-            .any(|w| w == charset));
+        assert!(
+            html.as_bytes()[..1024]
+                .windows(charset.len())
+                .any(|w| w == charset)
+        );
         let (_, content) = html
             .split_once("<script id=\"goose-profile\" type=\"application/json\">")
             .unwrap();
@@ -534,10 +536,12 @@ mod tests {
             ..Report::default()
         };
         std::fs::write(&path, b"previous report").unwrap();
-        assert!(write_report(&path, report, false)
-            .unwrap_err()
-            .to_string()
-            .contains("--no-sql"));
+        assert!(
+            write_report(&path, report, false)
+                .unwrap_err()
+                .to_string()
+                .contains("--no-sql")
+        );
         assert_eq!(std::fs::read(path).unwrap(), b"previous report");
         let cpu = Report {
             charts: vec![Chart {
@@ -623,18 +627,22 @@ mod tests {
         );
         put("result.json", json!({"profile":tree}));
         from_capture(dir, &out, false).unwrap();
-        assert!(payload()["profile"]["children"][0]
-            .get("local_operator_ids")
-            .is_none());
+        assert!(
+            payload()["profile"]["children"][0]
+                .get("local_operator_ids")
+                .is_none()
+        );
         assert_eq!(payload()["sql"], "SELECT 'secret-literal'");
         put(
             "result.json",
             json!({"capture_id":"11-other","profile":tree}),
         );
-        assert!(from_capture(dir, &out, false)
-            .unwrap_err()
-            .to_string()
-            .contains("different capture"));
+        assert!(
+            from_capture(dir, &out, false)
+                .unwrap_err()
+                .to_string()
+                .contains("different capture")
+        );
         std::fs::remove_file(dir.join("result.json")).unwrap();
         from_capture(dir, &out, true).unwrap();
         assert!(payload()["profile"].is_null());

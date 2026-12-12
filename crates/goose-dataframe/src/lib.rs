@@ -35,12 +35,17 @@ pub use database::SessionOptions;
 pub mod error;
 pub mod ffi;
 
-pub use context::format_ir_data_type;
 pub use context::RuntimeContext;
 pub use context::SampleLoadTable;
 pub use context::SessionContext;
 pub use context::SqlOutput;
+pub use context::format_ir_data_type;
 pub use error::DataFrameError;
+pub use ffi::GooseDatabase;
+pub use ffi::GooseDbOptions;
+pub use ffi::GooseProgress;
+pub use ffi::GooseSession;
+pub use ffi::GooseSessionOptions;
 pub use ffi::goose_db_close;
 pub use ffi::goose_db_open;
 pub use ffi::goose_session_apply_workspace;
@@ -53,13 +58,7 @@ pub use ffi::goose_session_open;
 pub use ffi::goose_session_progress;
 pub use ffi::goose_session_query_arrow_stream;
 pub use ffi::goose_version;
-pub use ffi::GooseDatabase;
-pub use ffi::GooseDbOptions;
-pub use ffi::GooseProgress;
-pub use ffi::GooseSession;
-pub use ffi::GooseSessionOptions;
 pub use goose_exec::ExecutionConfig;
-pub use goose_io::credentials::StorageCredentials;
 pub use goose_io::ArrowArray;
 pub use goose_io::ArrowArrayStream;
 pub use goose_io::ArrowSchema;
@@ -67,6 +66,7 @@ pub use goose_io::HttpUrlPolicy;
 pub use goose_io::LocalPathPolicy;
 pub use goose_io::LocationPolicy;
 pub use goose_io::SinkCommitSummary;
+pub use goose_io::credentials::StorageCredentials;
 pub use goose_ir::DataType;
 pub use goose_ir::Field;
 pub use goose_ir::ParquetEncoderProfile;
@@ -131,18 +131,19 @@ mod tests {
         ] {
             assert!(ctx.execute_etl_sql(sql).is_err(), "{sql}");
         }
-        assert!(ctx
-            .fixture_query("SELECT * FROM delta_scan('unused')")
-            .is_err());
+        assert!(
+            ctx.fixture_query("SELECT * FROM delta_scan('unused')")
+                .is_err()
+        );
     }
 
     #[test]
     fn a_single_sql_scan_outlives_its_first_aws_session() {
-        use goose_io::aws_credentials::rotation_fixture::RotatingStore;
-        use goose_io::write_parquet_file;
         use goose_io::ObjectStoreScanMode;
         use goose_io::ObjectStoreScanOptions;
         use goose_io::ParquetTableSource;
+        use goose_io::aws_credentials::rotation_fixture::RotatingStore;
+        use goose_io::write_parquet_file;
         let tmp =
             std::env::temp_dir().join(format!("goose-rotation-{}.parquet", std::process::id()));
         let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
@@ -183,7 +184,6 @@ mod tests {
     #[test]
     fn test_object_store_sql_join_agg_and_limit_cancellation() {
         use goose_exec::ExecutionConfig;
-        use goose_io::write_parquet_file;
         use goose_io::CoalesceOptions;
         use goose_io::ObjectStore;
         use goose_io::ObjectStoreScanMode;
@@ -191,6 +191,7 @@ mod tests {
         use goose_io::ParquetTableSource;
         use goose_io::SimulatedObjectStore;
         use goose_io::SimulatedObjectStoreConfig;
+        use goose_io::write_parquet_file;
 
         let dir =
             std::env::temp_dir().join(format!("goose_df_objstore_test_{}", std::process::id()));

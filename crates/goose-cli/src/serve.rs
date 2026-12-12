@@ -375,9 +375,9 @@ fn spawn_auto_compact(
                             if ctrl.cluster.active_queries() > 0 {
                                 break;
                             }
-                            if let Ok(rep) = ctrl.catalog_maintenance(&rec.name) {
-                                if rep.compaction_recommended {
-                                    if let Err(e) = ctrl.optimize_table(
+                            if let Ok(rep) = ctrl.catalog_maintenance(&rec.name)
+                                && rep.compaction_recommended
+                                    && let Err(e) = ctrl.optimize_table(
                                         &rec.name,
                                         &OptimizeOptions::default(),
                                     ) {
@@ -386,8 +386,6 @@ fn spawn_auto_compact(
                                             rec.name
                                         );
                                     }
-                                }
-                            }
                         }
                     })
                     .await;
@@ -513,7 +511,7 @@ fn server_auth(
                 return Err(CliError::invalid_arg(
                     "Configure one of hmac_secret or hmac_secret_file",
                 )
-                .into())
+                .into());
             }
         };
         Some(Authenticator::Jwt(
@@ -566,7 +564,7 @@ fn server_auth(
                     return Err(CliError::invalid_arg(
                         "Each scoped token needs exactly one token or sha256",
                     )
-                    .into())
+                    .into());
                 }
             }
             .map_err(CliError::from_io)?;
@@ -592,7 +590,9 @@ fn server_auth(
 pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     let server_file = config::layers::Settings::load(&args.files, true)?.file;
     if server_file.auth.token.is_some() {
-        crate::output::stderr_line(format_args!("Warning: plaintext [auth].token in server configuration; use token_file or a scoped token hash."))?;
+        crate::output::stderr_line(format_args!(
+            "Warning: plaintext [auth].token in server configuration; use token_file or a scoped token hash."
+        ))?;
     }
     let mut resolved = resolve_serve_config(&args, &server_file)?;
 

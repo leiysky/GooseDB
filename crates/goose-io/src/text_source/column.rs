@@ -22,11 +22,11 @@ use goose_vector::StringViewBuilder;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
+use super::TextScanOptions;
+use super::infer::JsonText;
 use super::infer::csv_word;
 use super::infer::is_null_text_with;
 use super::infer::json_word;
-use super::infer::JsonText;
-use super::TextScanOptions;
 use crate::IoError;
 
 /// Borrow the display spelling of a short, already validated JSON number.

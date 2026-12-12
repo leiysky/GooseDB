@@ -15,17 +15,17 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use reqwest::header::HeaderName;
-use reqwest::header::HeaderValue;
 use reqwest::Method;
 use reqwest::Url;
+use reqwest::header::HeaderName;
+use reqwest::header::HeaderValue;
 use serde::Serialize;
 
+use crate::IoError;
 use crate::object_store::before_deadline;
 use crate::object_store::io_deadline;
 use crate::opendal_store::http_request_error;
 use crate::opendal_store::send_admitted;
-use crate::IoError;
 
 const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -182,12 +182,12 @@ async fn request_with_policy(
                 headers.insert(k.as_str().to_ascii_lowercase(), val.to_owned());
             }
         }
-        if let Some(len) = resp.content_length() {
-            if len as usize > MAX_RESPONSE_BODY_BYTES {
-                return Err(exn::Exn::new(IoError::transport(
-                    "HTTP response body exceeds the size limit",
-                )));
-            }
+        if let Some(len) = resp.content_length()
+            && len as usize > MAX_RESPONSE_BODY_BYTES
+        {
+            return Err(exn::Exn::new(IoError::transport(
+                "HTTP response body exceeds the size limit",
+            )));
         }
         let mut body = Vec::new();
         while let Some(chunk) = resp

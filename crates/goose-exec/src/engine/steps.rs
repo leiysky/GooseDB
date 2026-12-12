@@ -25,11 +25,13 @@ use goose_vector::SinkDriverWriter;
 use goose_vector::TableSource;
 use parking_lot::Mutex;
 
+use super::ExchangeBatchStream;
+use super::ExecutionContext;
 use super::grouping::partial::DriverPartialAgg;
 use super::grouping::sink::AggregateSink;
 use super::pull::PhysicalPullSink;
-use super::ExchangeBatchStream;
-use super::ExecutionContext;
+use crate::ProfileOperatorKind as Kind;
+use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::distributed::shuffle::DriverShuffleWriter;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
@@ -51,8 +53,6 @@ use crate::operators::unnest::UnnestOp;
 use crate::planner::PhysicalPlan;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
-use crate::ProfileOperatorKind as Kind;
-use crate::ProfileRuntimeFilterMeta as RfMeta;
 
 pub(super) enum PipelineSource<'plan> {
     Union(&'plan [PhysicalPlan], Arc<Schema>, Vec<RuntimeFilter>),
@@ -334,8 +334,7 @@ pub(super) fn try_push_simple_step(
 }
 
 pub(super) fn streams_row_numbers(plan: &PhysicalPlan) -> bool {
-    matches!(plan, PhysicalPlan::Window { window_exprs, partition_limit:None,.. }
-        if matches!(window_exprs.as_slice(), [w] if w.func == goose_ir::WindowFunc::RowNumber && w.partition_by.is_empty() && w.order_by.is_empty() && w.filter.is_none()))
+    plan.streams_row_numbers()
 }
 
 /// Widen only strictly lossless equijoin key pairs (`Int32 <-> Int64` and `Float32 <-> Float64`).
@@ -438,7 +437,7 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                 agg.metrics.add_batches_in(1);
                 batch = agg.project_raw_to_partial(&batch, output_schema, |slot, col| {
                     if let Some(dict) = dictionaries.iter().find(|d| d.group_slot == slot) {
-                        super::grouping::dictionary::decode_column(&col, dict.labels())
+                        crate::operators::hash_agg::decode_dict_column(&col, dict.labels())
                     } else {
                         Ok(col)
                     }

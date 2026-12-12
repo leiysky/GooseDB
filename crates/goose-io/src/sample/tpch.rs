@@ -18,8 +18,8 @@ use std::fmt::Write;
 use std::ops::Range;
 
 use exn::Result;
-use goose_ir::days_from_civil;
 use goose_ir::DataType;
+use goose_ir::days_from_civil;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
 use goose_vector::MutableBuffer;

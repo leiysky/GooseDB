@@ -102,7 +102,7 @@ fn binds_only_parameter_tokens_and_keeps_strings_as_one_value() {
         ("ok".into(), json!(true)),
         ("z".into(), Value::Null),
     ]);
-    let sql="SELECT 'Qué $s' AS \"col:s\", $s AS name,\n :n AS num, :ok AS ok, :z AS z /* :s */ -- $n\n";
+    let sql = "SELECT 'Qué $s' AS \"col:s\", $s AS name,\n :n AS num, :ok AS ok, :z AS z /* :s */ -- $n\n";
     let bound = bind_params(sql, &params).unwrap();
     assert!(bound.contains("'Qué $s' AS \"col:s\""));
     assert!(bound.contains("/* :s */ -- $n"));
@@ -193,10 +193,11 @@ fn inline_lru_and_spill_page_boundaries() {
     let r = c.jobs.store.get(first).unwrap();
     assert_eq!(c.jobs.page(&r, 0, 1).unwrap()[0][0], "aaaaaaaaaa");
     execute("select 'cccccccccc'");
-    assert!(c
-        .jobs
-        .page(&c.jobs.store.get(second).unwrap(), 0, 1)
-        .is_err());
+    assert!(
+        c.jobs
+            .page(&c.jobs.store.get(second).unwrap(), 0, 1)
+            .is_err()
+    );
     // Results over the inline limit spill in memory, within the total result limit.
     let c = ControlPlane::new(Default::default())
         .with_job_store(
@@ -424,8 +425,8 @@ fn memory_only_spill_over_the_result_limit_fails_the_job() {
 #[cfg(unix)]
 #[test]
 fn scratch_directory_has_one_owner_and_rejects_linked_entries() {
-    use std::os::unix::fs::symlink;
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
 
     let root = std::env::temp_dir().join(format!("goose_scratch_{}", goose_io::new_run_id()));
     let results = root.join("results");
@@ -511,13 +512,15 @@ async fn live_waiter_wakes_when_queued_work_is_cancelled_or_dropped() {
             .await
             .unwrap();
         assert!(matches!(cursor.attach(Format::Arrow), Attachment::Closed));
-        assert!(control
-            .jobs
-            .store
-            .get(record.job_id)
-            .unwrap()
-            .state
-            .terminal());
+        assert!(
+            control
+                .jobs
+                .store
+                .get(record.job_id)
+                .unwrap()
+                .state
+                .terminal()
+        );
     }
 }
 
@@ -622,11 +625,11 @@ fn source_versions_resolve_without_holding_the_shared_job_lock() {
             self.table.estimated_size_bytes()
         }
         fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
-            if self.armed.load(Ordering::Acquire) {
-                if let Some(entered) = self.entered.lock().take() {
-                    let _ = entered.send(());
-                    let _ = self.release.lock().recv_timeout(Duration::from_secs(30));
-                }
+            if self.armed.load(Ordering::Acquire)
+                && let Some(entered) = self.entered.lock().take()
+            {
+                let _ = entered.send(());
+                let _ = self.release.lock().recv_timeout(Duration::from_secs(30));
             }
             self.table.estimated_row_count()
         }

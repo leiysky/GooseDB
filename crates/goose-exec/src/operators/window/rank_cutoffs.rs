@@ -260,13 +260,13 @@ pub(super) fn filter(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
     use goose_ir::SortExpr;
     use goose_ir::WindowFunc;
+    use goose_ir::col;
     use goose_vector::Bitmap;
     use goose_vector::SelectivityVector;
 

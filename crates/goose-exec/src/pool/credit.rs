@@ -18,21 +18,21 @@
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::mpsc::channel;
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::mpsc::channel;
 
 use parking_lot::Mutex;
 
-use super::with_driver;
+use super::DEFAULT_CPU_QUANTUM_NS;
 use super::DriverBlock;
 use super::DriverTicket;
 use super::MorselThreadPool;
-use super::QuantumStep;
-use super::DEFAULT_CPU_QUANTUM_NS;
 use super::NESTED_NS;
+use super::QuantumStep;
 use super::WORKER_POOL;
+use super::with_driver;
 use crate::error::ExecError;
 
 enum Event {
@@ -84,21 +84,25 @@ impl Continuation {
     }
 }
 
-/// Returns true after the scheduler has resumed the producer. Without a scoped
-/// continuation, the caller uses its ordinary blocking transport path.
-pub(crate) fn wait_for_credit(
-    ticket: Option<DriverTicket>,
-) -> Result<bool, crate::distributed::DistributedError> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CreditWait {
+    Resumed,
+    Blocking,
+    Stopped,
+}
+
+/// Suspends the current continuation until the scheduler grants credit. Without
+/// a scoped continuation, returns [`CreditWait::Blocking`] so the caller uses
+/// its ordinary blocking transport path.
+pub(crate) fn wait_for_credit(ticket: Option<DriverTicket>) -> CreditWait {
     CURRENT.with_borrow(|slot| match slot {
-        None => Ok(false),
+        None => CreditWait::Blocking,
         Some(c) => {
             let _wait = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::Credit);
             if c.suspend(Event::Blocked(DriverBlock::OutputCredit(ticket))) {
-                Ok(true)
+                CreditWait::Resumed
             } else {
-                Err(crate::distributed::DistributedError::cancelled(
-                    "Shuffle driver stopped",
-                ))
+                CreditWait::Stopped
             }
         }
     })
@@ -181,13 +185,13 @@ pub(crate) fn run<T: Send>(
                         )
                         .into());
                     }
-                    if driver == 0 {
-                        if let (Some(start), Some(now)) = (detach_ns, branch.now_ns()) {
-                            branch.add_wait(
-                                goose_ir::task_path::Wait::PoolQueue,
-                                now.saturating_sub(start),
-                            );
-                        }
+                    if driver == 0
+                        && let (Some(start), Some(now)) = (detach_ns, branch.now_ns())
+                    {
+                        branch.add_wait(
+                            goose_ir::task_path::Wait::PoolQueue,
+                            now.saturating_sub(start),
+                        );
                     }
                     CURRENT.set(Some(continuation.clone()));
                     let result =
@@ -223,7 +227,7 @@ pub(crate) fn run<T: Send>(
                 match signal {
                     Event::Ready => return QuantumStep::Continue(Ok((grant, event, handle))),
                     Event::Blocked(reason) => {
-                        return QuantumStep::Blocked(Ok((grant, event, handle)), reason)
+                        return QuantumStep::Blocked(Ok((grant, event, handle)), reason);
                     }
                     Event::Done => {}
                 }

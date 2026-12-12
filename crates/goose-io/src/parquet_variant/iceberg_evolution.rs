@@ -21,9 +21,9 @@ use goose_ir::VariantValue;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use serde_json::Value;
 
-use crate::iceberg::metadata::child_mapping_key;
-use crate::iceberg::metadata::IcebergField;
 use crate::IoError;
+use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::child_mapping_key;
 
 #[derive(Debug)]
 pub(super) enum Layout {
@@ -189,7 +189,7 @@ impl Layout {
                             _ => {
                                 return Err(
                                     IoError::internal("Unexpected Iceberg default type").into()
-                                )
+                                );
                             }
                         };
                         Child::Missing(value)

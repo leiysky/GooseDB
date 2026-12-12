@@ -44,15 +44,15 @@ use goose_ir::WindowFunc;
 use super::buf::BufReader;
 use super::buf::BufWriter;
 use super::wire::KeyRange;
+use crate::ProfileHashAggMode;
+use crate::ProfileOperatorKind;
+use crate::ProfileRuntimeFilterMeta;
 use crate::distributed::DistributedError;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::MetricsSnapshot;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalCteDef;
 use crate::planner::PhysicalPlan;
-use crate::ProfileHashAggMode;
-use crate::ProfileOperatorKind;
-use crate::ProfileRuntimeFilterMeta;
 
 macro_rules! tagged_codec {
     ($enc:ident, $dec:ident, $ty:path, $label:expr, { $($tag:expr => $variant:path),+ $(,)? }) => {
@@ -844,7 +844,7 @@ fn decode_window(r: &mut BufReader) -> exn::Result<WindowExpr, DistributedError>
                 t => {
                     return Err(exn::Exn::new(DistributedError::data_corruption(format!(
                         "Unknown window bound tag {t}"
-                    ))))
+                    ))));
                 }
             })
         };
@@ -1577,7 +1577,7 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                 t => {
                     return Err(exn::Exn::new(DistributedError::data_corruption(format!(
                         "Unknown HashAggMode tag {t}"
-                    ))))
+                    ))));
                 }
             };
             let schema = decode_schema(r)?;
@@ -1776,7 +1776,7 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                 _ => {
                     return Err(exn::Exn::new(DistributedError::data_corruption(
                         "Invalid set operation",
-                    )))
+                    )));
                 }
             };
             let all = r.bool()?;

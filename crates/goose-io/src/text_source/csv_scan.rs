@@ -569,18 +569,21 @@ impl CsvFile {
         } else {
             Some(scanner.take_complete_records())
         };
-        if let Some((from, to)) = range {
-            if self.columns.is_some() && from == self.base && to >= start && to > from {
-                let cut = (to - start) as usize;
-                let prefix = std::mem::take(&mut self.pending);
-                self.pending.extend_from_slice(&data[cut..]);
-                self.base = to;
-                return Ok(Some(PositionalBlock {
-                    morsel: self.data_morsel(from, to, data.slice(..cut)),
-                    prefix,
-                    first_end: plain.and_then(|s| s.first_end).filter(|&end| end <= cut),
-                }));
-            }
+        if let Some((from, to)) = range
+            && self.columns.is_some()
+            && from == self.base
+            && to >= start
+            && to > from
+        {
+            let cut = (to - start) as usize;
+            let prefix = std::mem::take(&mut self.pending);
+            self.pending.extend_from_slice(&data[cut..]);
+            self.base = to;
+            return Ok(Some(PositionalBlock {
+                morsel: self.data_morsel(from, to, data.slice(..cut)),
+                prefix,
+                first_end: plain.and_then(|s| s.first_end).filter(|&end| end <= cut),
+            }));
         }
         self.pending.extend_from_slice(&data);
         Ok(self.consume_range(range)?.map(|morsel| PositionalBlock {

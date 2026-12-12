@@ -22,18 +22,18 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use crate::HttpUrlPolicy;
+use crate::IoError;
+use crate::aws_credentials::AwsCredentials;
 use crate::aws_credentials::chain::Chain;
 use crate::aws_credentials::chain::Contexts;
 use crate::aws_credentials::chain::Resolver;
 use crate::aws_credentials::chain::Role;
 use crate::aws_credentials::chain::Source;
-use crate::aws_credentials::AwsCredentials;
-use crate::credentials::canonicalize_location_for_prefix;
 use crate::credentials::StorageCredentials;
+use crate::credentials::canonicalize_location_for_prefix;
 use crate::iceberg::rest_client::OAuthClientCredentials;
 use crate::iceberg::rest_client::RestCatalogAuth;
-use crate::HttpUrlPolicy;
-use crate::IoError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecretType {
@@ -734,9 +734,11 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(failure.code, goose_ir::ErrorCode::InvalidSql);
-        assert!(failure
-            .message
-            .contains("Invalid secret 'oauth2_server_uri' URL"));
+        assert!(
+            failure
+                .message
+                .contains("Invalid secret 'oauth2_server_uri' URL")
+        );
         assert!(!failure.message.contains("sample-value"));
 
         let failure = SecretSpec::new(
@@ -780,10 +782,12 @@ mod tests {
         );
         assert!(registry.scoped("s3://archive/%2e%2e/other").is_none());
         assert!(registry.scoped("s3://archive-other/records/1").is_none());
-        assert!(registry
-            .storage_credentials("s3://somewhere-else/1")
-            .unwrap()
-            .is_empty());
+        assert!(
+            registry
+                .storage_credentials("s3://somewhere-else/1")
+                .unwrap()
+                .is_empty()
+        );
         assert!(!format!("{selected:?} {selected} {registry:?}").contains("sample-value"));
     }
 
@@ -811,12 +815,16 @@ mod tests {
         assert_eq!(registry.scoped(location).unwrap().name, "root");
         assert!(registry.for_object_location(location, true).is_none());
         let grants = registry.storage_credentials(location).unwrap();
-        assert!(grants
-            .for_location_now("s3://archive/data/0.parquet")
-            .is_some());
-        assert!(grants
-            .for_location_now("s3://other/data/0.parquet")
-            .is_none());
+        assert!(
+            grants
+                .for_location_now("s3://archive/data/0.parquet")
+                .is_some()
+        );
+        assert!(
+            grants
+                .for_location_now("s3://other/data/0.parquet")
+                .is_none()
+        );
     }
 
     #[test]

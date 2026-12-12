@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! Structured daemon event payloads. Embedded callers do no work unless this target is enabled.
-use serde_json::json;
 use serde_json::Value;
+use serde_json::json;
 
 pub const TARGET: &str = "goose_execution";
 
@@ -44,11 +44,13 @@ fn write(level: log::Level, name: &str, fields: impl FnOnce() -> Value) {
     object.insert("event".into(), json!(name));
     object.insert(
         "timestamp_ms".into(),
-        json!(goose_ir::GlobalContext::current()
-            .now_system_time()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64),
+        json!(
+            goose_ir::GlobalContext::current()
+                .now_system_time()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+        ),
     );
     for key in ["job_id", "stage", "fragment", "attempt", "worker_id"] {
         object.entry(key).or_insert(Value::Null);

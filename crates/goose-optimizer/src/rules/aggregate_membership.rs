@@ -13,8 +13,6 @@
 // limitations under the License.
 
 //! Reuse measures from a grouped relation that already supplies membership by its full key.
-use goose_ir::col_ref;
-use goose_ir::sum;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -22,6 +20,8 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
+use goose_ir::col_ref;
+use goose_ir::sum;
 
 use super::bindings::slot;
 use super::bindings::unalias;

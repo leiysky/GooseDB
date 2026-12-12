@@ -16,13 +16,13 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
 
+use crate::SqlError;
 use crate::syntax::catalog::CatalogCommand;
 pub use crate::syntax::catalog::ContextOptions;
 pub use crate::syntax::catalog::ContextStatement;
 pub use crate::syntax::catalog::ContextTarget;
 pub use crate::syntax::catalog::OptimizeKind;
 use crate::syntax::ddl::OptionValue;
-use crate::SqlError;
 
 impl ContextStatement {
     pub fn allowed_read_only(&self) -> bool {
@@ -106,8 +106,10 @@ impl CatalogCommand {
                             .join(","),
                     };
                     if map.insert(key, value).is_some() {
-                        exn::bail!(SqlError::invalid_sql("Duplicate session option")
-                            .with_span(option.span));
+                        exn::bail!(
+                            SqlError::invalid_sql("Duplicate session option")
+                                .with_span(option.span)
+                        );
                     }
                 }
                 ContextStatement::Optimize {
@@ -193,17 +195,23 @@ mod tests {
             assert!(parse_context_sql(sql).is_err(), "{sql}");
             assert!(crate::validate_sql_syntax(sql).is_err(), "{sql}");
         }
-        assert!(parse_context_sql("SHOW TABLES FROM warehouse.analytics")
+        assert!(
+            parse_context_sql("SHOW TABLES FROM warehouse.analytics")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            parse_context_sql(
+                "OPTIMIZE TABLE archive.analytics.events (sort_by (id, day), DRY_RUN true)"
+            )
             .unwrap()
-            .is_some());
-        assert!(parse_context_sql(
-            "OPTIMIZE TABLE archive.analytics.events (sort_by (id, day), DRY_RUN true)"
-        )
-        .unwrap()
-        .is_some());
-        assert!(parse_context_sql("CREATE TABLE t (id INT)")
-            .unwrap()
-            .is_none());
+            .is_some()
+        );
+        assert!(
+            parse_context_sql("CREATE TABLE t (id INT)")
+                .unwrap()
+                .is_none()
+        );
         assert!(parse_context_sql("DROP SECRET s; SELECT 1").is_err());
         assert!(crate::validate_read_only_sql("SHOW SECRETS").is_err());
         assert!(crate::validate_read_only_sql("ATTACH '/tmp/example'").is_err());

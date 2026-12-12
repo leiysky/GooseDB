@@ -396,10 +396,12 @@ fn shared_utf8_slabs_adopt_zero_copy_while_transient_slabs_copy() {
             // Partitioned and every partition inherited the adopted shared slab with empty tail.
             match &state {
                 DriverAggState::Utf8(AdaptiveState::Partitioned { partitions, .. }) => {
-                    assert!(partitions
-                        .iter()
-                        .all(|p| p.keys.arena.adopted_inputs.len() == 1
-                            && p.keys.arena.tail.is_empty()));
+                    assert!(
+                        partitions
+                            .iter()
+                            .all(|p| p.keys.arena.adopted_inputs.len() == 1
+                                && p.keys.arena.tail.is_empty())
+                    );
                 }
                 DriverAggState::Row(AdaptiveState::Partitioned { partitions, .. }) => {
                     for p in partitions {
@@ -747,9 +749,12 @@ fn wide_keys_promote_and_duplicate_tail_folds_staged_rows() {
     }
     let out = agg.finalize_parallel(vec![state], 4, 512).unwrap();
     assert_eq!(out.iter().map(|b| b.num_rows).sum::<usize>(), 16384);
-    assert!(out.iter().any(|b| (0..b.num_rows)
-        .any(|i| b.column(0).get_scalar(i) == ScalarValue::Int64(0)
-            && b.column(1).get_scalar(i) == ScalarValue::Int64(8193))));
+    assert!(out.iter().any(|b| {
+        (0..b.num_rows).any(|i| {
+            b.column(0).get_scalar(i) == ScalarValue::Int64(0)
+                && b.column(1).get_scalar(i) == ScalarValue::Int64(8193)
+        })
+    }));
 }
 
 #[test]
@@ -1132,20 +1137,26 @@ fn short_categorical_pairs_require_exact_values_and_only_visit_selected_rows() {
         let selected = (0..192)
             .filter(|&r| r != 17 && r != 18 && r % 7 != 1)
             .collect::<Vec<_>>();
-        assert!(table
-            .short_pair_groups(&readers, &selected, selected.len(), &mut out)
-            .is_some());
+        assert!(
+            table
+                .short_pair_groups(&readers, &selected, selected.len(), &mut out)
+                .is_some()
+        );
         assert_eq!(
             out,
             selected.iter().map(|r| (r % 6) as u32).collect::<Vec<_>>()
         );
-        assert!(table
-            .short_pair_groups(&readers, &[], 192, &mut out)
-            .is_none());
+        assert!(
+            table
+                .short_pair_groups(&readers, &[], 192, &mut out)
+                .is_none()
+        );
         let with_new_pair = (0..192).filter(|&r| r != 17).collect::<Vec<_>>();
-        assert!(table
-            .short_pair_groups(&readers, &with_new_pair, with_new_pair.len(), &mut out)
-            .is_none());
+        assert!(
+            table
+                .short_pair_groups(&readers, &with_new_pair, with_new_pair.len(), &mut out)
+                .is_none()
+        );
     }
 
     // The ordinary insertion path can establish a new group between cached probes.
@@ -2166,9 +2177,10 @@ fn partitioned_observation_window_gates_radix_and_honors_env_overrides() {
     }
     let out = agg.finalize_parallel(fast_states, 2, 1024).unwrap();
     assert_eq!(out.iter().map(|b| b.num_rows).sum::<usize>(), 24_576);
-    assert!(agg
-        .radix_finalize_note()
-        .is_some_and(|n| n.contains("rehashes=") && n.contains("alloc_bytes=")));
+    assert!(
+        agg.radix_finalize_note()
+            .is_some_and(|n| n.contains("rehashes=") && n.contains("alloc_bytes="))
+    );
 
     // 2b) Moderately-high NDV stream (u ≈ 0.857: below 0.95 fast-exit, above 0.75 radix threshold):
     //     promotes Local -> Partitioned, waits until 16,384 rows, then switches Partitioned ->
@@ -4538,9 +4550,10 @@ fn preagg_bailout_charges_the_folded_table_to_a_bounded_pool() {
             for r in 0..b.num_rows {
                 let key = (b.column(0).get_scalar(r), b.column(1).get_scalar(r));
                 let value = (b.column(2).get_scalar(r), b.column(3).get_scalar(r));
-                assert!(sums
-                    .insert(format!("{key:?}"), format!("{value:?}"))
-                    .is_none());
+                assert!(
+                    sums.insert(format!("{key:?}"), format!("{value:?}"))
+                        .is_none()
+                );
             }
         }
         drop(out);

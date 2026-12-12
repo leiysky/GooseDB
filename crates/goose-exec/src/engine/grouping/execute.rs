@@ -20,6 +20,8 @@ use fastant::Instant;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 
+use super::GroupingOutput;
+use super::GroupingRequest;
 use super::bare_column_index;
 use super::deferred_keys::rank_before_recovery;
 use super::deferred_keys::reconstruct_deferred_fd_batches;
@@ -32,27 +34,25 @@ use super::standard::execute_standard_grouping;
 use super::standard::execute_streaming_distinct_grouping;
 use super::standard::prepare_streaming_distinct_grouping;
 use super::streaming::try_execute_streaming_child_grouping;
+use super::unique_bypass::FinalAggUniqueBypass;
 use super::unique_bypass::build_speculative_pruned_unique_input;
 use super::unique_bypass::check_unique_final_agg_pipeline;
-use super::unique_bypass::FinalAggUniqueBypass;
-use super::GroupingOutput;
-use super::GroupingRequest;
-use crate::engine::pipeline::decompose_pipeline;
-use crate::engine::pipeline::run_decomposed_pipeline;
+use crate::ProfileHashAggMode as AggProfile;
+use crate::ProfileOperatorKind as Kind;
+use crate::engine::ExecutionContext;
 use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::UnionSemiFilterSpec;
+use crate::engine::pipeline::decompose_pipeline;
+use crate::engine::pipeline::run_decomposed_pipeline;
 use crate::engine::steps::GlobalSinkResult;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
-use crate::engine::ExecutionContext;
 use crate::error::ExecError;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::spill_buffer::SpillableBatchBuffer;
-use crate::ProfileHashAggMode as AggProfile;
-use crate::ProfileOperatorKind as Kind;
 
 /// Trace a direct ORDER BY back through pure projections. No other expressions or
 /// pipeline steps may bypass evaluation for rows removed from the prefix.
@@ -432,18 +432,17 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         && req.default_groups.is_empty()
         && keep_dictionaries.is_none()
         && unique_bypass_fallback.is_none()
-    {
-        if let Some(passthrough) = super::partial::try_bypass_partial_for_shuffle(
+        && let Some(passthrough) = super::partial::try_bypass_partial_for_shuffle(
             &agg_exec_inner,
             &mut dictionaries,
             req.schema,
             &source,
             &steps,
             ctx,
-        )? {
-            steps.push(passthrough);
-            return Ok(GroupingOutput::Pipeline(source, steps));
-        }
+        )?
+    {
+        steps.push(passthrough);
+        return Ok(GroupingOutput::Pipeline(source, steps));
     }
     let certified_max_groups = if dictionaries.is_empty() && deferred_fd.is_none() {
         certified_single_int_group_domain(
@@ -497,28 +496,28 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
     };
     if steps.is_empty() && !agg_exec_inner.positional_groups && streaming_distinct.is_none() {
         if let Some(filter) = final_filter {
-            if agg_exec_inner.mode == HashAggMode::Single {
-                if let Some((out, node, filter_metrics)) = super::ranges::try_execute(
+            if agg_exec_inner.mode == HashAggMode::Single
+                && let Some((out, node, filter_metrics)) = super::ranges::try_execute(
                     &source,
                     &agg_exec_inner,
                     req.aggr_exprs,
                     Some(filter),
                     &req.operator,
                     ctx,
-                )? {
-                    let StreamStep::Filter { mut op, name } = output_steps.remove(0) else {
-                        unreachable!()
-                    };
-                    op.metrics = filter_metrics.expect("filter metrics");
-                    let filter = StreamStep::Filter {
-                        op,
-                        name: format!("{name} [final groups]"),
-                    };
-                    return Ok(GroupingOutput::Complete(
-                        out,
-                        crate::engine::steps::step_profile_node(&filter, node),
-                    ));
-                }
+                )?
+            {
+                let StreamStep::Filter { mut op, name } = output_steps.remove(0) else {
+                    unreachable!()
+                };
+                op.metrics = filter_metrics.expect("filter metrics");
+                let filter = StreamStep::Filter {
+                    op,
+                    name: format!("{name} [final groups]"),
+                };
+                return Ok(GroupingOutput::Complete(
+                    out,
+                    crate::engine::steps::step_profile_node(&filter, node),
+                ));
             }
         } else if agg_exec_inner.mode == HashAggMode::Partial
             && ctx.worker_shard.is_some()
@@ -527,17 +526,16 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
             && keep_dictionaries.is_none()
             && dictionaries.is_empty()
             && deferred_fd.is_none()
-        {
-            if let Some((out, node, _)) = super::ranges::try_execute(
+            && let Some((out, node, _)) = super::ranges::try_execute(
                 &source,
                 &agg_exec_inner,
                 req.aggr_exprs,
                 None,
                 &req.operator,
                 ctx,
-            )? {
-                return Ok(GroupingOutput::Complete(out, node));
-            }
+            )?
+        {
+            return Ok(GroupingOutput::Complete(out, node));
         }
     }
 
@@ -551,40 +549,35 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         && deferred_fd.is_none()
         && dictionaries.is_empty()
         && !nonowner_global
-    {
-        if let Some((scan_aggs, partial_schema)) =
+        && let Some((scan_aggs, partial_schema)) =
             compile_pushed_scan_aggregates(&agg_exec_inner, &eff_input_schema)
-        {
-            if let PipelineSource::Table {
-                morsels: goose_vector::ScanMorsels::Fixed(ref mut morsels),
-                ref mut output_schema,
-                ..
-            } = source
-            {
-                if !morsels.is_empty() {
-                    let upgraded: Option<Vec<_>> = morsels
-                        .iter()
-                        .map(|m| m.with_pushed_aggregates(&scan_aggs, Arc::clone(&partial_schema)))
-                        .collect();
-                    if let Some(new_morsels) = upgraded {
-                        *morsels = new_morsels;
-                        *output_schema = Arc::clone(&partial_schema);
-                        if agg_exec_inner.mode == HashAggMode::Single {
-                            agg_exec_inner = HashAggExec::new(
-                                Vec::new(),
-                                req.aggr_exprs,
-                                &partial_schema,
-                                HashAggMode::Final,
-                                Arc::clone(&agg_exec_inner.output_schema),
-                                ctx.config.aggregate_partitions(),
-                                Arc::clone(&metrics),
-                            )?
-                            .with_memory_pool(ctx.memory_pool.as_ref());
-                        } else {
-                            pushed_partial_passthru = true;
-                        }
-                    }
-                }
+        && let PipelineSource::Table {
+            morsels: goose_vector::ScanMorsels::Fixed(ref mut morsels),
+            ref mut output_schema,
+            ..
+        } = source
+        && !morsels.is_empty()
+    {
+        let upgraded: Option<Vec<_>> = morsels
+            .iter()
+            .map(|m| m.with_pushed_aggregates(&scan_aggs, Arc::clone(&partial_schema)))
+            .collect();
+        if let Some(new_morsels) = upgraded {
+            *morsels = new_morsels;
+            *output_schema = Arc::clone(&partial_schema);
+            if agg_exec_inner.mode == HashAggMode::Single {
+                agg_exec_inner = HashAggExec::new(
+                    Vec::new(),
+                    req.aggr_exprs,
+                    &partial_schema,
+                    HashAggMode::Final,
+                    Arc::clone(&agg_exec_inner.output_schema),
+                    ctx.config.aggregate_partitions(),
+                    Arc::clone(&metrics),
+                )?
+                .with_memory_pool(ctx.memory_pool.as_ref());
+            } else {
+                pushed_partial_passthru = true;
             }
         }
     }
@@ -657,17 +650,16 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
                     .memory_pool
                     .as_ref()
                     .is_none_or(|p| !p.is_bounded() || ctx.spill_runtime.is_some())
-        }) {
-            if let Some(order) = fd.rank_order(&agg_exec.output_schema, order, &slots) {
-                out_batches = rank_before_recovery(
-                    out_batches,
-                    agg_exec.output_schema.clone(),
-                    order,
-                    fetch,
-                    ctx,
-                )?;
-                prefix = Some(fetch);
-            }
+        }) && let Some(order) = fd.rank_order(&agg_exec.output_schema, order, &slots)
+        {
+            out_batches = rank_before_recovery(
+                out_batches,
+                agg_exec.output_schema.clone(),
+                order,
+                fetch,
+                ctx,
+            )?;
+            prefix = Some(fetch);
         }
         out_batches = reconstruct_deferred_fd_batches(
             fd,
@@ -751,7 +743,7 @@ fn try_enable_narrow_decimal_scan(
     input_schema: &Schema,
 ) {
     let PipelineSource::Table {
-        morsels: goose_vector::ScanMorsels::Fixed(ref mut morsels),
+        morsels: goose_vector::ScanMorsels::Fixed(morsels),
         ..
     } = source
     else {

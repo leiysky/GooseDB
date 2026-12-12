@@ -18,9 +18,6 @@ use std::sync::Arc;
 use goose_exec::*;
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
-use goose_ir::col;
-use goose_ir::count_star;
-use goose_ir::sum;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::JoinType;
@@ -29,6 +26,9 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
+use goose_ir::col;
+use goose_ir::count_star;
+use goose_ir::sum;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -302,12 +302,12 @@ fn subquery_join_charges_build_and_probe_while_both_inputs_are_live() {
 #[test]
 fn memory_pool_enforces_limit_and_releases_across_stateful_operators() {
     use goose_exec::MemoryPool;
-    use goose_ir::count;
-    use goose_ir::sum;
     use goose_ir::ErrorCode;
     use goose_ir::SortExpr;
     use goose_ir::WindowExpr;
     use goose_ir::WindowFunc;
+    use goose_ir::count;
+    use goose_ir::sum;
 
     let n = 4_000_i64;
     let schema = Schema::new(vec![
@@ -451,10 +451,10 @@ fn memory_pool_enforces_limit_and_releases_across_stateful_operators() {
 
 #[test]
 fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
-    use goose_ir::count;
     use goose_ir::AggFunc;
     use goose_ir::ErrorCode;
     use goose_ir::Expr;
+    use goose_ir::count;
 
     // Part A: > 4,096 distinct 64-byte UTF-8 groups trigger adaptive promotion across P
     // partitions. Shared StringArena Arc slabs must be deduplicated across partitions so a
@@ -2699,11 +2699,13 @@ fn abandoned_tail_queues_stop_peers_and_release_prepaid_memory() {
                 execute_physical_plan(&plan, &ctx)
             }));
             match mode {
-                Failure::Error => assert!(result
-                    .unwrap()
-                    .unwrap_err()
-                    .message
-                    .contains("forced tail error")),
+                Failure::Error => assert!(
+                    result
+                        .unwrap()
+                        .unwrap_err()
+                        .message
+                        .contains("forced tail error")
+                ),
                 Failure::Panic => assert!(result.is_err()),
                 Failure::Cancel => assert_eq!(
                     result.unwrap().unwrap_err().code,

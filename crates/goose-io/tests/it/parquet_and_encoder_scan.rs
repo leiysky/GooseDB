@@ -17,8 +17,6 @@ use std::sync::Arc;
 use goose_io::credentials::StorageCredentials;
 use goose_io::write_parquet_file;
 use goose_io::*;
-use goose_ir::col;
-use goose_ir::lit;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
@@ -26,11 +24,13 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::col;
+use goose_ir::lit;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use crate::common::sample_batch;
 use crate::common::TestDir;
+use crate::common::sample_batch;
 
 #[test]
 fn test_parquet_round_trip_sub_rg_morsels_and_pruning() {
@@ -624,7 +624,7 @@ fn test_zstd_native_fast_page_scanner_filter_and_gather() {
         let mut rgw = fw.next_row_group().unwrap();
         {
             let mut cw = rgw.next_column().unwrap().unwrap();
-            if let ColumnWriter::ByteArrayColumnWriter(ref mut w) = cw.untyped() {
+            if let ColumnWriter::ByteArrayColumnWriter(w) = cw.untyped() {
                 let vals: Vec<ByteArray> = (0..500)
                     .map(|i| ByteArray::from(format!("TAG_{}", i % 5).as_str()))
                     .collect();
@@ -998,11 +998,12 @@ async fn local_parquet_and_stage_scans_leave_process_cache_unopened() {
     // 2. Local Hive-partitioned directory via open_locations.
     let hive_src = ParquetTableSource::open_locations(
         "hive_sales",
-        vec![dir
-            .path()
-            .join("part=*/*.parquet")
-            .to_string_lossy()
-            .into_owned()],
+        vec![
+            dir.path()
+                .join("part=*/*.parquet")
+                .to_string_lossy()
+                .into_owned(),
+        ],
         StorageCredentials::default(),
     )
     .unwrap();

@@ -20,7 +20,6 @@ use std::sync::Arc;
 
 use goose_ir::Schema;
 use goose_ir::SinkSpec;
-use goose_vector::install_wire_chunk_compression;
 use goose_vector::RowVector;
 use goose_vector::SinkCommitInfo;
 use goose_vector::SinkDriverWriter;
@@ -31,6 +30,7 @@ use goose_vector::VectorError;
 use goose_vector::WireChunkCompression;
 use goose_vector::WireGrantEntry;
 use goose_vector::WorkerStorageProvider;
+use goose_vector::install_wire_chunk_compression;
 
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
@@ -38,6 +38,9 @@ use crate::format_spi::FormatRegistry;
 use crate::iceberg::compact::execute_compaction_group_location;
 use crate::iceberg::decode_compaction_task_json;
 use crate::iceberg::encode_compaction_outcome_json;
+use crate::sink::DriverSinkOutcome;
+use crate::sink::DriverSinkWriter;
+use crate::sink::SinkConfig;
 use crate::sink::cleanup_aborted_remote_sink;
 use crate::sink::cleanup_staging_dir;
 use crate::sink::commit_sink;
@@ -48,9 +51,6 @@ use crate::sink::prepare_remote_sink;
 use crate::sink::sink_spec_to_config;
 use crate::sink::staging_dir_for_location;
 use crate::sink::validate_sink_run_id;
-use crate::sink::DriverSinkOutcome;
-use crate::sink::DriverSinkWriter;
-use crate::sink::SinkConfig;
 
 impl SinkDriverWriter for DriverSinkWriter {
     fn set_memory_reservations(&mut self, reservations: goose_vector::SinkMemoryReservations) {
@@ -479,12 +479,12 @@ mod tests {
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
+    use goose_vector::COMPRESSED_CHUNK_FLAG;
+    use goose_vector::RowVector;
+    use goose_vector::Vector;
     use goose_vector::decode_row_vector_chunk;
     use goose_vector::encode_row_vector_chunk;
     use goose_vector::encode_row_vector_chunk_compressed;
-    use goose_vector::RowVector;
-    use goose_vector::Vector;
-    use goose_vector::COMPRESSED_CHUNK_FLAG;
 
     use super::*;
 

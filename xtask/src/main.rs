@@ -120,8 +120,7 @@ fn execute() -> Result<(), String> {
     }
 }
 
-const USAGE: &str =
-    "Usage: cargo x check [args...] | test [args...] | lint [--fix] | policy | bench [args...] | tpchgen [args...]";
+const USAGE: &str = "Usage: cargo x check [args...] | test [args...] | lint [--fix] | policy | bench [args...] | tpchgen [args...]";
 
 fn main() -> ExitCode {
     match execute() {

@@ -20,11 +20,11 @@ use std::fmt::Write;
 use goose_ir::stats::Estimate;
 use goose_ir::timeline::OperatorCost;
 
-use super::cardinality::q_error;
 use super::ExecutionProfile;
 use super::ExecutionProfileNode;
 use super::MetricsSnapshot;
 use super::ProfileOperatorKind;
+use super::cardinality::q_error;
 
 pub(super) type Estimates<'a> =
     HashMap<*const ExecutionProfileNode, (Option<Estimate<f64>>, Option<&'a str>)>;
@@ -350,18 +350,19 @@ impl Tree<'_, '_> {
             } else {
                 ("├── ", "│   ")
             };
-            if i == node.children.len() && self.profile.shuffle.is_some() {
-                if let ProfileOperatorKind::ExchangeSource { exchange_id } = node.kind {
-                    writeln!(
-                        self.out,
-                        "{prefix}{branch}ShuffleExchange (exchange {exchange_id})"
-                    )
-                    .unwrap();
-                    let stage_prefix = format!("{prefix}{continuation}");
-                    self.exchange(exchange_id, &stage_prefix, false);
-                    self.node(child, &stage_prefix, "└── ", "    ");
-                    continue;
-                }
+            if i == node.children.len()
+                && self.profile.shuffle.is_some()
+                && let ProfileOperatorKind::ExchangeSource { exchange_id } = node.kind
+            {
+                writeln!(
+                    self.out,
+                    "{prefix}{branch}ShuffleExchange (exchange {exchange_id})"
+                )
+                .unwrap();
+                let stage_prefix = format!("{prefix}{continuation}");
+                self.exchange(exchange_id, &stage_prefix, false);
+                self.node(child, &stage_prefix, "└── ", "    ");
+                continue;
             }
             self.node(child, &prefix, branch, continuation);
         }
@@ -419,10 +420,12 @@ mod tests {
         assert_eq!(sum.self_cpu_ns, Some(30));
         assert_eq!(sum.waits_ns["exchange"], 30);
         assert!(local_cost(&merged, |id| (id == 10).then(OperatorCost::default)).is_none());
-        assert!(local_cost(&merged, |_| Some(OperatorCost::default()))
-            .unwrap()
-            .self_cpu_ns
-            .is_none());
+        assert!(
+            local_cost(&merged, |_| Some(OperatorCost::default()))
+                .unwrap()
+                .self_cpu_ns
+                .is_none()
+        );
         merged.merge_from(&MetricsSnapshot {
             rows_in: 1,
             ..Default::default()

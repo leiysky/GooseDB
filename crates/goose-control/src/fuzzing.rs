@@ -20,8 +20,8 @@
 
 use std::future::Future;
 use std::io;
-use std::pin::pin;
 use std::pin::Pin;
+use std::pin::pin;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -30,9 +30,9 @@ use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::io::ReadBuf;
 
+use crate::http_protocol::Authority;
 use crate::http_protocol::is_header_name_byte;
 use crate::http_protocol::read_http_request;
-use crate::http_protocol::Authority;
 
 /// Requests parsed from one input; later requests use bytes pipelined after earlier ones.
 const MAX_PIPELINED_REQUESTS: usize = 4;
@@ -64,10 +64,12 @@ pub fn fuzz_once(data: &[u8]) {
                     "accepted path {:?}",
                     request.path
                 );
-                assert!(request
-                    .headers
-                    .keys()
-                    .all(|key| !key.is_empty() && key.bytes().all(is_header_name_byte)));
+                assert!(
+                    request
+                        .headers
+                        .keys()
+                        .all(|key| !key.is_empty() && key.bytes().all(is_header_name_byte))
+                );
                 assert!(!request.headers.contains_key("transfer-encoding"));
                 let declared = request
                     .headers

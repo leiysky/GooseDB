@@ -15,9 +15,9 @@
 use std::path::Path;
 use std::process::Command;
 
+use crate::common::CliFixture;
 use crate::common::pipe;
 use crate::common::start_server;
-use crate::common::CliFixture;
 
 fn command(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_goose"));
@@ -48,9 +48,11 @@ fn embedded_cli_keeps_workspace_temp_tables_and_typed_stdin_in_one_session() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .any(|line| line == r#"{"n":25}"#));
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == r#"{"n":25}"#)
+    );
     let data = pipe(
         command(&home.0),
         &[
@@ -471,9 +473,11 @@ fn piped_read_reports_file_error_once_and_continues() {
         1,
         "{diagnostic}"
     );
-    assert!(String::from_utf8(result.stdout)
-        .unwrap()
-        .contains(r#"{"answer":42}"#));
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains(r#"{"answer":42}"#)
+    );
 }
 
 #[test]
@@ -541,15 +545,19 @@ fn bare_command_and_timing_work_without_a_terminal() {
     let fixture = CliFixture::new();
     let bare = command(&fixture.0).output().unwrap();
     assert!(bare.status.success());
-    assert!(String::from_utf8(bare.stdout)
-        .unwrap()
-        .contains("goose sql"));
+    assert!(
+        String::from_utf8(bare.stdout)
+            .unwrap()
+            .contains("goose sql")
+    );
     std::fs::create_dir(fixture.0.join("events")).unwrap();
     let directory = command(&fixture.0).arg("./events").output().unwrap();
     assert!(!directory.status.success());
-    assert!(String::from_utf8(directory.stderr)
-        .unwrap()
-        .contains("goose sql <directory>"));
+    assert!(
+        String::from_utf8(directory.stderr)
+            .unwrap()
+            .contains("goose sql <directory>")
+    );
     for fmt in [
         "box", "table", "markdown", "json", "jsonl", "csv", "tsv", "line",
     ] {
@@ -608,11 +616,13 @@ mount fixture sample "tpch"
     assert!(!output.contains("credential-canary") && !output.contains("missing-file"));
     let plan: serde_json::Value = serde_json::from_str(&output).unwrap();
     assert_eq!(plan["mounts"][0]["auth"], "secret.sales");
-    assert!(plan["mounts"][1]["tables"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v == "nation"));
+    assert!(
+        plan["mounts"][1]["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "nation")
+    );
     assert_eq!(
         run(&["check", "--posture", "remote"]).status.code(),
         Some(1)
@@ -626,8 +636,8 @@ mount fixture sample "tpch"
     assert!(formatted.find("  secret =").unwrap() < formatted.find("  key_id =").unwrap());
     #[cfg(unix)]
     {
-        use std::os::unix::fs::symlink;
         use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::symlink;
         std::fs::write(&path, source).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let link = home.0.join("linked");
@@ -650,7 +660,11 @@ fn temporary_settings_restore_the_loaded_value() {
         "set stage_execution_mode = \"interactive\"\n",
     )
     .unwrap();
-    let result=pipe(command(&home.0), &["sql"], ".settings stage_execution_mode\nset stage_execution_mode = \"batch\";\n.settings stage_execution_mode\nunset stage_execution_mode;\n.settings stage_execution_mode\n");
+    let result = pipe(
+        command(&home.0),
+        &["sql"],
+        ".settings stage_execution_mode\nset stage_execution_mode = \"batch\";\n.settings stage_execution_mode\nunset stage_execution_mode;\n.settings stage_execution_mode\n",
+    );
     assert_eq!(
         result.matches("interactive\" (Goosefile)").count(),
         2,

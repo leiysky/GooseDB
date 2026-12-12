@@ -17,7 +17,7 @@
 # `cargo fuzz` from this directory (see README.md).
 
 [package]
-edition = "2021"
+edition = "2024"
 license = "Apache-2.0"
 name = "goose-fuzz"
 publish = false

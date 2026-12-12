@@ -13,7 +13,6 @@
 // limitations under the License.
 
 //! Fuse a consumed, uncorrelated IN mark into a probe-side selection.
-use goose_ir::UnaryOp;
 use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
 
@@ -21,6 +20,7 @@ use super::*;
 use crate::error::ExecError;
 use crate::operators::hash_join::lookup::KeyScratch;
 use crate::operators::hash_join::lookup::Lookup;
+use crate::planner::filter_lineage::FusedNotInPlan;
 
 pub(super) struct Spec<'a> {
     plan: &'a PhysicalPlan,
@@ -33,56 +33,14 @@ pub(super) struct Spec<'a> {
 
 impl<'a> Spec<'a> {
     pub(super) fn new(plan: &'a PhysicalPlan) -> Option<Self> {
-        let PhysicalPlan::Filter {
-            input,
-            predicate:
-                Expr::UnaryExpr {
-                    op: UnaryOp::Not,
-                    expr,
-                    ..
-                },
-        } = plan
-        else {
-            return None;
-        };
-        let PhysicalPlan::HashJoin {
-            left,
-            right,
-            on,
-            join_type: JoinType::LeftMarkIn,
-            filter: None,
-            null_equals_null,
-            output_projection: None,
-            schema,
-            ..
-        } = input.as_ref()
-        else {
-            return None;
-        };
-        let [(probe, member)] = on.as_slice() else {
-            return None;
-        };
-        let ls = left.schema();
-        let rs = right.schema();
-        let marker = filter_lineage::column_index(expr, schema)?;
-        if marker != ls.len()
-            || schema.len() != marker + 1
-            || null_equals_null.iter().any(|&flag| flag)
-        {
-            return None;
-        }
-        let probe = filter_lineage::column_index(probe, &ls)?;
-        let member = filter_lineage::column_index(member, &rs)?;
-        if ls.field(probe).data_type != rs.field(member).data_type {
-            return None;
-        }
+        let matched = FusedNotInPlan::match_plan(plan)?;
         Some(Self {
-            plan,
-            left,
-            right,
-            probe,
-            member,
-            schema,
+            plan: matched.plan,
+            left: matched.left,
+            right: matched.right,
+            probe: matched.probe,
+            member: matched.member,
+            schema: matched.schema,
         })
     }
 

@@ -285,10 +285,10 @@ impl ControlPlane {
                     (lock_catalog(), prepared)
                 }
             };
-            if let PreparedStatement::Plan(plan) = &prepared {
-                if let Some(snapshot) = &plan.discovery_snapshot {
-                    self.check_discovery_snapshot(snapshot, &plan.optimized.plan)?;
-                }
+            if let PreparedStatement::Plan(plan) = &prepared
+                && let Some(snapshot) = &plan.discovery_snapshot
+            {
+                self.check_discovery_snapshot(snapshot, &plan.optimized.plan)?;
             }
             let stage_create = !read_only && prepared.can_stage_create();
             let _exclusive =
@@ -397,7 +397,9 @@ impl ControlPlane {
                         pool::AcquireOutcome::Leased(lease) => Some(lease),
                         pool::AcquireOutcome::TimedOut if pool.cfg.local_fallback_on_timeout => {
                             let ctx = if is_retry { " during retry" } else { "" };
-                            log::warn!("Worker provisioning timed out{ctx} for query {query_id}; falling back to local execution");
+                            log::warn!(
+                                "Worker provisioning timed out{ctx} for query {query_id}; falling back to local execution"
+                            );
                             None
                         }
                         pool::AcquireOutcome::TimedOut => {
@@ -839,19 +841,17 @@ impl ControlPlane {
                     "estimated_scan_bytes":est_bytes,"route":routing_mode})
             });
             if let (Some(roster), ExecutionMode::DistributedTcp { worker_addrs }) = (&roster, &mode)
+                && roster.iter().any(|w| w.offline_reason.is_some())
+                && worker_addrs.len() < roster.len()
             {
-                if roster.iter().any(|w| w.offline_reason.is_some())
-                    && worker_addrs.len() < roster.len()
-                {
-                    goose_io::execution_log::warning("worker_unavailable_at_dispatch", || {
-                        serde_json::json!({
-                            "job_id":query_id,"registered_workers":roster.len(),"selected_workers":worker_addrs.len(),
-                            "unavailable":roster.iter().filter_map(|w| w.offline_reason.map(|reason| serde_json::json!({
-                                "worker_id":w.worker_id,"reason":reason
-                            }))).collect::<Vec<_>>()
-                        })
-                    });
-                }
+                goose_io::execution_log::warning("worker_unavailable_at_dispatch", || {
+                    serde_json::json!({
+                        "job_id":query_id,"registered_workers":roster.len(),"selected_workers":worker_addrs.len(),
+                        "unavailable":roster.iter().filter_map(|w| w.offline_reason.map(|reason| serde_json::json!({
+                            "worker_id":w.worker_id,"reason":reason
+                        }))).collect::<Vec<_>>()
+                    })
+                });
             }
             *chosen_route = routing_mode;
             if track_job {
@@ -863,17 +863,16 @@ impl ControlPlane {
                     .routed(query_id, routing_mode, count, Some(est_bytes))?;
             }
             let mut exec_cfg = guard.config().clone().with_execution_mode(mode);
-            if let ExecutionMode::DistributedTcp { worker_addrs } = &exec_cfg.execution_mode {
-                if let Some(min_cores) = self
+            if let ExecutionMode::DistributedTcp { worker_addrs } = &exec_cfg.execution_mode
+                && let Some(min_cores) = self
                     .cluster
                     .healthy_workers()
                     .iter()
                     .filter(|w| worker_addrs.contains(&w.rpc_addr))
                     .map(|w| w.cpu_cores)
                     .min()
-                {
-                    exec_cfg.distributed_worker_cores = Some(min_cores);
-                }
+            {
+                exec_cfg.distributed_worker_cores = Some(min_cores);
             }
             if goose_io::execution_log::enabled() {
                 exec_cfg.dispatch_observer = Some(goose_exec::config::DispatchObserver {
@@ -1048,39 +1047,39 @@ impl ControlPlane {
                 join_trace.1.append_to(out, scans);
             };
         // Handle EXPLAIN / EXPLAIN VERBOSE without executing
-        if let Some((verbose, analyze)) = explain_mode {
-            if !analyze {
-                let (logical_tree, opt_tree, phys_tree) = render_plans();
-                let mut explain_text = format!(
-                    "== Logical Plan ==\n{logical_tree}\n== Optimized Logical Plan ==\n{opt_tree}\n== Physical Plan ({routing_mode:?}) ==\n{phys_tree}\n"
-                );
-                if verbose {
-                    let mut search = String::new();
-                    write_search(&mut search, &Default::default());
-                    explain_text.push_str(&goose_io::redact_uri_in_text(&search));
-                    explain_text.push_str("\n== RBO Rule Trace ==\n");
-                    for t in &rbo_trace {
-                        if t.changed {
-                            explain_text.push_str(&format!(
-                                "[iter {}] {} APPLIED:\n{}\n",
-                                t.iteration, t.rule_name, t.plan_tree
-                            ));
-                        }
+        if let Some((verbose, analyze)) = explain_mode
+            && !analyze
+        {
+            let (logical_tree, opt_tree, phys_tree) = render_plans();
+            let mut explain_text = format!(
+                "== Logical Plan ==\n{logical_tree}\n== Optimized Logical Plan ==\n{opt_tree}\n== Physical Plan ({routing_mode:?}) ==\n{phys_tree}\n"
+            );
+            if verbose {
+                let mut search = String::new();
+                write_search(&mut search, &Default::default());
+                explain_text.push_str(&goose_io::redact_uri_in_text(&search));
+                explain_text.push_str("\n== RBO Rule Trace ==\n");
+                for t in &rbo_trace {
+                    if t.changed {
+                        explain_text.push_str(&format!(
+                            "[iter {}] {} APPLIED:\n{}\n",
+                            t.iteration, t.rule_name, t.plan_tree
+                        ));
                     }
                 }
-                let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                return Ok((
-                    QueryExecutionResponse {
-                        logical_plan: logical_tree,
-                        optimized_plan: opt_tree,
-                        physical_plan: phys_tree,
-                        rbo_trace,
-                        explain_text: Some(explain_text),
-                        ..QueryExecutionResponse::empty(query_id, routing_mode, wall_ms)
-                    },
-                    None,
-                ));
             }
+            let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return Ok((
+                QueryExecutionResponse {
+                    logical_plan: logical_tree,
+                    optimized_plan: opt_tree,
+                    physical_plan: phys_tree,
+                    rbo_trace,
+                    explain_text: Some(explain_text),
+                    ..QueryExecutionResponse::empty(query_id, routing_mode, wall_ms)
+                },
+                None,
+            ));
         }
 
         phys_plan.register_scan_progress(&exec_cfg.scan_byte_budget, &catalog_snapshot);
@@ -1169,10 +1168,10 @@ impl ControlPlane {
             )
         };
         let post_exec_t0 = fastant::Instant::now();
-        if let Some(commit) = &staged_commit {
-            if let Some(error) = commit.refresh_error.lock().take() {
-                return Err(error);
-            }
+        if let Some(commit) = &staged_commit
+            && let Some(error) = commit.refresh_error.lock().take()
+        {
+            return Err(error);
         }
         if let Some(spec) = temp_sink {
             let (_, info) = self
@@ -1273,7 +1272,9 @@ impl ControlPlane {
 }
 
 fn stateless_temp_error() -> ControlError {
-    ControlError::invalid_sql("Stateless HTTP serve does not persist temporary tables across requests. Use a WITH CTE or write to a mounted .goose or Iceberg table")
+    ControlError::invalid_sql(
+        "Stateless HTTP serve does not persist temporary tables across requests. Use a WITH CTE or write to a mounted .goose or Iceberg table",
+    )
 }
 
 fn retry_workers(

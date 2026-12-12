@@ -16,19 +16,19 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use goose_io::mounts::MountKind;
-use goose_io::sample::SampleDataset;
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
+use goose_io::mounts::MountKind;
+use goose_io::sample::SampleDataset;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 
-use super::metadata::format_ir_data_type;
-use super::runtime::rows_batch;
 use super::SessionContext;
 use super::TableStorageOwnership;
+use super::metadata::format_ir_data_type;
+use super::runtime::rows_batch;
 use crate::DataFrameError;
 
 /// Returns whether the qualified name belongs to the read-only SQL metadata namespace.

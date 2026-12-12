@@ -20,9 +20,9 @@ use bytes::Bytes;
 use bytes::BytesMut;
 
 use super::CachingObjectStore;
-use crate::object_store::ObjectReadMetadata;
 use crate::ByteRange;
 use crate::IoError;
+use crate::object_store::ObjectReadMetadata;
 
 // The suffix can start in the middle of a hot page. Its own record identifies
 // the object version and total length from the same response as the bytes.
@@ -124,16 +124,15 @@ impl CachingObjectStore {
             .get()
             .is_none_or(|(cache, _)| cache.startup_mode() == cache2::StartupMode::Warm);
         let mut admission_rejected = false;
-        if leased.is_some() || probe.is_none() || recovered {
-            if let Some((meta, bytes)) = self
+        if (leased.is_some() || probe.is_none() || recovered)
+            && let Some((meta, bytes)) = self
                 .cached_suffix(key, &cache_key, max_bytes, leased, &mut admission_rejected)
                 .await?
-            {
-                if let Some(probe) = probe.filter(|_| leased.is_none()) {
-                    self.publish_lease(probe, meta);
-                }
-                return Ok(Some((meta, bytes)));
+        {
+            if let Some(probe) = probe.filter(|_| leased.is_none()) {
+                self.publish_lease(probe, meta);
             }
+            return Ok(Some((meta, bytes)));
         }
         let Some((meta, bytes)) = self
             .read_after_lookup(

@@ -277,7 +277,7 @@ pub(super) async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
 
     match headers.get("host") {
         Some(host) if Authority::parse(host).is_none() => {
-            return Err(HttpFrameError::BadRequest("Invalid Host header".into()))
+            return Err(HttpFrameError::BadRequest("Invalid Host header".into()));
         }
         None if is_http_11 => return Err(HttpFrameError::BadRequest("Missing Host header".into())),
         _ => {}
@@ -295,7 +295,7 @@ pub(super) async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
         Some(_) => {
             return Err(HttpFrameError::BadRequest(
                 "Invalid HTTP Content-Length".into(),
-            ))
+            ));
         }
     };
     if content_len > MAX_HTTP_BODY_BYTES {

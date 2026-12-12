@@ -302,6 +302,25 @@ impl PhysicalPlan {
         self.delivered_ordering().is_some()
     }
 
+    /// True when this node is a bare unpartitioned, unordered `ROW_NUMBER()` window
+    /// that can execute as a streaming step without buffering input.
+    pub(crate) fn streams_row_numbers(&self) -> bool {
+        matches!(
+            self,
+            Self::Window {
+                window_exprs,
+                partition_limit: None,
+                ..
+            } if matches!(
+                window_exprs.as_slice(),
+                [w] if w.func == goose_ir::WindowFunc::RowNumber
+                    && w.partition_by.is_empty()
+                    && w.order_by.is_empty()
+                    && w.filter.is_none()
+            )
+        )
+    }
+
     pub(super) fn ordered_on(&self, keys: &[SortExpr]) -> bool {
         self.delivered_ordering()
             .is_some_and(|order| OrderKey::satisfies(&order, keys, &self.schema()))

@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::alloc::Layout;
 use std::alloc::alloc;
 use std::alloc::alloc_zeroed;
 use std::alloc::dealloc;
 use std::alloc::handle_alloc_error;
-use std::alloc::Layout;
 use std::ops::Deref;
 use std::ops::DerefMut;
 use std::ptr::NonNull;
@@ -854,9 +854,11 @@ mod tests {
         });
         assert!(out.is_none());
         assert_eq!(seen, [0, 1, 2]);
-        assert!(AlignedBuffer::<u64>::try_from_fn(0, |_| unreachable!())
-            .unwrap()
-            .is_empty());
+        assert!(
+            AlignedBuffer::<u64>::try_from_fn(0, |_| unreachable!())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

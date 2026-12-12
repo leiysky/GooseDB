@@ -24,9 +24,9 @@ use goose_vector::ShuffleSegmentId;
 use goose_vector::ShuffleSegmentWriter;
 use goose_vector::ShuffleStore;
 
+use super::DistributedError;
 use super::protocol::ChunkPayload;
 use super::protocol::ChunkRun;
-use super::DistributedError;
 use crate::ExecError;
 use crate::MemoryPool;
 use crate::MemoryReservation;
@@ -530,11 +530,7 @@ fn entry_span(directory: &[u64], buckets: Option<&[u16]>) -> Range<u64> {
     let (first, end) = spans.fold((u64::MAX, 0), |(first, end), span| {
         (first.min(span.start), end.max(span.end))
     });
-    if first < end {
-        first..end
-    } else {
-        0..0
-    }
+    if first < end { first..end } else { 0..0 }
 }
 
 impl Segment {
@@ -1138,15 +1134,17 @@ mod tests {
         let mut corrupt_prefix = vec![0u8; HEADER];
         corrupt_prefix[..8].copy_from_slice(MAGIC);
         corrupt_prefix[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(Segment::open_with_prefix_for_buckets(
-            &store,
-            58,
-            run(1, 0, FRAMES),
-            &pool,
-            (HEADER as u64, corrupt_prefix),
-            Some(&buckets),
-        )
-        .is_err());
+        assert!(
+            Segment::open_with_prefix_for_buckets(
+                &store,
+                58,
+                run(1, 0, FRAMES),
+                &pool,
+                (HEADER as u64, corrupt_prefix),
+                Some(&buckets),
+            )
+            .is_err()
+        );
 
         drop(full);
         assert_eq!(unbounded.reserved_bytes(), 0);

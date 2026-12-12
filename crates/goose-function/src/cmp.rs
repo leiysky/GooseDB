@@ -16,10 +16,10 @@
 
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
-use goose_vector::eval_binary as vec_eval_binary;
-use goose_vector::eval_unary_not as vec_eval_unary_not;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
+use goose_vector::eval_binary as vec_eval_binary;
+use goose_vector::eval_unary_not as vec_eval_unary_not;
 
 use crate::error::FunctionError;
 
@@ -157,14 +157,15 @@ pub fn eval_distinct(
     rhs: &Vector,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<Vector, FunctionError> {
-    if let (Vector::Constant(left), Vector::Constant(right)) = (lhs, rhs) {
-        if lhs.len() == rhs.len() && active.is_none_or(SelectivityVector::is_all_selected) {
-            let equal = constant_not_distinct(&left.value, &right.value)?;
-            return Ok(Vector::new_constant(
-                goose_ir::ScalarValue::Boolean(equal == (op == BinaryOp::IsNotDistinctFrom)),
-                lhs.len(),
-            ));
-        }
+    if let (Vector::Constant(left), Vector::Constant(right)) = (lhs, rhs)
+        && lhs.len() == rhs.len()
+        && active.is_none_or(SelectivityVector::is_all_selected)
+    {
+        let equal = constant_not_distinct(&left.value, &right.value)?;
+        return Ok(Vector::new_constant(
+            goose_ir::ScalarValue::Boolean(equal == (op == BinaryOp::IsNotDistinctFrom)),
+            lhs.len(),
+        ));
     }
     let selected = eval_distinct_selection(op, lhs, rhs, active)?;
     let len = selected.len();

@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use arrow_array::cast::AsArray;
 use arrow_array::Array;
 use arrow_array::BinaryArray;
 use arrow_array::StructArray;
+use arrow_array::cast::AsArray;
 use arrow_schema::DataType as ArrowType;
 use goose_ir::VariantBuilder;
 use goose_vector::VariantVectorBuilder;

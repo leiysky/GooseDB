@@ -23,8 +23,8 @@ use goose_sql::SqlStatement;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::ddl::ddl_status_schema;
 use super::SessionContext;
+use super::ddl::ddl_status_schema;
 use crate::error::DataFrameError;
 
 impl SessionContext {

@@ -17,14 +17,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fastant::Instant;
+use goose_bench::BenchError;
 use goose_bench::next_arg;
 use goose_bench::parse_next_arg;
-use goose_bench::BenchError;
 use goose_dataframe::SessionContext;
+use goose_exec::ExecutionConfig;
 use goose_exec::metrics::ExecutionProfile;
 use goose_exec::metrics::ExecutionProfileNode;
-use goose_exec::ExecutionConfig;
-use goose_io::write_parquet_file;
 use goose_io::CoalesceOptions;
 use goose_io::ObjectStore;
 use goose_io::ObjectStoreMetricsSnapshot;
@@ -35,17 +34,18 @@ use goose_io::SimulatedObjectStore;
 use goose_io::SimulatedObjectStoreConfig;
 use goose_io::StreamingParquetWriter;
 use goose_io::TableSource;
-use goose_ir::civil_from_days;
-use goose_ir::days_from_civil;
+use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::civil_from_days;
+use goose_ir::days_from_civil;
+use goose_test_utils::fixtures::SplitMixRng as FastRng;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::i32_col;
 use goose_test_utils::fixtures::i64_col;
 use goose_test_utils::fixtures::str_col;
-use goose_test_utils::fixtures::SplitMixRng as FastRng;
 use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::StringViewBuilder;
@@ -714,20 +714,22 @@ where
     let err_ref = &err_slot;
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(move || loop {
-                let s = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if s >= shards {
-                    break;
-                }
-                if err_ref.lock().is_some() {
-                    break;
-                }
-                if let Err(e) = f_ref(s) {
-                    let mut guard = err_ref.lock();
-                    if guard.is_none() {
-                        *guard = Some(e);
+            scope.spawn(move || {
+                loop {
+                    let s = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if s >= shards {
+                        break;
                     }
-                    break;
+                    if err_ref.lock().is_some() {
+                        break;
+                    }
+                    if let Err(e) = f_ref(s) {
+                        let mut guard = err_ref.lock();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        break;
+                    }
                 }
             });
         }
@@ -1315,7 +1317,7 @@ fn parse_args() -> exn::Result<Args, BenchError> {
                         return Err(BenchError::internal(format!(
                             "Invalid --io-mode '{other}' (expected naive|optimized|both)"
                         ))
-                        .into())
+                        .into());
                     }
                 };
             }
@@ -1591,10 +1593,10 @@ fn run_object_store_sim_benchmark(
     let mut reports = Vec::new();
 
     for q in SSB_QUERIES {
-        if let Some(filter) = &args.query_filter {
-            if !filter.iter().any(|f| f.eq_ignore_ascii_case(q.id)) {
-                continue;
-            }
+        if let Some(filter) = &args.query_filter
+            && !filter.iter().any(|f| f.eq_ignore_ascii_case(q.id))
+        {
+            continue;
         }
         total_queries += 1;
 
@@ -1824,10 +1826,10 @@ fn main() -> exn::Result<(), BenchError> {
         .map_err(BenchError::from_dataframe)?;
     let mut reports = Vec::new();
     for q in SSB_QUERIES {
-        if let Some(filter) = &args.query_filter {
-            if !filter.iter().any(|f| f.eq_ignore_ascii_case(q.id)) {
-                continue;
-            }
+        if let Some(filter) = &args.query_filter
+            && !filter.iter().any(|f| f.eq_ignore_ascii_case(q.id))
+        {
+            continue;
         }
 
         let logical = ctx
@@ -1961,9 +1963,11 @@ mod tests {
             assert_eq!(bounds[0].0, 0);
             assert_eq!(bounds.last().unwrap().1, rows);
             assert!(bounds.windows(2).all(|pair| pair[0].1 == pair[1].0));
-            assert!(bounds
-                .iter()
-                .all(|(start, end)| (end - start).abs_diff(rows / shards) <= 1));
+            assert!(
+                bounds
+                    .iter()
+                    .all(|(start, end)| (end - start).abs_diff(rows / shards) <= 1)
+            );
         }
     }
 

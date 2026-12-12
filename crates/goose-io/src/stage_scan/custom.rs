@@ -16,12 +16,12 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 
-use super::stage_scan_header;
 use super::CUSTOM_STAGE_SCAN;
 use super::STAGE_HEADER_LEN;
+use super::stage_scan_header;
+use crate::HttpUrlPolicy;
 use crate::error::IoError;
 use crate::format_spi::validate_driver_name;
-use crate::HttpUrlPolicy;
 
 const MAX_CUSTOM_DRIVER_NAME_LEN: usize = 64;
 const MAX_CUSTOM_LOCATION_LEN: usize = 16 * 1024;
@@ -309,27 +309,31 @@ mod tests {
                 .is_err()
         );
         let blobs = vec![Bytes::new(); MAX_CUSTOM_STAGE_BLOBS + 1];
-        assert!(encode_custom_stage_source_with_options(
-            "bcol",
-            None,
-            &BTreeMap::new(),
-            &[],
-            &blobs,
-            http
-        )
-        .is_err());
+        assert!(
+            encode_custom_stage_source_with_options(
+                "bcol",
+                None,
+                &BTreeMap::new(),
+                &[],
+                &blobs,
+                http
+            )
+            .is_err()
+        );
         let big = vec![0; MAX_CUSTOM_STAGE_PAYLOAD_BYTES + 1];
         assert!(encode_custom_stage_source("bcol", None, &big, http).is_err());
         let blobs = [Bytes::from(big)];
         let body = &blobs[0][..MAX_CUSTOM_STAGE_PAYLOAD_BYTES];
-        assert!(encode_custom_stage_source_with_options(
-            "bcol",
-            None,
-            &BTreeMap::new(),
-            body,
-            &blobs,
-            http
-        )
-        .is_err());
+        assert!(
+            encode_custom_stage_source_with_options(
+                "bcol",
+                None,
+                &BTreeMap::new(),
+                body,
+                &blobs,
+                http
+            )
+            .is_err()
+        );
     }
 }

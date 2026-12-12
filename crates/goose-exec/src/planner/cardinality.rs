@@ -13,10 +13,10 @@
 // limitations under the License.
 
 //! Physical estimates shared by join planning, aggregation and exchange filtering.
+use goose_ir::StatisticsProvider;
+use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::cardinality::DEFAULT_BASE_ROWS;
 use goose_ir::stats::literal_domain;
-use goose_ir::stats::CardinalityEstimate;
-use goose_ir::StatisticsProvider;
 
 use super::*;
 

@@ -56,10 +56,10 @@ impl RangeReply {
         if end <= first || total.is_some_and(|n| end > n) {
             exn::bail!(invalid());
         }
-        if let Some(len) = headers.get(http::header::CONTENT_LENGTH) {
-            if len.to_str().ok().and_then(number) != Some(end - first) {
-                exn::bail!(IoError::transport("HTTP range and Content-Length disagree"));
-            }
+        if let Some(len) = headers.get(http::header::CONTENT_LENGTH)
+            && len.to_str().ok().and_then(number) != Some(end - first)
+        {
+            exn::bail!(IoError::transport("HTTP range and Content-Length disagree"));
         }
         Ok(Self { first, end, total })
     }

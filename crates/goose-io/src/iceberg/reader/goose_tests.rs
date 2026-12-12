@@ -20,13 +20,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_ir::col;
-use goose_ir::lit;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::col;
+use goose_ir::lit;
 use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::ScanAggOp;
@@ -34,8 +34,8 @@ use goose_vector::ScanAggSpec;
 use goose_vector::ScanAggStateKind;
 use goose_vector::Vector;
 
-use super::goose_file::IcebergGooseMorsel;
 use super::IcebergTableSource;
+use super::goose_file::IcebergGooseMorsel;
 use crate::goose_db::GooseDb;
 use crate::goose_db::GooseFragment;
 use crate::goose_db::GooseTableSource;
@@ -50,12 +50,12 @@ use crate::iceberg::writer::IcebergTableWriter;
 use crate::iceberg::writer::PartitionConfig;
 use crate::iceberg::writer::PartitionTransform;
 use crate::parquet_reader::ParquetTableSource;
-use crate::sink::commit_sink;
-use crate::sink::staging_dir_for;
 use crate::sink::DriverSinkWriter;
 use crate::sink::SinkConfig;
 use crate::sink::SinkFormat;
 use crate::sink::SinkWriteMode;
+use crate::sink::commit_sink;
+use crate::sink::staging_dir_for;
 use crate::table_source::IoMorsel;
 use crate::table_source::ParquetMorsel;
 use crate::table_source::TableSource;
@@ -262,9 +262,10 @@ fn goose_v3_table_records_manifest_stats_and_prunes_files() {
     let (rows, stats, morsels) = scan(&src, None, &[col("id").lt(lit(100_i64))]);
     assert_eq!(stats.pruned_files, 1);
     assert_eq!(ids_of(&rows), (0..100).collect::<Vec<_>>());
-    assert!(morsels.iter().all(|m| m
-        .downcast_custom::<IcebergGooseMorsel>()
-        .is_some_and(|g| g.adapt.is_none())));
+    assert!(morsels.iter().all(|m| {
+        m.downcast_custom::<IcebergGooseMorsel>()
+            .is_some_and(|g| g.adapt.is_none())
+    }));
     assert_eq!(src.parquet_footer_reads(), 1);
 
     let (rows, _, _) = scan(&src, None, &[]);
@@ -288,11 +289,12 @@ fn sink_writes_goose_parts_and_append_follows_table_property() {
 
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
     assert_eq!(data_formats(&src), BTreeSet::from(["GOOSE".to_owned()]));
-    assert!(src
-        .try_data_files()
-        .unwrap()
-        .iter()
-        .all(|f| f.file_path.ends_with(".goose") && f.lower_bounds.contains_key(&1)));
+    assert!(
+        src.try_data_files()
+            .unwrap()
+            .iter()
+            .all(|f| f.file_path.ends_with(".goose") && f.lower_bounds.contains_key(&1))
+    );
     assert_eq!(src.write_data_format().unwrap(), IcebergDataFormat::Goose);
 
     // Project `name` while filtering on the unprojected `id`.
@@ -393,9 +395,10 @@ fn deletion_vectors_skip_whole_goose_stripes_and_filter_partial_ones() {
     assert_eq!(stats.total_row_groups, 3);
     assert_eq!(stats.pruned_row_groups, 1);
     assert_eq!(morsels.len(), 2);
-    assert!(morsels.iter().all(|m| m
-        .downcast_custom::<IcebergGooseMorsel>()
-        .is_some_and(|g| g.adapt.is_none())));
+    assert!(morsels.iter().all(|m| {
+        m.downcast_custom::<IcebergGooseMorsel>()
+            .is_some_and(|g| g.adapt.is_none())
+    }));
 
     let (rows, stats, _) = scan(&src, None, &[col("id").gte(lit(8990_i64))]);
     assert_eq!(stats.pruned_row_groups, 2);
@@ -494,9 +497,10 @@ fn renamed_and_added_columns_resolve_by_goose_field_id() {
             ScalarValue::Int64(7),
         ]]
     );
-    assert!(morsels.iter().all(|m| m
-        .downcast_custom::<IcebergGooseMorsel>()
-        .is_some_and(|g| g.adapt.is_some())));
+    assert!(morsels.iter().all(|m| {
+        m.downcast_custom::<IcebergGooseMorsel>()
+            .is_some_and(|g| g.adapt.is_some())
+    }));
     let (rows, _, _) = scan(&src, Some(&[2, 1]), &[]);
     assert_eq!(rows.len(), 50);
     assert_eq!(rows[3], vec![ScalarValue::Int64(7), ScalarValue::Int64(3)]);
@@ -507,9 +511,9 @@ fn renamed_and_added_columns_resolve_by_goose_field_id() {
 /// when the table's `write.format.default` is `goose`.
 #[test]
 fn compaction_rewrites_mixed_files_into_goose() {
-    use crate::iceberg::compact::CompactionRun;
     use crate::iceberg::CompactionGroupTask;
     use crate::iceberg::DataCompactionConfig;
+    use crate::iceberg::compact::CompactionRun;
 
     let dir = temp_table("compact");
     let schema = Schema::new(schema().fields[..2].to_vec());
@@ -844,9 +848,10 @@ fn deletes_keep_goose_files_on_cursor_fast_path() {
         };
 
         let (morsels, _) = src.plan_morsels(Some(&[0]), &[], 1024).unwrap();
-        assert!(morsels.iter().all(|m| m
-            .downcast_custom::<IcebergGooseMorsel>()
-            .is_some_and(|g| g.adapt.is_none())));
+        assert!(morsels.iter().all(|m| {
+            m.downcast_custom::<IcebergGooseMorsel>()
+                .is_some_and(|g| g.adapt.is_none())
+        }));
         assert_eq!(cursor_ids(&src, &morsels), live(0..12_288), "v{version}");
         let expected = live(0..12_288).len() as i64;
         assert_eq!(
@@ -902,9 +907,11 @@ fn goose_splits_forward_narrow_decimal_outputs() {
         let narrow = morsel
             .with_narrow_decimal_outputs(&[1])
             .expect("unadapted Goose split narrows its decimal outputs");
-        assert!(narrow
-            .downcast_custom::<IcebergGooseMorsel>()
-            .is_some_and(|g| g.adapt.is_none()));
+        assert!(
+            narrow
+                .downcast_custom::<IcebergGooseMorsel>()
+                .is_some_and(|g| g.adapt.is_none())
+        );
         let rows: usize = drain_cursor(&src, &narrow).iter().map(|b| b.num_rows).sum();
         assert_eq!(rows, 4999);
     }
@@ -941,9 +948,10 @@ fn renamed_goose_column_stays_on_fast_path() {
     let (morsels, _) = src
         .plan_morsels(None, &[col("full_name").eq(lit("n7"))], 1024)
         .unwrap();
-    assert!(morsels.iter().all(|m| m
-        .downcast_custom::<IcebergGooseMorsel>()
-        .is_some_and(|g| g.adapt.is_none())));
+    assert!(morsels.iter().all(|m| {
+        m.downcast_custom::<IcebergGooseMorsel>()
+            .is_some_and(|g| g.adapt.is_none())
+    }));
     let batches: Vec<RowVector> = morsels.iter().flat_map(|m| drain_cursor(&src, m)).collect();
     let rows: Vec<Vec<ScalarValue>> = batches
         .iter()
@@ -953,9 +961,11 @@ fn renamed_goose_column_stays_on_fast_path() {
         rows,
         vec![vec![ScalarValue::Int64(7), ScalarValue::Utf8("n7".into())]]
     );
-    assert!(batches
-        .iter()
-        .all(|b| b.schema.field(1).name == "full_name"));
+    assert!(
+        batches
+            .iter()
+            .all(|b| b.schema.field(1).name == "full_name")
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1328,9 +1338,11 @@ fn local_goose_files_scan_through_driver_uring_prefetchers() {
         "no data file is open before planning"
     );
     let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
-    assert!(morsels
-        .iter()
-        .any(|m| m.downcast_custom::<IcebergGooseMorsel>().is_some()));
+    assert!(
+        morsels
+            .iter()
+            .any(|m| m.downcast_custom::<IcebergGooseMorsel>().is_some())
+    );
     assert!(morsels.iter().any(is_parquet_split));
     let mut prefetchers = src.create_local_prefetchers(2);
     assert_eq!(prefetchers.len(), if uring { 2 } else { 0 });
@@ -1344,12 +1356,15 @@ fn local_goose_files_scan_through_driver_uring_prefetchers() {
     evolve_with_renamed_and_added_columns(&dir);
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
     let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
-    assert!(morsels.iter().any(|m| m
-        .downcast_custom::<IcebergGooseMorsel>()
-        .is_some_and(|g| g.adapt.is_some())));
-    assert!(morsels
-        .iter()
-        .any(|m| m.downcast_custom::<super::IcebergAdaptedMorsel>().is_some()));
+    assert!(morsels.iter().any(|m| {
+        m.downcast_custom::<IcebergGooseMorsel>()
+            .is_some_and(|g| g.adapt.is_some())
+    }));
+    assert!(
+        morsels
+            .iter()
+            .any(|m| m.downcast_custom::<super::IcebergAdaptedMorsel>().is_some())
+    );
     let mut prefetchers = src.create_local_prefetchers(1);
     assert_eq!(prefetchers.len(), usize::from(uring));
     if let Some(prefetcher) = prefetchers.first_mut() {

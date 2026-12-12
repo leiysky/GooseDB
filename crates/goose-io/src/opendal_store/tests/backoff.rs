@@ -16,8 +16,8 @@ use std::io::BufReader;
 use std::io::Read;
 use std::io::Write;
 use std::net::TcpListener;
-use std::sync::mpsc;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use goose_ir::ErrorCode;
@@ -25,10 +25,10 @@ use goose_ir::GlobalContext;
 use goose_vector::QueryDeadline;
 use tokio::time::Instant;
 
-use crate::run_io;
 use crate::IoGlobalContext;
 use crate::ObjectStore;
 use crate::OpenDalObjectStore;
+use crate::run_io;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Path {
@@ -76,9 +76,11 @@ fn serve(
         let is_a = key.ends_with("/a");
         if is_a && path == Path::ConditionalPut {
             assert!(request.starts_with("PUT "));
-            assert!(headers
-                .to_ascii_lowercase()
-                .contains("if-match: \"version-a\""));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("if-match: \"version-a\"")
+            );
             let mut body = [0; 2];
             reader.read_exact(&mut body).unwrap();
             assert_eq!(&body, b"xy");

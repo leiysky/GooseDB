@@ -1005,10 +1005,10 @@ where
     {
         return Ok(Some((Vec::new(), None)));
     }
-    if let Some(act) = active_in {
-        if act.is_empty() {
-            return Ok(Some((Vec::new(), None)));
-        }
+    if let Some(act) = active_in
+        && act.is_empty()
+    {
+        return Ok(Some((Vec::new(), None)));
     }
 
     let chunk_slice = load_column_chunk_slice(col_meta, load_chunk)?;
@@ -1063,12 +1063,11 @@ pub(crate) fn dictionary_may_match(
         0,
         &mut guard.0.dict_buf,
     )?;
-    if col_meta.column_type() == PhysicalType::BYTE_ARRAY {
-        if let Some(pass) =
+    if col_meta.column_type() == PhysicalType::BYTE_ARRAY
+        && let Some(pass) =
             super::dictionary_bytes::eval_plain_bytes(dt, preds, data, num_values, None)?
-        {
-            return Ok(pass.active_count() != 0);
-        }
+    {
+        return Ok(pass.active_count() != 0);
     }
     let vec = decode_plain_values(data, num_values, dt, col_meta)?;
     Ok(eval_early_predicates(preds, &vec, None)?.active_count() != 0)
@@ -1202,33 +1201,32 @@ fn filter_column_morsel_from_chunk(
             keep_values,
         );
     }
-    if let DataType::Decimal(p, s) = dt {
-        if let Some(storage) = decimal::storage(col_meta) {
-            if let Some(physical) = decimal::predicates(preds, dt, &storage) {
-                let compiled = CompiledPreds::compile(&storage, &physical);
-                let Some((rows, cache)) = filter_column_morsel_from_chunk(
-                    chunk_slice,
-                    rg_meta,
-                    col_meta,
-                    max_def,
-                    &storage,
-                    morsel_start,
-                    morsel_rows,
-                    morsel_end,
-                    active_in,
-                    compiled,
-                    &physical,
-                    keep_values,
-                )?
-                else {
-                    return Ok(None);
-                };
-                let cache = cache
-                    .map(|c| decimal::widen_cached(c, &rows, &storage, *p, *s))
-                    .transpose()?;
-                return Ok(Some((rows, cache)));
-            }
-        }
+    if let DataType::Decimal(p, s) = dt
+        && let Some(storage) = decimal::storage(col_meta)
+        && let Some(physical) = decimal::predicates(preds, dt, &storage)
+    {
+        let compiled = CompiledPreds::compile(&storage, &physical);
+        let Some((rows, cache)) = filter_column_morsel_from_chunk(
+            chunk_slice,
+            rg_meta,
+            col_meta,
+            max_def,
+            &storage,
+            morsel_start,
+            morsel_rows,
+            morsel_end,
+            active_in,
+            compiled,
+            &physical,
+            keep_values,
+        )?
+        else {
+            return Ok(None);
+        };
+        let cache = cache
+            .map(|c| decimal::widen_cached(c, &rows, &storage, *p, *s))
+            .transpose()?;
+        return Ok(Some((rows, cache)));
     }
     if let Some((storage, physical)) = unsigned_equality_storage(dt, preds) {
         let Some((rows, cache)) = filter_column_morsel_from_chunk(
@@ -1433,15 +1431,13 @@ fn filter_column_morsel_from_chunk(
         if matches!(
             page.page_enc,
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
-        ) {
-            if let Some(pd) = cursor.take_pending_dict() {
-                let Some(state) =
-                    materialize_dict(pd, &dict_cfg, scratch, active_in, all_dict_only)?
-                else {
-                    return Ok(Some((Vec::new(), None)));
-                };
-                dict_state = state;
-            }
+        ) && let Some(pd) = cursor.take_pending_dict()
+        {
+            let Some(state) = materialize_dict(pd, &dict_cfg, scratch, active_in, all_dict_only)?
+            else {
+                return Ok(Some((Vec::new(), None)));
+            };
+            dict_state = state;
         }
 
         let page_bytes = decompress_raw_page(
@@ -1845,22 +1841,21 @@ fn filter_column_morsel_from_chunk(
                     && page_active.is_none()
                     && parsed.valid_bm.is_none()
                     && col_meta.column_type() == PhysicalType::BYTE_ARRAY
-                {
-                    if let Some(pass) = super::dictionary_bytes::eval_plain_bytes(
+                    && let Some(pass) = super::dictionary_bytes::eval_plain_bytes(
                         dt,
                         preds,
                         parsed.values_buf,
                         parsed.page_rows,
                         None,
-                    )? {
-                        out_active.extend(
-                            pass.iter_selected()
-                                .skip_while(|&i| i < local_start)
-                                .take_while(|&i| i < local_end)
-                                .map(|i| (page_row_base + i - morsel_start) as u32),
-                        );
-                        continue;
-                    }
+                    )?
+                {
+                    out_active.extend(
+                        pass.iter_selected()
+                            .skip_while(|&i| i < local_start)
+                            .take_while(|&i| i < local_end)
+                            .map(|i| (page_row_base + i - morsel_start) as u32),
+                    );
+                    continue;
                 }
                 if parsed.encoding == Encoding::PLAIN
                     && compiled
@@ -2055,20 +2050,22 @@ mod tests {
         }
         for step in [1, 4, 8] {
             let active = (3..128).step_by(step).collect::<Vec<_>>();
-            assert!(filter_rle_active_with(
-                &packed,
-                2,
-                128,
-                0,
-                0,
-                &active,
-                3,
-                &mut Vec::new(),
-                &mut Vec::new(),
-                None,
-                |_| true
-            )
-            .is_err());
+            assert!(
+                filter_rle_active_with(
+                    &packed,
+                    2,
+                    128,
+                    0,
+                    0,
+                    &active,
+                    3,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    None,
+                    |_| true
+                )
+                .is_err()
+            );
         }
     }
 

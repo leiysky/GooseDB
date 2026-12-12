@@ -20,11 +20,11 @@ use std::ops::Range;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::parser;
 use super::AuthMode;
 use super::WorkspaceParseMode;
 use super::WorkspacePosture;
 use super::WorkspaceSpec;
+use super::parser;
 use crate::IoError;
 
 #[derive(Default)]
@@ -334,13 +334,17 @@ mount second iceberg_rest "https://b.example" {auth=secret.b}"#;
         );
         let plan = Document::inspect(&dynamic, TrustedHost).unwrap().plan;
         assert_eq!(plan.secrets[0].sources, ["aliyun_ecs"]);
-        assert!(plan.secrets[0]
-            .deferred_fields
-            .iter()
-            .any(|field| field == "endpoint"));
-        assert!(!serde_json::to_string(&plan)
-            .unwrap()
-            .contains("OFFLINE_ENDPOINT"));
+        assert!(
+            plan.secrets[0]
+                .deferred_fields
+                .iter()
+                .any(|field| field == "endpoint")
+        );
+        assert!(
+            !serde_json::to_string(&plan)
+                .unwrap()
+                .contains("OFFLINE_ENDPOINT")
+        );
         assert!(Document::inspect(input, RemoteUntrusted).is_err());
         assert!(Document::inspect(&input.replace("s3.oss-", "oss-"), TrustedHost).is_err());
     }

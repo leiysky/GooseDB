@@ -368,34 +368,40 @@ fn rejects_removed_subcommands_and_legacy_flags() {
 #[test]
 fn rejects_conflicting_flags() {
     assert!(
-        Cli::try_parse_from(["goose", "sql", "--detach", "--export", "job.html", "SELECT 1"])
-            .is_err()
+        Cli::try_parse_from([
+            "goose", "sql", "--detach", "--export", "job.html", "SELECT 1"
+        ])
+        .is_err()
     );
     assert!(
         Cli::try_parse_from(["goose", "serve", "--token", "a", "--token-file", "/tmp/tok",])
             .is_err()
     );
-    assert!(Cli::try_parse_from([
-        "goose",
-        "worker",
-        "--connect",
-        "127.0.0.1:9001",
-        "--direct-bind",
-        "127.0.0.1:0",
-    ])
-    .is_err());
+    assert!(
+        Cli::try_parse_from([
+            "goose",
+            "worker",
+            "--connect",
+            "127.0.0.1:9001",
+            "--direct-bind",
+            "127.0.0.1:0",
+        ])
+        .is_err()
+    );
     assert!(Cli::try_parse_from(["goose", "jobs", "submit", "q.sql", "-c", "SELECT 1",]).is_err());
-    assert!(Cli::try_parse_from([
-        "goose",
-        "context",
-        "login",
-        "http://127.0.0.1:8080",
-        "--token",
-        "a",
-        "--token-file",
-        "/tmp/tok",
-    ])
-    .is_err());
+    assert!(
+        Cli::try_parse_from([
+            "goose",
+            "context",
+            "login",
+            "http://127.0.0.1:8080",
+            "--token",
+            "a",
+            "--token-file",
+            "/tmp/tok",
+        ])
+        .is_err()
+    );
 }
 
 #[test]
@@ -634,9 +640,11 @@ fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
     let _g_env = host_env.enter();
     let resolved_env = crate::serve::resolve_serve_config(&serve_bare, &file).unwrap();
     assert_eq!(resolved_env.bearer.as_deref(), Some("env-secret"));
-    assert!(crate::config::cluster_credential(None, &file.auth)
-        .unwrap()
-        .is_none());
+    assert!(
+        crate::config::cluster_credential(None, &file.auth)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

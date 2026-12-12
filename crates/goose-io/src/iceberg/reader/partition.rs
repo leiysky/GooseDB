@@ -14,16 +14,16 @@
 
 use std::cmp::Ordering;
 
-use goose_ir::types::days_from_civil_wide;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::types::days_from_civil_wide;
 use goose_vector::DataRange;
 
-use crate::iceberg::manifest::decode_iceberg_bound;
 use crate::iceberg::manifest::PartitionFieldSummary;
+use crate::iceberg::manifest::decode_iceberg_bound;
 
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 const MICROS_PER_HOUR: i64 = 3_600_000_000;
@@ -215,12 +215,11 @@ impl<'a> PartitionPruner<'a> {
         {
             return;
         }
-        if let (Some(min), Some(max)) = (&summary.lower_bound, &summary.upper_bound) {
-            if let (Some(min), Some(max)) =
+        if let (Some(min), Some(max)) = (&summary.lower_bound, &summary.upper_bound)
+            && let (Some(min), Some(max)) =
                 (decode_iceberg_bound(min, dt), decode_iceberg_bound(max, dt))
-            {
-                self.add_bounds(column, transform, min, max, summary.contains_null);
-            }
+        {
+            self.add_bounds(column, transform, min, max, summary.contains_null);
         }
     }
 
@@ -558,9 +557,13 @@ mod tests {
             Some(&ScalarValue::Utf8("ice".into())),
         );
         pruner.add_file(2, Transform::Identity, None);
-        assert!(!pruner.can_prune(&[goose_ir::col("id").eq(goose_ir::lit(ScalarValue::Int64(34)))]));
-        assert!(pruner
-            .can_prune(&[goose_ir::col("id").eq(goose_ir::lit(ScalarValue::Int64(outsider)))]));
+        assert!(
+            !pruner.can_prune(&[goose_ir::col("id").eq(goose_ir::lit(ScalarValue::Int64(34)))])
+        );
+        assert!(
+            pruner
+                .can_prune(&[goose_ir::col("id").eq(goose_ir::lit(ScalarValue::Int64(outsider)))])
+        );
         assert!(pruner.can_prune(&[Expr::IsNull(Box::new(goose_ir::col("id")))]));
         assert!(pruner.can_prune(&[Expr::IsNotNull(Box::new(goose_ir::col("binary")))]));
         assert!(!pruner.can_prune(&[

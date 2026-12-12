@@ -29,11 +29,11 @@ use std::path::PathBuf;
 use goose_control::batches_to_json_rows;
 use goose_dataframe::SessionContext;
 use goose_dataframe::SqlOutput;
-use goose_exec::metrics::shuffle::ShuffleMetric;
-use goose_exec::metrics::AqeCounters;
-use goose_exec::metrics::ExecutionProfile;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
+use goose_exec::metrics::AqeCounters;
+use goose_exec::metrics::ExecutionProfile;
+use goose_exec::metrics::shuffle::ShuffleMetric;
 
 use crate::common::start_local_worker;
 
@@ -261,7 +261,9 @@ fn study(group: &str, queries: &[(String, String)], base: &ExecutionConfig, ware
     let mut totals = [(); 3].map(|_| (0.0f64, 0u64, 0u64, AqeCounters::default(), 0u64));
     let mut mismatches = Vec::new();
     println!("\n## {group} ({WORKERS} workers x {DRIVERS_PER_WORKER} drivers, median of {reps})");
-    println!("query | arm | wall ms | peak MiB | exchange-stage peak MiB | shuffle MiB | rows | decisions");
+    println!(
+        "query | arm | wall ms | peak MiB | exchange-stage peak MiB | shuffle MiB | rows | decisions"
+    );
     for (name, sql) in queries {
         let mut samples: Vec<Sample> = Arm::ALL.iter().map(|_| Sample::default()).collect();
         // One unmeasured warm-up per arm fills metadata and page caches.

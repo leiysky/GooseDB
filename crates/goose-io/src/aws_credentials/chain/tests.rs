@@ -87,14 +87,17 @@ impl HttpSend for Mock {
                     "AssumeRoleWithWebIdentity"
                 } else {
                     assert!(req.headers().contains_key("authorization"));
-                    assert!(req
-                        .uri()
-                        .query()
-                        .unwrap()
-                        .contains("ExternalId=fixture-external"));
+                    assert!(
+                        req.uri()
+                            .query()
+                            .unwrap()
+                            .contains("ExternalId=fixture-external")
+                    );
                     "AssumeRole"
                 };
-                format!("<{action}Response><{action}Result><Credentials><AccessKeyId>FIXTURESTSACCESS0001</AccessKeyId><SecretAccessKey>fixture-secret</SecretAccessKey><SessionToken>session</SessionToken><Expiration>{EXPIRY}</Expiration></Credentials></{action}Result></{action}Response>")
+                format!(
+                    "<{action}Response><{action}Result><Credentials><AccessKeyId>FIXTURESTSACCESS0001</AccessKeyId><SecretAccessKey>fixture-secret</SecretAccessKey><SessionToken>session</SessionToken><Expiration>{EXPIRY}</Expiration></Credentials></{action}Result></{action}Response>"
+                )
             }
             _ => panic!("unexpected identity endpoint in mock"),
         };
@@ -438,11 +441,11 @@ async fn resolver_cached_fast_path_and_invalidation() {
 async fn join_all_concurrent_lookup_and_signing_does_not_self_deadlock() {
     use std::time::Duration;
 
+    use crate::OpenDalObjectStore;
     use crate::credentials::StorageCredentials;
     use crate::object_store::BoxFuture;
     use crate::object_store::JoinAllResults;
     use crate::object_store::ObjectStore;
-    use crate::OpenDalObjectStore;
 
     let (resolver, _) = fixture(&[Source::Imds]);
     let resolver = Arc::new(resolver);

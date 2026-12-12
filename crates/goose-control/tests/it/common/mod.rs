@@ -24,8 +24,8 @@ pub mod worker_proxy;
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
-use goose_exec::distributed::WorkerNode;
 use goose_exec::ExecutionConfig;
+use goose_exec::distributed::WorkerNode;
 
 pub use crate::parquet_fixture::make_batch as row_batch;
 use crate::worker_fixture::local_worker;

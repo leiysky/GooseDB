@@ -21,10 +21,10 @@
 //! into independently budgeted partition tables (recursively re-partitioning up to
 //! `MAX_SPILL_DEPTH` on skew) and emits the finalized aggregate batches.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use fastant::Instant;
 use goose_ir::DataType;
@@ -42,17 +42,17 @@ use super::DriverAggState;
 use super::HashAggExec;
 use super::HashAggMode;
 use crate::error::ExecError;
-use crate::memory_pool::spill_partitions;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::memory_pool::spill_partitions;
 use crate::operators::hash_join::spill::StagedSpillPartition;
 use crate::spill_arbiter::SpillWork;
-use crate::spill_buffer::charge_batch;
-use crate::spill_buffer::finish_spill_partitions;
-use crate::spill_buffer::spill_working_bytes;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::PartitionResult;
 use crate::spill_buffer::SpillableBatchBuffer;
+use crate::spill_buffer::charge_batch;
+use crate::spill_buffer::finish_spill_partitions;
+use crate::spill_buffer::spill_working_bytes;
 
 /// Maximum recursive re-partitioning depth when a single skewed partition overflows memory.
 const MAX_SPILL_DEPTH: u8 = 6;
@@ -694,17 +694,17 @@ impl DistinctAggregation<'_> {
             self.resources.metrics.clone(),
             "DistinctAggregationOutput",
         );
-        if drivers > 1 {
-            if let Some(batches) = input.memory_batches().filter(|b| b.len() > 1) {
-                match self.aggregate_parallel(&batches, drivers) {
-                    Ok(result) => {
-                        drop(input);
-                        out.extend(result)?;
-                        return out.finish();
-                    }
-                    Err(e) if e.code == ErrorCode::MemoryLimitExceeded => {}
-                    Err(e) => return Err(e),
+        if drivers > 1
+            && let Some(batches) = input.memory_batches().filter(|b| b.len() > 1)
+        {
+            match self.aggregate_parallel(&batches, drivers) {
+                Ok(result) => {
+                    drop(input);
+                    out.extend(result)?;
+                    return out.finish();
                 }
+                Err(e) if e.code == ErrorCode::MemoryLimitExceeded => {}
+                Err(e) => return Err(e),
             }
         }
         self.evaluate_into(input, 0, &mut out)?;
@@ -1018,9 +1018,9 @@ impl DistinctAggregation<'_> {
         raw: &BatchStream,
         spec: &super::AggSpec,
     ) -> exn::Result<ScalarValue, ExecError> {
-        use crate::operators::sort::finish_sort_states_with_spill_output;
         use crate::operators::sort::FinishSortParams;
         use crate::operators::sort::LocalSortState;
+        use crate::operators::sort::finish_sort_states_with_spill_output;
 
         let null = ScalarValue::Null(spec.output_type.clone());
         let q = spec.quantile();
@@ -1210,11 +1210,7 @@ const SIGN: u64 = 1 << 63;
 
 fn ordered_float_key(value: f64) -> u64 {
     let bits = value.to_bits();
-    if bits & SIGN == 0 {
-        bits ^ SIGN
-    } else {
-        !bits
-    }
+    if bits & SIGN == 0 { bits ^ SIGN } else { !bits }
 }
 
 fn float_from_key(key: u64) -> f64 {
@@ -1223,11 +1219,11 @@ fn float_from_key(key: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
     use goose_ir::AggFunc;
     use goose_ir::Expr;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
+    use goose_ir::col;
     use goose_vector::Vector;
 
     use super::*;

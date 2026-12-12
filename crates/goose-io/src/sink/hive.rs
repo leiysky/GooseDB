@@ -14,10 +14,10 @@
 
 use std::collections::HashMap;
 
-use goose_ir::parse_date32;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::parse_date32;
 
 use super::StagedDataFile;
 use crate::adaptive_encoder::ParquetEncodeReport;

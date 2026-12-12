@@ -611,13 +611,13 @@ impl<'a> JsonParser<'a> {
                 }
                 return Ok(());
             }
-            if !raw.starts_with('-') {
-                if let Ok(u) = raw.parse::<u64>() {
-                    if EMIT {
-                        builder.add_u64(u);
-                    }
-                    return Ok(());
+            if !raw.starts_with('-')
+                && let Ok(u) = raw.parse::<u64>()
+            {
+                if EMIT {
+                    builder.add_u64(u);
                 }
+                return Ok(());
             }
         }
         let f = raw

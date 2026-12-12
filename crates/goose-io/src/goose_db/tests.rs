@@ -28,40 +28,40 @@ use goose_vector::ScanByteBudget;
 use goose_vector::ScanPlanStats;
 use goose_vector::Vector;
 
-use super::catalog::encode_delta_fb;
-use super::catalog::encode_snapshot_fb;
 use super::catalog::DeltaMutation;
 use super::catalog::VerifiedSegment;
+use super::catalog::encode_delta_fb;
+use super::catalog::encode_snapshot_fb;
 use super::codec::CodecChoice;
 use super::encoding::EncodingChoice;
-use super::paged::decode_v2_plain_bytes_owned;
-use super::paged::page_pruned_by_predicates;
 use super::paged::PageDecodeScratch;
 use super::paged::PageMinMax;
 use super::paged::PagedColumnMeta;
+use super::paged::decode_v2_plain_bytes_owned;
+use super::paged::page_pruned_by_predicates;
 use super::root::read_committed_catalog;
 use super::root::root_from_tail;
 use super::root::write_footer;
 use super::root::write_slot;
-use super::scan::check_coalesce_whole_col;
-use super::scan::slice_coalesced_paged_col;
 use super::scan::GooseMorsel;
 use super::scan::SharedStripeMeta;
-use super::stripe::write_stripe;
-use super::stripe::write_stripe_with_threads;
+use super::scan::check_coalesce_whole_col;
+use super::scan::slice_coalesced_paged_col;
 use super::stripe::StripeOptions;
 use super::stripe::StripeSizing;
+use super::stripe::write_stripe;
+use super::stripe::write_stripe_with_threads;
 use super::write::publish_local;
 use super::*;
 use crate::object_store::SimulatedObjectStore;
 use crate::object_store::SimulatedObjectStoreConfig;
 use crate::prefetch::ObjectStoreScanMode;
-use crate::sink::commit_sink;
-use crate::sink::new_run_id;
-use crate::sink::staging_dir_for;
 use crate::sink::DriverSinkWriter;
 use crate::sink::SinkConfig;
 use crate::sink::SinkFormat;
+use crate::sink::commit_sink;
+use crate::sink::new_run_id;
+use crate::sink::staging_dir_for;
 
 fn batch(schema: &Schema, columns: &[Vec<ScalarValue>]) -> RowVector {
     let vectors = schema
@@ -191,9 +191,11 @@ fn file_writer_replaces_an_existing_file_only_after_finish() {
         descending: false,
         nulls_first: false,
     };
-    assert!(writer
-        .begin_table("rows", &schema, GooseWriteOptions::default(), &[missing])
-        .is_err());
+    assert!(
+        writer
+            .begin_table("rows", &schema, GooseWriteOptions::default(), &[missing])
+            .is_err()
+    );
     drop(writer);
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert_eq!(entries(), ["atomic.goose"]);
@@ -503,10 +505,12 @@ fn zstd_level_reaches_page_compressor() {
             let path = dir.path().join(format!("{codec}.goose"));
             let db = write_with_options(&path, &data, &[("v", Some("plain"), Some(codec))]);
             let chunk = first_chunk(&db, 0);
-            assert!(read_page_index(&path, &chunk)
-                .pages
-                .iter()
-                .all(|page| page.codec == PageCodec::Zstd));
+            assert!(
+                read_page_index(&path, &chunk)
+                    .pages
+                    .iter()
+                    .all(|page| page.codec == PageCodec::Zstd)
+            );
             assert_eq!(table_rows(&db), rows_of(&data));
             chunk.paged.data_len
         })
@@ -557,10 +561,14 @@ fn frame_encoding_keeps_stripe_zone_maps_for_ordered_types() {
         let path = dir.path().join("frame.goose");
         let db = write_with_options(&path, &data, &[("v", Some("frame"), None)]);
         let chunk = first_chunk(&db, 0);
-        assert!(read_page_index(&path, &chunk)
-            .pages
-            .iter()
-            .all(|page| page.encoding == PageEncoding::Frame && page.min_max == PageMinMax::None));
+        assert!(
+            read_page_index(&path, &chunk)
+                .pages
+                .iter()
+                .all(
+                    |page| page.encoding == PageEncoding::Frame && page.min_max == PageMinMax::None
+                )
+        );
         assert_eq!(
             chunk.min.clone().zip(chunk.max.clone()),
             bounds,
@@ -760,10 +768,12 @@ fn all_false_dictionary_mask_skips_every_data_page() {
     let (db, nulls) = dict_mask_table(&path, &[Some(cycle); 4]);
     let flag = first_chunk(&db, 0);
     let index = read_page_index(&path, &flag);
-    assert!(index
-        .pages
-        .iter()
-        .all(|p| p.encoding == PageEncoding::DictBitPack));
+    assert!(
+        index
+            .pages
+            .iter()
+            .all(|p| p.encoding == PageEncoding::DictBitPack)
+    );
     let dict = flag.paged.dict.expect("dictionary sidecar");
     let mask = flag.page_dict_mask.expect("page dict mask");
 
@@ -875,11 +885,12 @@ fn compact_encodings_charge_logical_bytes_before_decode() {
         assert_eq!(chunk.logical_bytes(), 320_000);
         let src = db.open_table("data", None).unwrap();
         let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
-        assert!(src
-            .read_morsel_streaming(&morsels[0], READ_BATCH_ROWS, 4096, &mut |_| panic!(
+        assert!(
+            src.read_morsel_streaming(&morsels[0], READ_BATCH_ROWS, 4096, &mut |_| panic!(
                 "over budget"
             ))
-            .is_err());
+            .is_err()
+        );
         let budget = ScanByteBudget::new(Some(4096));
         let _scope = budget.enter();
         let err = src.read_morsel(&morsels[0], READ_BATCH_ROWS).unwrap_err();
@@ -976,9 +987,11 @@ fn adaptive_stripes_use_payload_size_and_preserve_exact_row_counts() {
         .map(|i| tv.stripe(i).unwrap().num_rows())
         .collect();
     assert_eq!(rows, [100_000, 100_000, 62_153]);
-    assert!(StripeSizing::default()
-        .with_exact_rows(Some(1_048_577))
-        .is_err());
+    assert!(
+        StripeSizing::default()
+            .with_exact_rows(Some(1_048_577))
+            .is_err()
+    );
 
     let report = compact_goose_db(dir.path().join("sizes.goose"), true).unwrap();
     assert_eq!(report.tables, 4);
@@ -1411,9 +1424,11 @@ fn mistyped_stripe_bounds_fail_pruning_instead_of_dropping_rows() {
         panic!("a mistyped bound is corruption, not a reason to skip the stripe");
     };
     assert_eq!(err.code, ErrorCode::DataCorruption);
-    assert!(source
-        .estimated_equality_rows("id", &ScalarValue::Int64(2))
-        .is_none());
+    assert!(
+        source
+            .estimated_equality_rows("id", &ScalarValue::Int64(2))
+            .is_none()
+    );
 }
 
 #[test]
@@ -1447,9 +1462,11 @@ fn auto_compaction_uses_thresholds_and_preserves_pinned_readers() {
     assert_eq!(scan(&after.open_table("keep", None).unwrap()), [live]);
     assert!(after.open_table("drop", Some("drop")).is_err());
     assert!(pinned.open_table("drop", Some("drop")).is_ok());
-    assert!(compact_goose_db_if_needed(&path, &policy)
-        .unwrap()
-        .is_none());
+    assert!(
+        compact_goose_db_if_needed(&path, &policy)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -2047,12 +2064,12 @@ fn shared_v2_col_metas_reject_malformed_coalesce_windows() {
 
 #[test]
 fn pgi1_forward_compat_skips_unknown_stats_and_extra_fixed_bytes() {
+    use super::paged::PAGE_INDEX_MAGIC;
+    use super::paged::PAGE_INDEX_VERSION;
     use super::paged::PageCodec;
     use super::paged::PageEncoding;
     use super::paged::PageEntry;
     use super::paged::PageMinMax;
-    use super::paged::PAGE_INDEX_MAGIC;
-    use super::paged::PAGE_INDEX_VERSION;
 
     // Craft a future PGI1 index with:
     // - fixed_entry_bytes = 30 (4 extra trailing bytes per entry)
@@ -2566,9 +2583,9 @@ fn long_scalar_bounds_enclose_the_original() {
 
 #[test]
 fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
+    use super::schema::MAX_SCALAR_BYTES_LEN;
     use super::schema::decode_scalar_bound;
     use super::schema::encode_scalar_bound;
-    use super::schema::MAX_SCALAR_BYTES_LEN;
 
     // 1. Unknown future scalar tag returns Ok(None) (conservative skip-pruning) instead of error.
     assert_eq!(decode_scalar_bound(&[0xEE, 1, 2, 3], false).unwrap(), None);
@@ -3877,14 +3894,14 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
     );
     // Verify the last sibling morsel clears `SharedStripeMeta` eagerly so prefetched column
     // buffers are released before the full scan's morsel vector drops.
-    if let Some(gm) = m8[0].downcast_custom::<GooseMorsel>() {
-        if let Some(shared) = &gm.shared_meta {
-            assert_eq!(shared.remaining_morsels.load(Ordering::Acquire), 0);
-            assert!(
-                shared.cols.lock().iter().all(|slot| slot.is_none()),
-                "SharedStripeMeta should release cached columns once all sibling morsels finish"
-            );
-        }
+    if let Some(gm) = m8[0].downcast_custom::<GooseMorsel>()
+        && let Some(shared) = &gm.shared_meta
+    {
+        assert_eq!(shared.remaining_morsels.load(Ordering::Acquire), 0);
+        assert!(
+            shared.cols.lock().iter().all(|slot| slot.is_none()),
+            "SharedStripeMeta should release cached columns once all sibling morsels finish"
+        );
     }
 
     // 2. Filtered range scan (`k < 10_000`) splits and preserves exact rows & pruned_pages.
@@ -4179,8 +4196,8 @@ fn plain_bytes_zero_copy_owned_and_selective_decode_handles_utf8_nulls_and_corru
 
 #[test]
 fn ndv_exact_parity_and_sorted_stripe_binary_search_pruning() {
-    use goose_ir::stats::Estimate;
     use goose_ir::BinaryOp;
+    use goose_ir::stats::Estimate;
     use goose_vector::FlatVector;
     use goose_vector::StringViewBuilder;
 
@@ -6078,16 +6095,17 @@ fn only_null_rejecting_dictionary_filters_read_page_dict_masks() {
     std::fs::copy(&path, &bare).unwrap();
     rewrite_chunk_metas(&bare, |c| c.page_dict_mask = None);
     let (db, bare_db) = (inspect(&path), inspect(&bare));
-    assert!(db
-        .catalog
-        .table("t")
-        .unwrap()
-        .stripe(0)
-        .unwrap()
-        .column(0)
-        .unwrap()
-        .page_dict_mask_span()
-        .is_some());
+    assert!(
+        db.catalog
+            .table("t")
+            .unwrap()
+            .stripe(0)
+            .unwrap()
+            .column(0)
+            .unwrap()
+            .page_dict_mask_span()
+            .is_some()
+    );
 
     let not_distinct = goose_ir::binary(
         goose_ir::col("cat"),

@@ -20,17 +20,19 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::panic::resume_unwind;
-use std::panic::AssertUnwindSafe;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use parking_lot::Condvar;
 use parking_lot::Mutex;
+
+pub(crate) use self::profiling::DriverUsage;
 
 thread_local! {
     static NODE_POOL: RefCell<Option<Arc<MorselThreadPool>>> = const { RefCell::new(None) };
@@ -127,15 +129,15 @@ impl DriverSignal {
         let subscribers = {
             let mut listeners = self.pools.lock();
             self.generation.fetch_add(1, Ordering::Release);
-            if !listeners.profiled_waits.is_empty() {
-                if let Some(at) = goose_ir::timeline::timestamp() {
-                    for wake in listeners
-                        .profiled_waits
-                        .drain(..)
-                        .filter_map(|w| w.upgrade())
-                    {
-                        wake.store(at, Ordering::Release);
-                    }
+            if !listeners.profiled_waits.is_empty()
+                && let Some(at) = goose_ir::timeline::timestamp()
+            {
+                for wake in listeners
+                    .profiled_waits
+                    .drain(..)
+                    .filter_map(|w| w.upgrade())
+                {
+                    wake.store(at, Ordering::Release);
                 }
             }
             std::mem::take(&mut listeners.pools)
@@ -155,10 +157,10 @@ struct PoolIoWaker {
 
 impl goose_vector::IoSignalWaker for PoolIoWaker {
     fn wake(&self) {
-        if let Some(wake) = self.wake.as_ref().and_then(|w| w.upgrade()) {
-            if let Some(at) = goose_ir::timeline::timestamp() {
-                wake.store(at, Ordering::Release);
-            }
+        if let Some(wake) = self.wake.as_ref().and_then(|w| w.upgrade())
+            && let Some(at) = goose_ir::timeline::timestamp()
+        {
+            wake.store(at, Ordering::Release);
         }
         if let Some(pool) = self.pool.upgrade() {
             let _queue = pool.queue.lock();
@@ -236,10 +238,10 @@ impl DriverTicket {
                     pool: pool.clone(),
                     wake: wake.map(Arc::downgrade),
                 });
-                if !signal.subscribe(waker, self.observed) {
-                    if let Some(wake) = wake {
-                        wake.store(0, Ordering::Release);
-                    }
+                if !signal.subscribe(waker, self.observed)
+                    && let Some(wake) = wake
+                {
+                    wake.store(0, Ordering::Release);
                 }
             }
         }
@@ -570,10 +572,10 @@ impl QueueState {
     }
     fn ready_driver(&mut self, task: Arc<ScopeTask>, driver: usize) {
         self.profiling.ready(task.profile_pipeline, driver);
-        if driver == 0 {
-            if let Some(d0) = &task.driver0_path {
-                d0.lock().transition(Driver0State::Ready(0));
-            }
+        if driver == 0
+            && let Some(d0) = &task.driver0_path
+        {
+            d0.lock().transition(Driver0State::Ready(0));
         }
         if let Some(entry) = self.ready.iter_mut().find(|r| Arc::ptr_eq(&r.task, &task)) {
             entry.drivers.push_back(driver);
@@ -814,7 +816,7 @@ impl MorselThreadPool {
         });
     }
 
-    pub(crate) fn worker_usage(&self) -> Vec<crate::distributed::slots::DriverUsage> {
+    pub(crate) fn worker_usage(&self) -> Vec<DriverUsage> {
         let q = self.state.queue.lock();
         let mut runnable = q.running.clone();
         for scope in &q.ready {
@@ -825,7 +827,7 @@ impl MorselThreadPool {
         q.clock
             .snapshot()
             .into_iter()
-            .map(|row| crate::distributed::slots::DriverUsage {
+            .map(|row| DriverUsage {
                 runnable: runnable.get(&row.tenant_id).copied().unwrap_or(0),
                 tenant: row.tenant_id,
                 weight: row.weight,
@@ -1040,10 +1042,10 @@ impl MorselThreadPool {
         }
         let first = usize::from(participate || initial_blocked);
         if first < num_drivers {
-            if first == 0 {
-                if let Some(d0) = &task.driver0_path {
-                    d0.lock().transition(Driver0State::Ready(0));
-                }
+            if first == 0
+                && let Some(d0) = &task.driver0_path
+            {
+                d0.lock().transition(Driver0State::Ready(0));
             }
             if task.profiling_active && task.profile_pipeline != 0 {
                 for d in first..num_drivers {
@@ -1202,10 +1204,10 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
             owner: task.profile_owner,
         });
         with_driver(shared, &task.tenant, task.profile_pipeline, driver, || {
-            if driver == 0 {
-                if let Some(d0) = &task.driver0_path {
-                    d0.lock().transition(Driver0State::Running);
-                }
+            if driver == 0
+                && let Some(d0) = &task.driver0_path
+            {
+                d0.lock().transition(Driver0State::Running);
             }
             unsafe { (&*task.func)(driver, &budget) }
         })
@@ -1256,13 +1258,13 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
             shared.changed.notify_all();
         }
         QuantumStep::Wait((), delay) => {
-            if driver == 0 {
-                if let Some(d0) = &task.driver0_path {
-                    d0.lock().transition(Driver0State::Parked(
-                        goose_ir::task_path::Wait::PoolQueue,
-                        0,
-                    ));
-                }
+            if driver == 0
+                && let Some(d0) = &task.driver0_path
+            {
+                d0.lock().transition(Driver0State::Parked(
+                    goose_ir::task_path::Wait::PoolQueue,
+                    0,
+                ));
             }
             q.profiling.park(task, driver, delay, None);
             let at = fastant::Instant::now() + delay;
@@ -1273,11 +1275,11 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
             }
         }
         QuantumStep::Blocked((), reason) => {
-            if driver == 0 {
-                if let Some(d0) = &task.driver0_path {
-                    d0.lock()
-                        .transition(Driver0State::Parked(reason.task_wait(), 0));
-                }
+            if driver == 0
+                && let Some(d0) = &task.driver0_path
+            {
+                d0.lock()
+                    .transition(Driver0State::Parked(reason.task_wait(), 0));
             }
             q.profiling
                 .park(task, driver, reason.timeout(), Some(&reason));
@@ -1451,10 +1453,12 @@ mod tests {
         let _tag = tag.enter();
         pool.scope(2, &|_| {
             assert!(Arc::ptr_eq(&MorselThreadPool::global(), &pool));
-            assert!(std::thread::current()
-                .name()
-                .unwrap()
-                .starts_with("goose-worker-"));
+            assert!(
+                std::thread::current()
+                    .name()
+                    .unwrap()
+                    .starts_with("goose-worker-")
+            );
             gate.wait();
             std::thread::sleep(Duration::from_millis(40));
         });
@@ -1600,10 +1604,12 @@ mod tests {
                     .enter();
                 pool.scope(1, &|_| {
                     assert_eq!(goose_ir::TenantTag::current().weight(), 300);
-                    assert!(std::thread::current()
-                        .name()
-                        .unwrap()
-                        .starts_with("goose-worker"));
+                    assert!(
+                        std::thread::current()
+                            .name()
+                            .unwrap()
+                            .starts_with("goose-worker")
+                    );
                 });
                 tx.send(()).unwrap();
             });
@@ -1611,10 +1617,11 @@ mod tests {
             stop.store(true, Ordering::Release);
             result.unwrap();
         });
-        assert!(pool
-            .snapshot()
-            .iter()
-            .all(|s| s.active_refs == 0 && s.total_cost > 0));
+        assert!(
+            pool.snapshot()
+                .iter()
+                .all(|s| s.active_refs == 0 && s.total_cost > 0)
+        );
     }
 
     #[test]

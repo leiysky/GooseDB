@@ -17,15 +17,11 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
-use goose_io::caching::CacheSettings;
-use goose_io::caching::CachingObjectStore;
-use goose_io::pread::PreadFile;
-use goose_io::spill::DiskSpillRuntime;
 use goose_io::BoxFuture;
 use goose_io::Bytes;
 use goose_io::IoError;
@@ -33,6 +29,10 @@ use goose_io::ObjectReadMetadata;
 use goose_io::ObjectStore;
 use goose_io::ParquetTableSource;
 use goose_io::TableSource;
+use goose_io::caching::CacheSettings;
+use goose_io::caching::CachingObjectStore;
+use goose_io::pread::PreadFile;
+use goose_io::spill::DiskSpillRuntime;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;

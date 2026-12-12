@@ -12,16 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use LogicalPlan as L;
 use goose_io::IoMorsel;
 use goose_io::ScanPlanStats;
-use goose_ir::lit;
 use goose_ir::SetOp;
+use goose_ir::lit;
 use goose_vector::RowVector;
-use LogicalPlan as L;
 
 use super::*;
-use crate::config::ExecutionMode;
 use crate::Coordinator;
+use crate::config::ExecutionMode;
 
 struct Stats(Schema);
 impl TableSource for Stats {
@@ -85,7 +85,7 @@ fn runtime_filter_estimates_use_split_frequencies_and_scan_limits() {
         lit(1i64),
     ));
     assert_eq!(
-        crate::engine::estimated_scan_rows(&scan, &catalog),
+        cardinality::estimated_scan_rows(&scan, &catalog),
         Some(400_000.)
     );
     let sizes = size::PlanSizer::new_with_stats(&catalog, None);
@@ -96,10 +96,7 @@ fn runtime_filter_estimates_use_split_frequencies_and_scan_limits() {
     extra.push(lit(false));
     assert!(sizes.scan(&scan, &extra).est_rows < 400_000.0);
     scan.limit = Some(5);
-    assert_eq!(
-        crate::engine::estimated_scan_rows(&scan, &catalog),
-        Some(5.)
-    );
+    assert_eq!(cardinality::estimated_scan_rows(&scan, &catalog), Some(5.));
 }
 
 fn values(name: &str, ns: &[i64]) -> L {
@@ -419,8 +416,8 @@ fn broadcast_requires_cost_asymmetry_and_sees_reduced_subtrees() {
 
 #[test]
 fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
-    use goose_io::write_parquet_file;
     use goose_io::ParquetTableSource;
+    use goose_io::write_parquet_file;
     use goose_vector::Vector;
     let cfg = ExecutionConfig::default().with_num_drivers(2);
     let mut catalog = HashMap::<String, Arc<dyn TableSource>>::new();
@@ -609,7 +606,7 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
             default_groups: vec![],
         };
         assert_eq!(
-            crate::engine::published_group_key(&group, 0, &catalog),
+            super::filter_lineage::published_group_key(&group, 0, &catalog),
             (precision == 9).then_some(0),
         );
         let having = PhysicalPlan::Filter {
@@ -807,15 +804,16 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
             predicate: col("dk").lt(lit(4i64)),
         };
         let mut logical = join(scan("fk"), reduced, kind);
-        if let L::Join { schema, .. } = &mut logical {
-            if kind == JoinType::LeftSemi {
-                *schema = fields(&["fk"])
-            }
+        if let L::Join { schema, .. } = &mut logical
+            && kind == JoinType::LeftSemi
+        {
+            *schema = fields(&["fk"])
         }
         let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
-        assert!(plan
-            .display_tree()
-            .contains("ShuffleExchangeExec: Broadcast"));
+        assert!(
+            plan.display_tree()
+                .contains("ShuffleExchangeExec: Broadcast")
+        );
         let (out, prof) = Coordinator::execute(&plan, &cfg, &catalog).unwrap();
         assert_eq!(out.iter().map(|b| b.num_rows).sum::<usize>(), 4);
         let tree = prof.format_tree();
@@ -863,14 +861,14 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
     let mut reached = HashSet::new();
     while let Some(node) = nodes.pop() {
         nodes.extend(&node.children);
-        if let crate::ProfileOperatorKind::Scan { table_name } = &node.kind {
-            if node.rf_meta.applied_producer_join_ids.contains(&0) {
-                assert_eq!(
-                    node.metrics.rows_out, 65,
-                    "exchange membership on {table_name}"
-                );
-                reached.insert(table_name.as_str());
-            }
+        if let crate::ProfileOperatorKind::Scan { table_name } = &node.kind
+            && node.rf_meta.applied_producer_join_ids.contains(&0)
+        {
+            assert_eq!(
+                node.metrics.rows_out, 65,
+                "exchange membership on {table_name}"
+            );
+            reached.insert(table_name.as_str());
         }
     }
     assert_eq!(reached, HashSet::from(["fk", "sk"]));
@@ -1394,11 +1392,13 @@ fn catalog_statistics_retain_join_preferences_and_explicit_broadcast_limit() {
     let mut distributed =
         local.with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 3 });
     distributed.broadcast_threshold_bytes = 7;
-    assert!(!PhysicalPlanner::new(&distributed, &catalog)
-        .plan(&plan)
-        .unwrap()
-        .display_tree()
-        .contains("Broadcast"));
+    assert!(
+        !PhysicalPlanner::new(&distributed, &catalog)
+            .plan(&plan)
+            .unwrap()
+            .display_tree()
+            .contains("Broadcast")
+    );
 }
 
 #[test]
@@ -1937,13 +1937,15 @@ fn lowered_set_operations_handle_nulls_duplicates_empty_left_and_all_null_right(
             ),
             vec![(None, None)]
         );
-        assert!(run_case(
-            SetOp::Intersect,
-            left_without_all_null,
-            right_all_null,
-            false
-        )
-        .is_empty());
+        assert!(
+            run_case(
+                SetOp::Intersect,
+                left_without_all_null,
+                right_all_null,
+                false
+            )
+            .is_empty()
+        );
     }
 }
 
@@ -3499,10 +3501,10 @@ fn int64_float_join_repartitions_on_double_casts_without_false_matches() {
     let raw_l_schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
     let raw_r_schema = Schema::new(vec![Field::new("k", DataType::Float64, true)]);
     let id_l_schema = Schema::new(vec![
-        Field::new("k", DataType::Int64, true).with_id(goose_ir::next_column_id())
+        Field::new("k", DataType::Int64, true).with_id(goose_ir::next_column_id()),
     ]);
     let id_r_schema = Schema::new(vec![
-        Field::new("k", DataType::Float64, true).with_id(goose_ir::next_column_id())
+        Field::new("k", DataType::Float64, true).with_id(goose_ir::next_column_id()),
     ]);
     let l_vals = ints(&[TWO_53, TWO_53 + 1, i64::MAX]);
     let r_vals: Vec<_> = [TWO_53 as f64, i64::MAX as f64]

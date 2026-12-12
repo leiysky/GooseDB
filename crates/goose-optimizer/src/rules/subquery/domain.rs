@@ -17,12 +17,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::binary;
-use goose_ir::col_ref;
-use goose_ir::combine_conjunction;
-use goose_ir::next_column_id;
-use goose_ir::split_conjunction;
-use goose_ir::transform_expr_up;
 use goose_ir::BinaryOp;
 use goose_ir::CteDef;
 use goose_ir::Expr;
@@ -31,11 +25,17 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::binary;
+use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
+use goose_ir::next_column_id;
+use goose_ir::split_conjunction;
+use goose_ir::transform_expr_up;
 
-use super::correlation_key;
-use super::has_outer;
 use super::Pulled;
 use super::Rewrite;
+use super::correlation_key;
+use super::has_outer;
 use crate::rules::bindings::unalias;
 use crate::rules::bindings::wrap_filter;
 use crate::rules::cte::visit_direct_subqueries;
@@ -155,7 +155,7 @@ fn needs_domain(plan: &LogicalPlan, per_binding: bool) -> bool {
                             && correlation_key(&a.clone().eq(b.clone())).is_none()
                     }) =>
             {
-                return true
+                return true;
             }
             _ => {}
         }
@@ -167,14 +167,13 @@ fn needs_domain(plan: &LogicalPlan, per_binding: bool) -> bool {
 
 impl Rewrite {
     pub(super) fn share_outer(&mut self, outer: &mut LogicalPlan) {
-        if let LogicalPlan::CteRef { id, .. } = outer {
-            if self
+        if let LogicalPlan::CteRef { id, .. } = outer
+            && self
                 .lifted_ctes
                 .iter()
                 .any(|cte| cte.id == *id && cte.materialized)
-            {
-                return;
-            }
+        {
+            return;
         }
         // Both consumers read the same outer rows, including any non-deterministic outputs.
         let mut id = self.cte_ids.len() as u64;

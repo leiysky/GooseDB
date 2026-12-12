@@ -239,12 +239,16 @@ mod linux {
                 Some(12)
             );
             assert!(empty.thread_since(&b, Some(7)).is_none());
-            assert!(sample("", "", "29 6 2")
-                .thread_since(&empty, Some(7))
-                .is_none());
-            assert!(sample(&stat.replace("21 22", "21 23"), "", "")
-                .thread_since(&b, Some(7))
-                .is_none());
+            assert!(
+                sample("", "", "29 6 2")
+                    .thread_since(&empty, Some(7))
+                    .is_none()
+            );
+            assert!(
+                sample(&stat.replace("21 22", "21 23"), "", "")
+                    .thread_since(&b, Some(7))
+                    .is_none()
+            );
         }
 
         #[test]

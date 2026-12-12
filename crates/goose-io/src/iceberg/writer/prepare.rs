@@ -21,20 +21,20 @@ use std::sync::Arc;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
 
+use super::IcebergCommitMode;
 use super::schema::build_identity_partition_spec;
 use super::schema::evolve_overwrite_partition_spec;
 use super::schema::evolve_overwrite_schema;
 use super::schema::ir_schema_to_iceberg;
 use super::schema::validate_append_schema;
-use super::IcebergCommitMode;
 use crate::error::IoError;
-use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::manifest::ManifestListEntry;
-use crate::iceberg::metadata::iceberg_schema_to_ir;
-use crate::iceberg::metadata::resolve_iceberg_location;
+use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::iceberg_schema_to_ir;
+use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::object_store::ObjectStore;
 
 /// Running totals that a snapshot summary reports for the whole table.
@@ -143,7 +143,7 @@ fn read_prior_append_state(
                     return Err(IoError::data_corruption(format!(
                         "Invalid manifest entry status {status}"
                     ))
-                    .into())
+                    .into());
                 }
             };
             let rows = entry.data_file.record_count;

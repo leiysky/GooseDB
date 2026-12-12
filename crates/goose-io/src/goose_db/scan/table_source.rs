@@ -14,10 +14,10 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use exn::Result;
 use goose_ir::Expr;
@@ -33,10 +33,6 @@ use goose_vector::TableSource;
 use goose_vector::WireGrantEntry;
 use roaring::RoaringTreemap;
 
-use super::extract_ordered_i128_bounds;
-use super::prefetch::check_coalesce_whole_col;
-use super::prefetch::estimate_col_selectivity;
-use super::with_goose_delete_positions;
 use super::GooseFilterStage;
 use super::GooseMorsel;
 use super::GooseMorselLease;
@@ -45,11 +41,16 @@ use super::GooseStageScan;
 use super::GooseTableSource;
 use super::SharedStripeMeta;
 use super::SortedStripeBounds;
-use crate::goose_db::catalog::encode_snapshot_fb;
+use super::extract_ordered_i128_bounds;
+use super::prefetch::check_coalesce_whole_col;
+use super::prefetch::estimate_col_selectivity;
+use super::with_goose_delete_positions;
+use crate::IoError;
 use crate::goose_db::catalog::MergedColumnSummary;
 use crate::goose_db::catalog::OwnedCatalog;
 use crate::goose_db::catalog::OwnedTableEntry;
 use crate::goose_db::catalog::StripeRun;
+use crate::goose_db::catalog::encode_snapshot_fb;
 use crate::goose_db::paged::V2_PAGE_ROWS;
 use crate::goose_db::root::LocationReader;
 use crate::goose_db::skip_index::bloom_can_prune;
@@ -62,10 +63,9 @@ use crate::prefetch::MorselPrefetchHub;
 use crate::prefetch::ObjectStoreScanMode;
 use crate::prefetch::PrefetchMorselTicket;
 use crate::prefetch::RgPrefetchPlan;
-use crate::stage_scan::encode_io_stage_scan;
 use crate::stage_scan::IoStageScanPayload;
+use crate::stage_scan::encode_io_stage_scan;
 use crate::table_source::AdaptiveFilterFeedback;
-use crate::IoError;
 
 impl TableSource for GooseTableSource {
     fn prefers_cache_affinity(&self) -> bool {
@@ -421,10 +421,10 @@ impl TableSource for GooseTableSource {
 
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
         for morsel in morsels {
-            if let Some(gm) = morsel.downcast_custom::<GooseMorsel>() {
-                if let Some(ticket) = gm.prefetch() {
-                    ticket.arm();
-                }
+            if let Some(gm) = morsel.downcast_custom::<GooseMorsel>()
+                && let Some(ticket) = gm.prefetch()
+            {
+                ticket.arm();
             }
         }
     }
@@ -963,12 +963,12 @@ impl GooseTableSource {
                 };
                 if let Some(sb) = self.sorted_stripe_bounds(orig_col) {
                     bounds_for_pages = Some(sb);
-                    if let (Some(l), Some(h)) = (lo_b, hi_b) {
-                        if l > h {
-                            stripe_lo = num_stripes;
-                            stripe_hi = num_stripes;
-                            break;
-                        }
+                    if let (Some(l), Some(h)) = (lo_b, hi_b)
+                        && l > h
+                    {
+                        stripe_lo = num_stripes;
+                        stripe_hi = num_stripes;
+                        break;
                     }
                     if let Some(l) = lo_b {
                         let c_lo = sb.maxs.partition_point(|&mx| mx < l);
@@ -1169,17 +1169,16 @@ impl GooseTableSource {
                 let orig_col = needed[*local_col];
                 let col_type = &self.schema.field(orig_col).data_type;
                 let is_projected = projected_local_set[*local_col];
-                if !is_projected {
-                    if let Ok(st) = sv.column(orig_col).and_then(|c| c.stats(col_type)) {
-                        if super::packed_exec::stripe_always_true_by_predicates(
-                            &st,
-                            s.num_rows as u64,
-                            col_type,
-                            preds,
-                        ) {
-                            continue;
-                        }
-                    }
+                if !is_projected
+                    && let Ok(st) = sv.column(orig_col).and_then(|c| c.stats(col_type))
+                    && super::packed_exec::stripe_always_true_by_predicates(
+                        &st,
+                        s.num_rows as u64,
+                        col_type,
+                        preds,
+                    )
+                {
+                    continue;
                 }
                 let is_unprojected_advisory = !is_projected
                     && preds
@@ -1248,12 +1247,11 @@ impl GooseTableSource {
                     if dst.iter().any(|&(c, ..)| c == orig_col) {
                         return;
                     }
-                    if let Ok(p) = sv.column(orig_col).and_then(|c| c.paged_meta()) {
-                        if let Some(contiguous_len) = check_coalesce_whole_col(&p)
+                    if let Ok(p) = sv.column(orig_col).and_then(|c| c.paged_meta())
+                        && let Some(contiguous_len) = check_coalesce_whole_col(&p)
                             .filter(|&len| len <= max_col_prefetch_bytes)
-                        {
-                            dst.push((orig_col, p.data_offset, contiguous_len));
-                        }
+                    {
+                        dst.push((orig_col, p.data_offset, contiguous_len));
                     }
                 };
                 if !defer_payload {
@@ -1309,54 +1307,54 @@ impl GooseTableSource {
             };
 
             let narrow_init = vec![false; needed.len()];
-            if let (Some(stride), Some(p_cnt)) = (split_stride, s.split_pages) {
-                if p_cnt > stride {
-                    let shared_meta = Arc::new(SharedStripeMeta {
-                        cols: parking_lot::Mutex::new(vec![None; needed.len()]),
-                        remaining_morsels: std::sync::atomic::AtomicUsize::new(morsel_count),
+            if let (Some(stride), Some(p_cnt)) = (split_stride, s.split_pages)
+                && p_cnt > stride
+            {
+                let shared_meta = Arc::new(SharedStripeMeta {
+                    cols: parking_lot::Mutex::new(vec![None; needed.len()]),
+                    remaining_morsels: std::sync::atomic::AtomicUsize::new(morsel_count),
+                });
+                let mut p_start = 0usize;
+                while p_start < p_cnt {
+                    let p_end = (p_start + stride).min(p_cnt);
+                    let frac_pages = p_end - p_start;
+                    let sub_rows =
+                        ((s.num_rows as u128 * frac_pages as u128) / p_cnt as u128).max(1) as usize;
+                    let sub_bytes =
+                        ((u128::from(s.est_bytes) * frac_pages as u128) / p_cnt as u128) as u64;
+                    morsel_slot_ids.push(slot_id);
+                    let raw_preds: Vec<_> = stripe_stages
+                        .iter()
+                        .map(|st| (st.local_col, st.preds.clone()))
+                        .collect();
+                    morsels.push(GooseMorsel {
+                        source_ctx: Arc::clone(&source_ctx),
+                        location: self.location.clone(),
+                        catalog: self.catalog.clone(),
+                        stripe_run: s.run,
+                        stripe_local_idx: s.local_idx,
+                        stripe_id: s.stripe_id,
+                        stripe_row_offset: s.stripe_row_offset,
+                        delete_positions: None,
+                        num_rows: s.num_rows,
+                        estimated_rows: sub_rows,
+                        page_range: Some((p_start, p_end)),
+                        shared_meta: Some(Arc::clone(&shared_meta)),
+                        lease: GooseMorselLease::new(None, None),
+                        estimated_bytes: sub_bytes,
+                        needed_cols: needed.clone(),
+                        schema: schema.clone(),
+                        predicates: raw_preds,
+                        stages: stripe_stages.clone(),
+                        filter_feedback: filter_feedback.clone(),
+                        projection: projection.clone(),
+                        output_schema: output_schema.clone(),
+                        narrow_decimal_cols: narrow_init.clone(),
+                        pushed_agg: None,
                     });
-                    let mut p_start = 0usize;
-                    while p_start < p_cnt {
-                        let p_end = (p_start + stride).min(p_cnt);
-                        let frac_pages = p_end - p_start;
-                        let sub_rows = ((s.num_rows as u128 * frac_pages as u128) / p_cnt as u128)
-                            .max(1) as usize;
-                        let sub_bytes =
-                            ((u128::from(s.est_bytes) * frac_pages as u128) / p_cnt as u128) as u64;
-                        morsel_slot_ids.push(slot_id);
-                        let raw_preds: Vec<_> = stripe_stages
-                            .iter()
-                            .map(|st| (st.local_col, st.preds.clone()))
-                            .collect();
-                        morsels.push(GooseMorsel {
-                            source_ctx: Arc::clone(&source_ctx),
-                            location: self.location.clone(),
-                            catalog: self.catalog.clone(),
-                            stripe_run: s.run,
-                            stripe_local_idx: s.local_idx,
-                            stripe_id: s.stripe_id,
-                            stripe_row_offset: s.stripe_row_offset,
-                            delete_positions: None,
-                            num_rows: s.num_rows,
-                            estimated_rows: sub_rows,
-                            page_range: Some((p_start, p_end)),
-                            shared_meta: Some(Arc::clone(&shared_meta)),
-                            lease: GooseMorselLease::new(None, None),
-                            estimated_bytes: sub_bytes,
-                            needed_cols: needed.clone(),
-                            schema: schema.clone(),
-                            predicates: raw_preds,
-                            stages: stripe_stages.clone(),
-                            filter_feedback: filter_feedback.clone(),
-                            projection: projection.clone(),
-                            output_schema: output_schema.clone(),
-                            narrow_decimal_cols: narrow_init.clone(),
-                            pushed_agg: None,
-                        });
-                        p_start = p_end;
-                    }
-                    continue;
+                    p_start = p_end;
                 }
+                continue;
             }
             morsel_slot_ids.push(slot_id);
             let raw_preds: Vec<_> = stripe_stages
@@ -1491,7 +1489,7 @@ mod worker_stripe_tests {
                         owned_names = listed
                             .iter()
                             .zip(&owners)
-                            .filter(|(_, &own)| own)
+                            .filter(|&(_, &own)| own)
                             .map(|(&(name, _), _)| name.to_owned())
                             .collect();
                         Some(owners.clone())
@@ -1502,7 +1500,7 @@ mod worker_stripe_tests {
             let owned_blooms: u64 = blooms
                 .iter()
                 .zip(&owners)
-                .filter(|(_, &own)| own)
+                .filter(|&(_, &own)| own)
                 .map(|(bytes, _)| bytes)
                 .sum();
             assert_eq!(

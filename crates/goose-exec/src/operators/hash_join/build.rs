@@ -12,19 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use fastant::Instant;
-use goose_ir::hash::TableMap;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::hash::TableMap;
 use goose_vector::Bitmap;
 use goose_vector::BloomFilter;
+use goose_vector::EXACT_BITSET_MAX_SPAN;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
@@ -34,23 +35,22 @@ use goose_vector::RuntimeFilterKind;
 use goose_vector::StringBuffer;
 use goose_vector::StringView;
 use goose_vector::Vector;
-use goose_vector::EXACT_BITSET_MAX_SPAN;
 use parking_lot::Mutex;
 
-use super::direct_memory_budget_from_pool;
-use super::filter::fill_exact_bitset_chunks;
-use super::filter::visit_int_chunk;
-use super::filter::IntKeyChunk;
-use super::filter::IntKeySource;
-use super::lookup::Lookup;
-use super::rf_memory_budget_from_pool;
 use super::HashJoinTable;
 use super::RF_DEFAULT_SELECTIVITY;
+use super::direct_memory_budget_from_pool;
+use super::filter::IntKeyChunk;
+use super::filter::IntKeySource;
+use super::filter::fill_exact_bitset_chunks;
+use super::filter::visit_int_chunk;
+use super::lookup::Lookup;
+use super::rf_memory_budget_from_pool;
 use crate::error::ExecError;
 use crate::expr_eval::eval_expr;
-use crate::memory_pool::estimate_batches_bytes;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::memory_pool::estimate_batches_bytes;
 use crate::metrics::OperatorMetrics;
 use crate::pool::MorselThreadPool;
 
@@ -1098,8 +1098,7 @@ impl HashJoinTable {
             && right_output_indices == Some(&[])
             && build_key_exprs.len() == 1
             && !null_equals_null.first().copied().unwrap_or(false)
-        {
-            if let Some(table) = try_build_existence_int_bitset(
+            && let Some(table) = try_build_existence_int_bitset(
                 &batches,
                 &build_schema,
                 &build_key_exprs[0],
@@ -1113,15 +1112,15 @@ impl HashJoinTable {
                 &metrics,
                 &mut reservation,
                 t0,
-            )? {
-                let final_bytes = table.index.as_ref().map_or(0, Lookup::approx_memory_bytes);
-                drop(batches);
-                let final_res = reservation.finish(final_bytes)?;
-                return Ok(Self {
-                    _reservation: final_res,
-                    ..table
-                });
-            }
+            )?
+        {
+            let final_bytes = table.index.as_ref().map_or(0, Lookup::approx_memory_bytes);
+            drop(batches);
+            let final_res = reservation.finish(final_bytes)?;
+            return Ok(Self {
+                _reservation: final_res,
+                ..table
+            });
         }
         // Compaction keeps exactly the active rows. Count them first so an input
         // beyond the row-ID range fails before it is copied; a spilled partition

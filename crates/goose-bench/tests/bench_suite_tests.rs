@@ -18,14 +18,14 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use goose_bench::suite::BenchConfig;
+use goose_bench::suite::ComparisonVerdict;
+use goose_bench::suite::DEFAULT_BENCH_SEED;
 use goose_bench::suite::compare_reports;
 use goose_bench::suite::generate_or_load_dataset;
 use goose_bench::suite::load_baseline;
 use goose_bench::suite::run_benchmark;
 use goose_bench::suite::save_baseline;
-use goose_bench::suite::BenchConfig;
-use goose_bench::suite::ComparisonVerdict;
-use goose_bench::suite::DEFAULT_BENCH_SEED;
 
 fn temp_bench_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -307,14 +307,18 @@ fn local_query_manifest_validates_input_identity_results_and_regression_limit() 
     suite["dataset"] = "fixture-v2".into();
     std::fs::write(&path, suite.to_string()).unwrap();
     let (other, _) = run_benchmark(&cfg).unwrap();
-    assert!(!compare_reports(&base, &other, 1000.0)
-        .config_mismatches
-        .is_empty());
-    assert!(run_benchmark(&BenchConfig {
-        filter: Some("missing".into()),
-        ..cfg
-    })
-    .is_err());
+    assert!(
+        !compare_reports(&base, &other, 1000.0)
+            .config_mismatches
+            .is_empty()
+    );
+    assert!(
+        run_benchmark(&BenchConfig {
+            filter: Some("missing".into()),
+            ..cfg
+        })
+        .is_err()
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

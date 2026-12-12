@@ -34,9 +34,9 @@ use std::net::TcpStream;
 use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -190,25 +190,27 @@ fn run_server(listen: &str, chunk_bytes: usize, mode: ServerWriteMode) {
         let _ = stream.set_nodelay(mode.nodelay);
         let payload = payload.clone();
         let syscalls = Arc::clone(&syscalls);
-        thread::spawn(move || loop {
-            let msg = match read_frame(&mut stream) {
-                Ok(m) => m,
-                Err(_) => break,
-            };
-            let res = match msg {
-                WireMessage::ReadCommittedChunk { .. } => {
-                    write_single_response(&mut stream, &payload, mode, &syscalls)
+        thread::spawn(move || {
+            loop {
+                let msg = match read_frame(&mut stream) {
+                    Ok(m) => m,
+                    Err(_) => break,
+                };
+                let res = match msg {
+                    WireMessage::ReadCommittedChunk { .. } => {
+                        write_single_response(&mut stream, &payload, mode, &syscalls)
+                    }
+                    WireMessage::ReadCommittedChunks { keys, .. } => {
+                        let chunks = vec![payload.clone(); keys.len()];
+                        write_batch_response(&mut stream, &chunks, mode, &syscalls)
+                    }
+                    WireMessage::Ping { .. } => write_frame(&mut stream, &WireMessage::Ack)
+                        .map_err(|e| std::io::Error::other(e.to_string())),
+                    _ => break,
+                };
+                if res.is_err() {
+                    break;
                 }
-                WireMessage::ReadCommittedChunks { keys, .. } => {
-                    let chunks = vec![payload.clone(); keys.len()];
-                    write_batch_response(&mut stream, &chunks, mode, &syscalls)
-                }
-                WireMessage::Ping { .. } => write_frame(&mut stream, &WireMessage::Ack)
-                    .map_err(|e| std::io::Error::other(e.to_string())),
-                _ => break,
-            };
-            if res.is_err() {
-                break;
             }
         });
     }

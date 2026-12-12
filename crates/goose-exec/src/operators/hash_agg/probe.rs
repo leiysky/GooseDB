@@ -373,27 +373,33 @@ impl GenericAggTable {
         if self.num_groups == 0 || self.num_groups > SLOTS / 4 || count < SLOTS {
             return None;
         }
-        let [KeyColReader::Utf8 {
-            views: left,
-            nulls: left_valid,
-            ..
-        }, KeyColReader::Utf8 {
-            views: right,
-            nulls: right_valid,
-            ..
-        }] = readers
+        let [
+            KeyColReader::Utf8 {
+                views: left,
+                nulls: left_valid,
+                ..
+            },
+            KeyColReader::Utf8 {
+                views: right,
+                nulls: right_valid,
+                ..
+            },
+        ] = readers
         else {
             return None;
         };
-        let [StoredKeyCol::Bytes {
-            views: stored_left,
-            nulls: left_null,
-            ..
-        }, StoredKeyCol::Bytes {
-            views: stored_right,
-            nulls: right_null,
-            ..
-        }] = self.keys.key_cols.as_slice()
+        let [
+            StoredKeyCol::Bytes {
+                views: stored_left,
+                nulls: left_null,
+                ..
+            },
+            StoredKeyCol::Bytes {
+                views: stored_right,
+                nulls: right_null,
+                ..
+            },
+        ] = self.keys.key_cols.as_slice()
         else {
             return None;
         };

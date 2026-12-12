@@ -208,8 +208,12 @@ pub fn queries(direction: &str, rng: &mut SplitMixRng) -> Vec<String> {
         source = match rng.gen_range(0, 6) {
             0 => format!("SELECT DISTINCT k FROM ({source}) s"),
             1 => format!("SELECT s.k FROM ({source}) s JOIN t1 b ON s.k=b.k WHERE b.id<{n}"),
-            2 => format!("SELECT k FROM ({source}) s WHERE k IN (SELECT k FROM t0 GROUP BY k HAVING SUM(v)>{k})"),
-            3 => format!("SELECT k FROM (SELECT k,ROW_NUMBER() OVER (PARTITION BY k ORDER BY k) AS rn FROM ({source}) s) w WHERE rn<={n}"),
+            2 => format!(
+                "SELECT k FROM ({source}) s WHERE k IN (SELECT k FROM t0 GROUP BY k HAVING SUM(v)>{k})"
+            ),
+            3 => format!(
+                "SELECT k FROM (SELECT k,ROW_NUMBER() OVER (PARTITION BY k ORDER BY k) AS rn FROM ({source}) s) w WHERE rn<={n}"
+            ),
             4 => format!("SELECT k FROM ({source}) s {op} SELECT k FROM t1"),
             _ => format!("SELECT k FROM ({source}) s ORDER BY k NULLS LAST LIMIT {n}"),
         };

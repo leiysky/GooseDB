@@ -125,10 +125,10 @@ impl DecimalSink {
 }
 
 fn flush_decimal_sink(sink: &mut Option<DecimalSink>, plain_pieces: &mut Vec<Vector>) {
-    if let Some(s) = sink.take() {
-        if s.len() > 0 {
-            plain_pieces.push(s.finish());
-        }
+    if let Some(s) = sink.take()
+        && s.len() > 0
+    {
+        plain_pieces.push(s.finish());
     }
 }
 
@@ -1007,104 +1007,101 @@ fn gather_payload_column_from_chunk(
         if matches!(
             page.page_enc,
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
-        ) {
-            if let Some(pd) = cursor.take_pending_dict() {
-                let decimal = match dt {
-                    DataType::Decimal(p, s) => {
-                        decimal::storage(col_meta).map(|storage| (storage, *p, *s))
-                    }
-                    _ => None,
-                };
-                let gather_integer = |storage: DataType, p, s| {
-                    gather_payload_column_from_chunk(
-                        chunk_slice.clone(),
-                        rg_meta,
-                        col_meta,
-                        max_def,
-                        &storage,
-                        morsel_start,
-                        morsel_rows,
-                        active_rows,
-                    )?
-                    .map(|v| decimal::widen(v, p, s))
-                    .transpose()
-                };
-                let dict_slice = decompress_raw_page(
-                    compression,
+        ) && let Some(pd) = cursor.take_pending_dict()
+        {
+            let decimal = match dt {
+                DataType::Decimal(p, s) => {
+                    decimal::storage(col_meta).map(|storage| (storage, *p, *s))
+                }
+                _ => None,
+            };
+            let gather_integer = |storage: DataType, p, s| {
+                gather_payload_column_from_chunk(
+                    chunk_slice.clone(),
+                    rg_meta,
+                    col_meta,
+                    max_def,
+                    &storage,
+                    morsel_start,
+                    morsel_rows,
+                    active_rows,
+                )?
+                .map(|v| decimal::widen(v, p, s))
+                .transpose()
+            };
+            let dict_slice = decompress_raw_page(
+                compression,
+                pd.compressed,
+                pd.uncompressed_size,
+                true,
+                0,
+                &mut scratch.dict_buf,
+            )?;
+            let nv = pd.num_values;
+            if is_fixed {
+                dict_state = GatherDictState::RawFixed(validate_raw_fixed_dict(
                     pd.compressed,
-                    pd.uncompressed_size,
-                    true,
-                    0,
-                    &mut scratch.dict_buf,
-                )?;
-                let nv = pd.num_values;
-                if is_fixed {
-                    dict_state = GatherDictState::RawFixed(validate_raw_fixed_dict(
+                    dict_slice,
+                    nv,
+                    compression,
+                    dt,
+                )?);
+            } else if let Some((storage, precision, scale)) = decimal {
+                if nv > expected_out / 4 {
+                    // Large integer-backed decimal dictionary (e.g. TPC-H l_extendedprice):
+                    // keep the raw i32/i64 dictionary and widen directly into Decimal128 in
+                    // one pass instead of building an intermediate Int64 vector + widen pass.
+                    let raw = validate_raw_fixed_dict(
                         pd.compressed,
                         dict_slice,
                         nv,
                         compression,
-                        dt,
-                    )?);
-                } else if let Some((storage, precision, scale)) = decimal {
-                    if nv > expected_out / 4 {
-                        // Large integer-backed decimal dictionary (e.g. TPC-H l_extendedprice):
-                        // keep the raw i32/i64 dictionary and widen directly into Decimal128 in
-                        // one pass instead of building an intermediate Int64 vector + widen pass.
-                        let raw = validate_raw_fixed_dict(
-                            pd.compressed,
-                            dict_slice,
-                            nv,
-                            compression,
-                            &storage,
-                        )?;
-                        let is_i64 = storage == DataType::Int64;
-                        dict_state = GatherDictState::RawDecimalInt {
-                            raw,
-                            is_i64,
-                            precision,
-                            scale,
-                        };
-                    } else if let Ok(values) =
-                        decimal::plain(dict_slice, nv, col_meta, precision, scale)
-                    {
-                        dict_state = GatherDictState::Decoded(
-                            DictionaryValues::Vector(Arc::new(values)),
-                            nv,
-                        );
-                    } else {
-                        drop(scratch_guard);
-                        return gather_integer(storage, precision, scale);
-                    }
+                        &storage,
+                    )?;
+                    let is_i64 = storage == DataType::Int64;
+                    dict_state = GatherDictState::RawDecimalInt {
+                        raw,
+                        is_i64,
+                        precision,
+                        scale,
+                    };
+                } else if let Ok(values) =
+                    decimal::plain(dict_slice, nv, col_meta, precision, scale)
+                {
+                    dict_state =
+                        GatherDictState::Decoded(DictionaryValues::Vector(Arc::new(values)), nv);
                 } else {
-                    let sparse_offsets = if active_rows.is_some()
-                        && expected_out.saturating_mul(2) < nv
-                        && col_meta.column_type() == PhysicalType::BYTE_ARRAY
-                        && matches!(dt, DataType::Utf8 | DataType::Binary)
-                    {
-                        super::dictionary_bytes::payload_offsets(
-                            dict_slice,
-                            nv,
-                            *dt == DataType::Utf8,
-                            expected_out,
-                        )?
-                    } else {
-                        None
-                    };
-                    let values = if let Some(offsets) = sparse_offsets {
-                        let buf = if compression == Compression::UNCOMPRESSED {
-                            DictBytes::Chunk(pd.compressed)
-                        } else {
-                            DictBytes::Scratch(dict_slice.len())
-                        };
-                        DictionaryValues::Bytes { buf, offsets }
-                    } else {
-                        DictionaryValues::Vector(Arc::new(decode_plain_values(
-                            dict_slice, nv, dt, col_meta,
-                        )?))
-                    };
-                    dict_state = GatherDictState::Decoded(values, nv);
+                    drop(scratch_guard);
+                    return gather_integer(storage, precision, scale);
                 }
+            } else {
+                let sparse_offsets = if active_rows.is_some()
+                    && expected_out.saturating_mul(2) < nv
+                    && col_meta.column_type() == PhysicalType::BYTE_ARRAY
+                    && matches!(dt, DataType::Utf8 | DataType::Binary)
+                {
+                    super::dictionary_bytes::payload_offsets(
+                        dict_slice,
+                        nv,
+                        *dt == DataType::Utf8,
+                        expected_out,
+                    )?
+                } else {
+                    None
+                };
+                let values = if let Some(offsets) = sparse_offsets {
+                    let buf = if compression == Compression::UNCOMPRESSED {
+                        DictBytes::Chunk(pd.compressed)
+                    } else {
+                        DictBytes::Scratch(dict_slice.len())
+                    };
+                    DictionaryValues::Bytes { buf, offsets }
+                } else {
+                    DictionaryValues::Vector(Arc::new(decode_plain_values(
+                        dict_slice, nv, dt, col_meta,
+                    )?))
+                };
+                dict_state = GatherDictState::Decoded(values, nv);
             }
         }
 
@@ -1128,7 +1125,7 @@ fn gather_payload_column_from_chunk(
                     None => {
                         return Err(exn::Exn::new(IoError::data_corruption(
                             "Empty RLE_DICTIONARY data page",
-                        )))
+                        )));
                     }
                 };
 
@@ -1797,23 +1794,25 @@ mod raw_decimal_tests {
 
         let sparse_bad = vec![0u32, 50, 99];
         let mut sink_bad = DecimalSink::with_capacity(sparse_bad.len(), 5, 2);
-        assert!(gather_rle_raw_decimal_page(
-            &raw_i64,
-            true,
-            5,
-            2,
-            &rle,
-            2,
-            count,
-            0,
-            0,
-            0,
-            count,
-            Some(&sparse_bad),
-            &mut rle_buf,
-            &mut sink_bad,
-        )
-        .is_err());
+        assert!(
+            gather_rle_raw_decimal_page(
+                &raw_i64,
+                true,
+                5,
+                2,
+                &rle,
+                2,
+                count,
+                0,
+                0,
+                0,
+                count,
+                Some(&sparse_bad),
+                &mut rle_buf,
+                &mut sink_bad,
+            )
+            .is_err()
+        );
 
         // 3. Safe precision (precision >= 19 for i64, >= 10 for i32) accepts full physical range.
         let extreme_i64 = [i64::MIN, 0, i64::MAX];

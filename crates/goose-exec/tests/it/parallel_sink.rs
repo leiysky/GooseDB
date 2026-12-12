@@ -14,8 +14,6 @@
 
 use goose_exec::*;
 use goose_io::TableSource;
-use goose_ir::col;
-use goose_ir::lit;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::JoinType;
@@ -23,6 +21,8 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
+use goose_ir::col;
+use goose_ir::lit;
 
 use crate::common::make_test_catalog;
 
@@ -245,13 +245,13 @@ mod custom_sink_tests {
 
 #[test]
 fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
-    use goose_exec::distributed::protocol::decode_physical_plan;
-    use goose_exec::distributed::protocol::encode_physical_plan;
     use goose_exec::distributed::protocol::BufReader;
     use goose_exec::distributed::protocol::BufWriter;
-    use goose_io::discover_parquet_files;
+    use goose_exec::distributed::protocol::decode_physical_plan;
+    use goose_exec::distributed::protocol::encode_physical_plan;
     use goose_io::IcebergTableSource;
     use goose_io::ParquetTableSource;
+    use goose_io::discover_parquet_files;
     use goose_ir::ParquetEncoderProfile;
     use goose_ir::SinkFormat;
     use goose_ir::SinkOptions;
@@ -579,13 +579,15 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
         .with_execution_mode(ExecutionMode::DistributedTcp {
             worker_addrs: vec![w1.addr(), missing.addr()],
         });
-    assert!(Coordinator::execute_with_sink_runtime(
-        &tcp_phys,
-        &failing_config,
-        &cat,
-        goose_io::io_sink_runtime(),
-    )
-    .is_err());
+    assert!(
+        Coordinator::execute_with_sink_runtime(
+            &tcp_phys,
+            &failing_config,
+            &cat,
+            goose_io::io_sink_runtime(),
+        )
+        .is_err()
+    );
     assert_eq!(
         IcebergTableSource::open("retained", &dist_tcp_dir, None)
             .unwrap()

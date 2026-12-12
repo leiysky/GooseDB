@@ -20,9 +20,9 @@ use goose_vector::RowVector;
 use goose_vector::SinkEncodeTask;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
-use parquet::arrow::arrow_writer::compute_leaves;
 use parquet::arrow::arrow_writer::ArrowColumnChunk;
 use parquet::arrow::arrow_writer::ArrowRowGroupWriterFactory;
+use parquet::arrow::arrow_writer::compute_leaves;
 use parquet::file::writer::SerializedFileWriter;
 
 use super::*;

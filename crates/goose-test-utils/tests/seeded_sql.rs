@@ -21,8 +21,8 @@ use goose_exec::ExecutionConfig;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_test_utils::eval_oracle;
-use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::SplitMixRng;
+use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::sql_fixture::SqlFixture;
 
 struct Case {
@@ -192,7 +192,9 @@ fn check_seed(seed: u64, ctx: &SessionContext, coverage: &mut Coverage) {
             return;
         }
     }
-    panic!("no predicate retained a multi-row group and rejected a row: seed {seed}, {drivers} drivers\n{source}");
+    panic!(
+        "no predicate retained a multi-row group and rejected a row: seed {seed}, {drivers} drivers\n{source}"
+    );
 }
 
 fn run_seeds(start: u64, count: u64) {
@@ -208,7 +210,13 @@ fn run_seeds(start: u64, count: u64) {
         }
         eprintln!(
             "{drivers} drivers: nonempty joins {}/{count}, partial filters {}/{count}, multi-row groups {}/{count}, padded left joins {}/{}, predicates {}, fallbacks {}",
-            coverage.joined, coverage.filtered, coverage.grouped, coverage.padded, coverage.left_joins, coverage.predicates, coverage.fallbacks
+            coverage.joined,
+            coverage.filtered,
+            coverage.grouped,
+            coverage.padded,
+            coverage.left_joins,
+            coverage.predicates,
+            coverage.fallbacks
         );
     }
 }

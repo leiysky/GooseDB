@@ -532,12 +532,16 @@ mod tests {
         inbox.cv.notify_all();
         let error = push(3).unwrap_err();
         assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
-        assert!(error
-            .message
-            .contains("shuffle inbox backing reservation refused"));
-        assert!(error
-            .message
-            .contains(&format!("exchange=2 inbox={}", wire_chunk_cost(256))));
+        assert!(
+            error
+                .message
+                .contains("shuffle inbox backing reservation refused")
+        );
+        assert!(
+            error
+                .message
+                .contains(&format!("exchange=2 inbox={}", wire_chunk_cost(256)))
+        );
 
         inbox.drain_exchange_wire_chunks(1, 2).unwrap();
         assert!(push(3).unwrap());

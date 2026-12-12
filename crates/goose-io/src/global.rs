@@ -15,9 +15,9 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ops::Deref;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use asyncband::semaphore::Semaphore;
@@ -29,9 +29,9 @@ use reqwest::Client;
 use tokio::runtime::Handle;
 use tokio::runtime::Runtime;
 
+use crate::HttpUrlPolicy;
 use crate::caching::CachingObjectStore;
 use crate::storage_provider::IoStorageProvider;
-use crate::HttpUrlPolicy;
 
 thread_local! {
     static IS_IO_RUNTIME_THREAD: Cell<bool> = const { Cell::new(false) };

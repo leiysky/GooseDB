@@ -22,11 +22,6 @@ mod parameters;
 mod split;
 mod syntax;
 
-pub use binder::load_sample_result_schema;
-pub use binder::mutates_temp_tables;
-pub use binder::parse_context_sql;
-pub use binder::validate_read_only_sql;
-pub use binder::validate_sql_syntax;
 pub use binder::ContextOptions;
 pub use binder::ContextStatement;
 pub use binder::ContextTarget;
@@ -37,13 +32,18 @@ pub use binder::SchemaProvider;
 pub use binder::SinkTableTarget;
 pub use binder::SqlBinder;
 pub use binder::SqlStatement;
+pub use binder::load_sample_result_schema;
+pub use binder::mutates_temp_tables;
+pub use binder::parse_context_sql;
+pub use binder::validate_read_only_sql;
+pub use binder::validate_sql_syntax;
 pub use error::SqlError;
 pub use goose_function::temporal::parse_timestamp_literal;
+pub use parameters::BoundSql;
 pub use parameters::bind_named_literals;
 pub use parameters::bind_named_literals_mapped;
 pub use parameters::bind_positional_literals;
 pub use parameters::max_positional_parameter;
-pub use parameters::BoundSql;
 pub use split::split_sql_prefix;
 pub use split::split_sql_statement_ranges;
 pub use split::split_sql_statements;
@@ -81,7 +81,9 @@ mod tests {
             "SELECT 1 FROM orders WHERE EXISTS (SELECT 1 FROM lineitem)",
             "WITH keys AS (SELECT l_orderkey FROM lineitem) SELECT 1 FROM orders WHERE o_orderkey IN (SELECT l_orderkey FROM keys)",
         ] {
-            let SqlStatement::Query(plan) = sql_to_plan(sql, &catalog).unwrap() else { panic!("expected a query") };
+            let SqlStatement::Query(plan) = sql_to_plan(sql, &catalog).unwrap() else {
+                panic!("expected a query")
+            };
             assert_eq!(plan.referenced_tables(), ["lineitem", "orders"], "{sql}");
         }
     }
@@ -409,7 +411,9 @@ mod tests {
         assert_eq!(&sql[span.start..span.end], whole);
         let related = error.related_span.unwrap();
         assert_eq!(&sql[related.start..related.end], "0.1");
-        let sql = format!("SELECT 0, {whole}, 0 UNION (SELECT l.*, r.*, 0 FROM (SELECT 0 a) l, (SELECT {fractional} b) r LIMIT 1)");
+        let sql = format!(
+            "SELECT 0, {whole}, 0 UNION (SELECT l.*, r.*, 0 FROM (SELECT 0 a) l, (SELECT {fractional} b) r LIMIT 1)"
+        );
         let err = sql_to_plan(&sql, &catalog).unwrap_err();
         assert_eq!(err.diagnostic.map(|d| d.id()), Some("T0203"), "{err}");
         let span = err.span.unwrap();
@@ -871,9 +875,11 @@ mod tests {
 
         let error = sql_to_plan("INSERT INTO Item VALUES (1)", &catalog).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidSql);
-        assert!(error
-            .message
-            .contains("'Item' does not have a writable sink target"));
+        assert!(
+            error
+                .message
+                .contains("'Item' does not have a writable sink target")
+        );
         let stmt = sql_to_plan("INSERT INTO ITEM VALUES (1)", &catalog).unwrap();
         let (_, spec) = sink(&stmt);
         assert_eq!(spec.table_name.as_deref(), Some("item"));
@@ -1334,11 +1340,13 @@ mod tests {
         assert_eq!(ov_spec.write_mode, SinkWriteMode::Overwrite);
 
         // Invalid partition_by column rejected
-        assert!(sql_to_plan(
-            "COPY (SELECT c_custkey FROM customer) TO '/tmp/bad' (PARTITION_BY (nonexistent))",
-            &cat
-        )
-        .is_err());
+        assert!(
+            sql_to_plan(
+                "COPY (SELECT c_custkey FROM customer) TO '/tmp/bad' (PARTITION_BY (nonexistent))",
+                &cat
+            )
+            .is_err()
+        );
     }
 
     #[test]

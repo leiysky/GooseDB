@@ -142,24 +142,20 @@ fn parse_heap_v2(text: &str) -> io::Result<ParsedHeap> {
             continue;
         }
 
-        if let Some(rest) = line.strip_prefix("t*:") {
-            if let Some(addrs) = current_addrs.take() {
-                // Format: `t*: <inuse_objs>: <inuse_bytes> [<alloc_objs>: <alloc_bytes>]`
-                let before_bracket = rest.split('[').next().unwrap_or(rest);
-                let mut fields = before_bracket.split(':');
-                let objs = fields.next().and_then(|s| s.trim().parse::<u64>().ok());
-                if let Some(bytes_str) = fields.next() {
-                    if let Ok(raw_bytes) = bytes_str.trim().parse::<u64>() {
-                        if raw_bytes > 0 {
-                            let inuse_bytes = unbias_sampled_bytes(
-                                objs.unwrap_or(1),
-                                raw_bytes,
-                                parsed.sample_period,
-                            );
-                            parsed.stacks.push(HeapStack { addrs, inuse_bytes });
-                        }
-                    }
-                }
+        if let Some(rest) = line.strip_prefix("t*:")
+            && let Some(addrs) = current_addrs.take()
+        {
+            // Format: `t*: <inuse_objs>: <inuse_bytes> [<alloc_objs>: <alloc_bytes>]`
+            let before_bracket = rest.split('[').next().unwrap_or(rest);
+            let mut fields = before_bracket.split(':');
+            let objs = fields.next().and_then(|s| s.trim().parse::<u64>().ok());
+            if let Some(bytes_str) = fields.next()
+                && let Ok(raw_bytes) = bytes_str.trim().parse::<u64>()
+                && raw_bytes > 0
+            {
+                let inuse_bytes =
+                    unbias_sampled_bytes(objs.unwrap_or(1), raw_bytes, parsed.sample_period);
+                parsed.stacks.push(HeapStack { addrs, inuse_bytes });
             }
         }
     }

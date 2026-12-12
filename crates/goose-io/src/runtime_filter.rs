@@ -13,6 +13,6 @@
 // limitations under the License.
 
 pub use goose_vector::runtime_filter::BloomFilter;
+pub use goose_vector::runtime_filter::EXACT_BITSET_MAX_SPAN;
 pub use goose_vector::runtime_filter::RuntimeFilter;
 pub use goose_vector::runtime_filter::RuntimeFilterKind;
-pub use goose_vector::runtime_filter::EXACT_BITSET_MAX_SPAN;

@@ -18,6 +18,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use rustyline::Context;
+use rustyline::Helper;
 use rustyline::completion::Completer;
 use rustyline::completion::Pair;
 use rustyline::highlight::CmdKind;
@@ -25,8 +27,6 @@ use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
 use rustyline::hint::HistoryHinter;
 use rustyline::validate::Validator;
-use rustyline::Context;
-use rustyline::Helper;
 use serde_json::Value;
 
 use super::commands;
@@ -471,7 +471,7 @@ impl GooseReplHelper<'_> {
                         return (
                             offset,
                             matches(OutputFormat::names().iter().copied(), value, false),
-                        )
+                        );
                     }
                     ".timer" | ".profile" | ".explain" | ".headers" | ".echo" => {
                         return (offset, matches(["on", "off"], value, false));
@@ -817,10 +817,11 @@ fn bracket_pair(line: &str, cursor: usize) -> Option<(usize, usize)> {
         if let Some(kind) = brackets.iter().position(|b| *b == byte) {
             if kind % 2 == 0 {
                 stack.push((kind, start));
-            } else if let Some((open, at)) = stack.pop() {
-                if kind == open + 1 && (at == focus || start == focus) {
-                    return Some((at, start));
-                }
+            } else if let Some((open, at)) = stack.pop()
+                && kind == open + 1
+                && (at == focus || start == focus)
+            {
+                return Some((at, start));
             }
         }
     }

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::cast;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -23,25 +22,26 @@ use goose_ir::SinkOptions;
 use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 use goose_ir::TableScanSpec;
+use goose_ir::cast;
 use syntax::CopySource;
 use syntax::CreateSource;
 use syntax::ParsedCopy;
 use syntax::ParsedCopyFrom;
 use syntax::ParsedCreate;
 
-use super::declared_name;
-use super::etl_options::infer_copy_format_from_target;
-use super::etl_options::normalize_partition_cols;
-use super::etl_options::validate_goose_sink;
-use super::etl_options::EtlOptionBuilder;
-use super::expr::alias_if_renamed;
-use super::expr::bind_data_type;
-use super::scan::custom_scan_uri;
-use super::scope::ident_parts;
-use super::scope::IdentRef;
 use super::SinkTableTarget;
 use super::SqlBinder;
 use super::SqlStatement;
+use super::declared_name;
+use super::etl_options::EtlOptionBuilder;
+use super::etl_options::infer_copy_format_from_target;
+use super::etl_options::normalize_partition_cols;
+use super::etl_options::validate_goose_sink;
+use super::expr::alias_if_renamed;
+use super::expr::bind_data_type;
+use super::scan::custom_scan_uri;
+use super::scope::IdentRef;
+use super::scope::ident_parts;
 use crate::error::SqlError;
 use crate::syntax::ast::ColumnDef;
 use crate::syntax::ast::ObjectName;

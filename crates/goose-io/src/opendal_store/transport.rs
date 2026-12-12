@@ -14,8 +14,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
@@ -33,11 +33,11 @@ use opendal::HttpTransporter;
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
-use crate::io_scheduler::acquire_wire;
-use crate::io_scheduler::inherited_read;
 use crate::io_scheduler::AdmittedRead;
 use crate::io_scheduler::ObjectIoPermit;
 use crate::io_scheduler::WeightedIoLimiter;
+use crate::io_scheduler::acquire_wire;
+use crate::io_scheduler::inherited_read;
 
 pub(super) fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
     let text = headers
@@ -370,13 +370,11 @@ impl HttpTransport for ScheduledTransport {
                 "Object server ignored a nonzero byte offset",
             ));
         }
-        if is_head {
-            if let Some(flag) = &self.probe_allowed {
-                flag.store(
-                    matches!(response.status().as_u16(), 403 | 405 | 501),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-            }
+        if is_head && let Some(flag) = &self.probe_allowed {
+            flag.store(
+                matches!(response.status().as_u16(), 403 | 405 | 501),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
         if let Some(delay) = retry_after(response.headers())
             .filter(|_| response.status().is_client_error() || response.status().is_server_error())
@@ -395,10 +393,9 @@ impl HttpTransport for ScheduledTransport {
                 *wait = Some(RetryWindow::Exhausted);
             } else if let Some(until) =
                 until.filter(|_| !matches!(*wait, Some(RetryWindow::Exhausted)))
+                && !matches!(*wait,Some(RetryWindow::Until(old)) if old>=until)
             {
-                if !matches!(*wait,Some(RetryWindow::Until(old)) if old>=until) {
-                    *wait = Some(RetryWindow::Until(until));
-                }
+                *wait = Some(RetryWindow::Until(until));
             }
         }
         let successful = response.status().is_success();
@@ -474,12 +471,12 @@ impl<S: Stream<Item = opendal::Result<Buffer>> + Unpin> Stream for AdmittedBody<
         if self.permit.is_none() {
             return Poll::Ready(None);
         }
-        if let Some(stop) = self.stop.as_mut() {
-            if let Poll::Ready(error) = stop.as_mut().poll(cx) {
-                self.inflight.take();
-                self.permit.take();
-                return Poll::Ready(Some(Err(error)));
-            }
+        if let Some(stop) = self.stop.as_mut()
+            && let Poll::Ready(error) = stop.as_mut().poll(cx)
+        {
+            self.inflight.take();
+            self.permit.take();
+            return Poll::Ready(Some(Err(error)));
         }
         let next = Pin::new(&mut self.stream).poll_next(cx);
         match &next {

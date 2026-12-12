@@ -28,13 +28,13 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
-use deletes::bind_equality_deletes;
 use deletes::LazyDeleteCache;
 use deletes::ResolvedDeletes;
+use deletes::bind_equality_deletes;
 use evolution::adapted_rg_stats;
 use evolution::build_file_column_mapping;
 use goose_file::GooseDataFile;
@@ -47,8 +47,8 @@ use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
-use morsel::stream_adapted_iceberg_morsel;
 pub use morsel::IcebergAdaptedMorsel;
+use morsel::stream_adapted_iceberg_morsel;
 use parking_lot::RwLock;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::FileReader;
@@ -59,36 +59,36 @@ use partition::PartitionPruner;
 use partition::Transform;
 
 use crate::error::IoError;
+use crate::iceberg::manifest::DataFileEntry;
+use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
+use crate::iceberg::manifest::ManifestEntry;
+use crate::iceberg::manifest::ManifestListEntry;
+use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::manifest::decode_iceberg_bound;
 use crate::iceberg::manifest::fetch_snapshot_manifest_bytes_async;
 use crate::iceberg::manifest::parse_snapshot_manifest_bytes;
 use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::manifest::read_snapshot_manifest_at;
-use crate::iceberg::manifest::DataFileEntry;
-use crate::iceberg::manifest::ManifestEntry;
-use crate::iceberg::manifest::ManifestListEntry;
-use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
-use crate::iceberg::manifest::ROW_ID;
-use crate::iceberg::metadata::iceberg_schema_to_ir;
-use crate::iceberg::metadata::local_iceberg_path;
-use crate::iceberg::metadata::resolve_iceberg_location;
-use crate::iceberg::metadata::resolve_iceberg_path_with_location;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::iceberg_schema_to_ir;
+use crate::iceberg::metadata::local_iceberg_path;
+use crate::iceberg::metadata::resolve_iceberg_location;
+use crate::iceberg::metadata::resolve_iceberg_path_with_location;
 use crate::local_scan::LocalUringDriver;
+use crate::object_store::ObjectStore;
+use crate::object_store::ObjectStoreChunkReader;
+use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
+use crate::object_store::RawParquetFooter;
 use crate::object_store::decode_parquet_footer_metadata;
 use crate::object_store::fetch_parquet_footer_bytes;
 use crate::object_store::load_parquet_metadata_and_tail_with_len;
 use crate::object_store::meta_pipeline::metadata_decode_threads;
 use crate::object_store::meta_pipeline::run_staged_interleaved_pipeline;
-use crate::object_store::ObjectStore;
-use crate::object_store::ObjectStoreChunkReader;
-use crate::object_store::RawParquetFooter;
-use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
 use crate::parquet_reader::extract_rg_stats_with_metadata;
 use crate::parquet_reader::page_index::IndexFile;
 use crate::parquet_reader::page_index::PageIndexCache;
@@ -103,8 +103,8 @@ use crate::prefetch::ObjectStoreScanOptions;
 use crate::prefetch::RgPrefetchPlan;
 use crate::runtime_filter::RuntimeFilter;
 use crate::runtime_filter::RuntimeFilterKind;
-use crate::stats::can_prune_with_filters;
 use crate::stats::ColumnStats;
+use crate::stats::can_prune_with_filters;
 use crate::table_source::IoMorsel;
 use crate::table_source::ObjectStoreMorselContext;
 use crate::table_source::ParquetMorsel;
@@ -1468,10 +1468,10 @@ impl IcebergTableSource {
                                     continue;
                                 }
                                 manifest_had_surviving = true;
-                                if include_footers {
-                                    if let Some(job) = footer_of(tracked).and_then(footer_job) {
-                                        enqueue_low(job);
-                                    }
+                                if include_footers
+                                    && let Some(job) = footer_of(tracked).and_then(footer_job)
+                                {
+                                    enqueue_low(job);
                                 }
                             }
                             if manifest_had_surviving {
@@ -1977,11 +1977,11 @@ impl TableSource for IcebergTableSource {
     }
 
     fn encode_stage_source(&self, filters: &[Expr]) -> exn::Result<Option<Vec<u8>>, IoError> {
-        use crate::stage_scan::encode_io_stage_scan;
         use crate::stage_scan::IcebergStageDataEntry;
         use crate::stage_scan::IcebergStageScan;
         use crate::stage_scan::IoStageScanPayload;
         use crate::stage_scan::WireTrackedFile;
+        use crate::stage_scan::encode_io_stage_scan;
 
         let mut pre_pruned_files = self.pre_pruned_files;
         let mut _ignored_total = self.pre_pruned_files;
@@ -2432,7 +2432,7 @@ impl TableSource for IcebergTableSource {
         let owned: HashSet<String> = files
             .iter()
             .zip(&owners)
-            .filter(|(_, &own)| own)
+            .filter(|&(_, &own)| own)
             .map(|(&(name, _), _)| name.to_owned())
             .collect();
         let (morsels, mut stats) = self.plan_scan(
@@ -2764,19 +2764,19 @@ impl IcebergTableSource {
                 };
                 let mut cache = crate::parquet_variant::ArrowScanCache::default();
                 for (source, field) in column_sources.iter_mut().zip(&target_fields) {
-                    if let evolution::FileColumnSource::Nested { root, leaves } = source {
-                        if field.field_type.is_object() {
-                            let first = leaves.first().copied().ok_or_else(|| {
-                                IoError::data_corruption("Iceberg nested root has no leaves")
-                            })?;
-                            *leaves = cache.select_iceberg_children(
-                                meta,
-                                *root,
-                                first,
-                                field,
-                                &self.name_mapping,
-                            )?;
-                        }
+                    if let evolution::FileColumnSource::Nested { root, leaves } = source
+                        && field.field_type.is_object()
+                    {
+                        let first = leaves.first().copied().ok_or_else(|| {
+                            IoError::data_corruption("Iceberg nested root has no leaves")
+                        })?;
+                        *leaves = cache.select_iceberg_children(
+                            meta,
+                            *root,
+                            first,
+                            field,
+                            &self.name_mapping,
+                        )?;
                     }
                 }
                 Some(Arc::new(morsel::PhysicalColumns {
@@ -2983,10 +2983,9 @@ impl IcebergTableSource {
                 MorselPrefetchHub::new_deferred(store, self.object_store_opts.clone(), rg_plans);
             for (morsel, slot_id_opt) in raw_morsels.iter_mut().zip(morsel_slot_ids) {
                 if let (PendingIcebergMorsel::Parquet(pm, _), Some(slot_id)) = (morsel, slot_id_opt)
+                    && let Some(os_ctx) = pm.object_store.as_mut()
                 {
-                    if let Some(os_ctx) = pm.object_store.as_mut() {
-                        os_ctx.prefetch_ticket = Some(hub.new_ticket(slot_id));
-                    }
+                    os_ctx.prefetch_ticket = Some(hub.new_ticket(slot_id));
                 }
             }
         }

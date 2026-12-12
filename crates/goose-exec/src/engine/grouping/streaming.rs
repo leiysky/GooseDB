@@ -24,18 +24,20 @@ use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_vector::RowVector;
 
+use super::GroupingOutput;
+use super::GroupingRequest;
 use super::standard::aggregate_spill_coordinator;
 use super::standard::configure_parallel_groups;
 use super::standard::finalize_standard_grouping_states;
-use super::GroupingOutput;
-use super::GroupingRequest;
-use crate::engine::pipeline::decompose_pipeline;
-use crate::engine::pipeline::run_decomposed_pipeline;
+use crate::ProfileHashAggMode as AggProfile;
+use crate::ProfileOperatorKind as Kind;
+use crate::engine::ExecutionContext;
 use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::UnionSemiFilterSpec;
+use crate::engine::pipeline::decompose_pipeline;
+use crate::engine::pipeline::run_decomposed_pipeline;
 use crate::engine::steps::GlobalSinkResult;
 use crate::engine::steps::StreamStep;
-use crate::engine::ExecutionContext;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
@@ -44,8 +46,6 @@ use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
-use crate::ProfileHashAggMode as AggProfile;
-use crate::ProfileOperatorKind as Kind;
 
 pub(super) fn expr_is_order_independent_mergeable_agg(expr: &Expr) -> bool {
     let Expr::Aggregate {

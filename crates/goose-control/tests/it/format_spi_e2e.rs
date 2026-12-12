@@ -15,14 +15,14 @@
 #[path = "../../../goose-io/tests/it/common/format_bcol.rs"]
 mod bcol;
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
+use bcol::BcolDriver;
 use bcol::dataset;
 use bcol::encode_file;
-use bcol::BcolDriver;
-use goose_control::catalog::TableKind;
 use goose_control::RoutingMode;
+use goose_control::catalog::TableKind;
 use goose_exec::ExecutionConfig;
 use goose_io::FormatRegistry;
 use goose_io::IoStorageProvider;
@@ -42,10 +42,12 @@ fn sql_format_spi_publishes_locally_and_on_stateless_workers() {
     let input = input.to_str().unwrap();
     let coordinator = Arc::new(BcolDriver::default());
     let control = local_coordinator(2, 1);
-    assert!(control
-        .register_format_driver(coordinator.clone())
-        .unwrap()
-        .is_none());
+    assert!(
+        control
+            .register_format_driver(coordinator.clone())
+            .unwrap()
+            .is_none()
+    );
     assert!(control.format_driver(" BCOL ").is_some());
     let overlay = control.session_overlay();
     assert!(overlay.unregister_format_driver(" BCOL ").is_some());
@@ -202,10 +204,12 @@ fn inherited_custom_format_table_stays_writable() {
     assert_eq!(record.kind, TableKind::Custom);
     assert_eq!(record.location, destination);
     let tables = overlay.execute_sql("SHOW TABLES", Some(10)).unwrap();
-    assert!(tables
-        .rows
-        .iter()
-        .any(|row| row[..2] == [json!("boot"), json!("bcol")]));
+    assert!(
+        tables
+            .rows
+            .iter()
+            .any(|row| row[..2] == [json!("boot"), json!("bcol")])
+    );
     overlay
         .execute_sql("INSERT INTO boot VALUES (2)", None)
         .unwrap();

@@ -22,10 +22,10 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -33,15 +33,15 @@ use std::task::Waker;
 use asyncband::event::ManualResetEvent;
 use parking_lot::Mutex;
 
+use super::BoxFuture;
+use super::JoinAllResults;
 use super::io_deadline;
 use super::query_read;
 use super::query_scan;
 use super::spawn_io;
-use super::BoxFuture;
-use super::JoinAllResults;
 use crate::error::IoError;
-use crate::io_channel::bounded_io_channel;
 use crate::io_channel::IoReceiver;
+use crate::io_channel::bounded_io_channel;
 
 const MAX_DECODE_WORKERS: usize = 8;
 

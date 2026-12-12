@@ -13,12 +13,12 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::panic::catch_unwind;
 use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::sync::Arc;
 
 use fastant::Instant;
 use goose_ir::GlobalContext;
@@ -33,19 +33,20 @@ use goose_vector::TableSource;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
-use super::finish_physical_profile;
-use super::grouping::partial::try_streaming_partial;
-use super::grouping::partial::PartialSink;
-use super::result_worker::ResultProducer;
-use super::result_worker::ResultWorkers;
-use super::root_streams_through_pipeline;
-use super::run_streaming_pipeline;
 use super::CteResults;
 use super::ExecutionContext;
 use super::PhysicalPlan;
 use super::PipelineSinkKind;
 use super::RootBatches;
 use super::SinkRuntime;
+use super::finish_physical_profile;
+use super::grouping::partial::PartialSink;
+use super::grouping::partial::try_streaming_partial;
+use super::result_worker::ResultProducer;
+use super::result_worker::ResultWorkers;
+use super::root_streams_through_pipeline;
+use super::run_streaming_pipeline;
+use crate::ExecutionConfig;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -53,9 +54,8 @@ use crate::metrics::ExecutionProfile;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::MetricsSnapshot;
 use crate::metrics::ProfileOperatorKind;
-use crate::spill_buffer::charge_batch;
 use crate::spill_buffer::BatchStream;
-use crate::ExecutionConfig;
+use crate::spill_buffer::charge_batch;
 
 type ChargedBatch = (RowVector, MemoryReservation);
 type PullItem = exn::Result<ChargedBatch, ExecError>;

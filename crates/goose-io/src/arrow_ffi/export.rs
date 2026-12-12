@@ -27,15 +27,15 @@ use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 
-use super::catch_ffi_panic;
+use super::ARROW_EXTENSION_NAME_KEY;
+use super::ARROW_FLAG_NULLABLE;
 use super::ArrowArray;
 use super::ArrowArrayStream;
 use super::ArrowSchema;
-use super::ARROW_EXTENSION_NAME_KEY;
-use super::ARROW_FLAG_NULLABLE;
 use super::ERRNO_EINVAL;
 use super::ERRNO_EIO;
 use super::VARIANT_EXTENSION_NAME;
+use super::catch_ffi_panic;
 use crate::error::IoError;
 
 struct SchemaPrivateData {
@@ -826,10 +826,10 @@ pub fn export_arrow_stream_from_iter(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
-    use std::sync::Arc;
 
     use super::*;
 

@@ -17,12 +17,12 @@
 use std::cmp::Ordering;
 
 use goose_function::FuncRegistry;
-use goose_ir::scalar_fn;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
+use goose_ir::scalar_fn;
 use goose_vector::Vector;
 
 use super::civil;

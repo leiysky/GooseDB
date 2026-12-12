@@ -12,15 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use fastant::Instant;
 use goose_exec::PhysicalPlan;
@@ -30,12 +30,12 @@ use parking_lot::RwLock;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::history::now_epoch_ms;
+use crate::ControlError;
 use crate::history::RoutingMode;
+use crate::history::now_epoch_ms;
 use crate::metrics::escape_prometheus_label;
 use crate::metrics::metric;
 use crate::metrics::metric_header;
-use crate::ControlError;
 
 /// Projected scan work, including filter-only columns and pushed predicate selectivity.
 pub const DEFAULT_SCALE_OUT_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
@@ -134,10 +134,10 @@ pub struct ClusterSnapshot {
 
 /// Registration IDs are opaque decimal strings on the HTTP API so every u64 survives JSON.
 pub(crate) mod generation_json {
-    use serde::de::Error;
     use serde::Deserialize;
     use serde::Deserializer;
     use serde::Serializer;
+    use serde::de::Error;
 
     pub fn serialize<S: Serializer>(generation: &u64, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(generation)
@@ -282,23 +282,22 @@ impl ClusterState {
     pub(crate) fn release_idle(&self, ids: &[String]) {
         let mut w = self.workers.write();
         for id in ids {
-            if let Some(e) = w.get_mut(id) {
-                if e.active_tasks == 0 {
-                    e.idle_since = Some(Instant::now());
-                }
+            if let Some(e) = w.get_mut(id)
+                && e.active_tasks == 0
+            {
+                e.idle_since = Some(Instant::now());
             }
         }
     }
     pub(crate) fn drain_if_idle(&self, w: &WorkerEntry, ttl: std::time::Duration) {
-        if let Some(e) = self.workers.write().get_mut(&w.worker_id) {
-            if e.generation == w.generation
-                && e.state == WorkerLifecycleState::Healthy
-                && e.active_tasks == 0
-                && e.maintenance_leases == 0
-                && e.idle_since.is_some_and(|t| t.elapsed() >= ttl)
-            {
-                e.state = WorkerLifecycleState::Draining;
-            }
+        if let Some(e) = self.workers.write().get_mut(&w.worker_id)
+            && e.generation == w.generation
+            && e.state == WorkerLifecycleState::Healthy
+            && e.active_tasks == 0
+            && e.maintenance_leases == 0
+            && e.idle_since.is_some_and(|t| t.elapsed() >= ttl)
+        {
+            e.state = WorkerLifecycleState::Draining;
         }
     }
 
@@ -440,18 +439,17 @@ impl ClusterState {
 
     pub(crate) fn invalidate_worker(&self, worker: &WorkerEntry) -> bool {
         let mut live = self.workers.write();
-        if let Some(entry) = live.get_mut(&worker.worker_id) {
-            if entry.generation == worker.generation
-                && !matches!(
-                    entry.state,
-                    WorkerLifecycleState::Draining | WorkerLifecycleState::Offline
-                )
-            {
-                entry.mark_offline("probe_failed");
-                drop(live);
-                self.wake_pool();
-                return true;
-            }
+        if let Some(entry) = live.get_mut(&worker.worker_id)
+            && entry.generation == worker.generation
+            && !matches!(
+                entry.state,
+                WorkerLifecycleState::Draining | WorkerLifecycleState::Offline
+            )
+        {
+            entry.mark_offline("probe_failed");
+            drop(live);
+            self.wake_pool();
+            return true;
         }
         false
     }
@@ -799,7 +797,7 @@ impl ClusterState {
 
     pub fn prometheus_metrics(&self) -> String {
         let m = self.autoscaler_metrics();
-        let mut out=format!(
+        let mut out = format!(
             "# HELP goose_desired_workers Desired stateless worker replicas for KEDA/HPA.\n\
              # TYPE goose_desired_workers gauge\n\
              goose_desired_workers {}\n\
@@ -942,13 +940,13 @@ mod tests {
 
     #[test]
     fn routing_estimate_charges_projected_and_filter_columns_once_per_cte() {
-        use goose_ir::col;
-        use goose_ir::lit;
         use goose_ir::DataType;
         use goose_ir::Field;
         use goose_ir::ScalarValue;
         use goose_ir::Schema;
         use goose_ir::TableScanSpec;
+        use goose_ir::col;
+        use goose_ir::lit;
         use goose_vector::RowVector;
         use goose_vector::Vector;
         let schema = Schema::new(
@@ -979,9 +977,11 @@ mod tests {
             .admission_plan(&repeated, &Default::default(), Some(cap), None)
             .unwrap();
         assert_eq!(admitted.prepared.bytes(), cap);
-        assert!(control
-            .admission_plan(&repeated, &Default::default(), Some(cap - 1), None)
-            .is_err());
+        assert!(
+            control
+                .admission_plan(&repeated, &Default::default(), Some(cap - 1), None)
+                .is_err()
+        );
         let mut spec = TableScanSpec::new("t", schema.clone());
         let size = |spec: &TableScanSpec| {
             estimate_logical_scan_bytes(&LogicalPlan::TableScan(spec.clone()), &catalog)
@@ -1100,9 +1100,11 @@ mod tests {
         state.finish_worker_registration(&entry).unwrap();
         state.drain_worker("worker").unwrap();
         let expired = Instant::now() + state.stale_timeout() + std::time::Duration::from_secs(1);
-        assert!(state
-            .heartbeat_with_cache_at("worker", Some(entry.generation), 0, None, None, expired)
-            .is_err());
+        assert!(
+            state
+                .heartbeat_with_cache_at("worker", Some(entry.generation), 0, None, None, expired)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1131,12 +1133,16 @@ mod tests {
             .finish_worker_registration(&join(82, Some(first.generation)).unwrap())
             .unwrap();
         assert!(join(81, Some(first.generation)).is_err());
-        assert!(state
-            .heartbeat_generation("reused", Some(first.generation), 1, None)
-            .is_err());
-        assert!(state
-            .drain_worker_generation("reused", Some(first.generation))
-            .is_err());
+        assert!(
+            state
+                .heartbeat_generation("reused", Some(first.generation), 1, None)
+                .is_err()
+        );
+        assert!(
+            state
+                .drain_worker_generation("reused", Some(first.generation))
+                .is_err()
+        );
         assert!(!state.invalidate_worker(&first));
         assert_eq!(state.healthy_workers()[0].generation, next.generation);
         let response = serde_json::to_value(state.snapshot("coordinator")).unwrap();
@@ -1194,42 +1200,59 @@ mod tests {
             .heartbeat_generation("w1", Some(first.generation), 0, None)
             .unwrap();
         assert!(state.healthy_workers().is_empty());
-        assert!(state
-            .start_worker_registration("w2".into(), first.rpc_addr.clone(), None, (1, 1), 2, None)
-            .is_err());
+        assert!(
+            state
+                .start_worker_registration(
+                    "w2".into(),
+                    first.rpc_addr.clone(),
+                    None,
+                    (1, 1),
+                    2,
+                    None
+                )
+                .is_err()
+        );
 
         let first = state.finish_worker_registration(&first).unwrap();
         assert_eq!(state.healthy_workers().len(), 1);
         state.invalidate_worker(&first);
-        assert!(state
-            .heartbeat_generation("w1", Some(first.generation), 0, None)
-            .is_err());
+        assert!(
+            state
+                .heartbeat_generation("w1", Some(first.generation), 0, None)
+                .is_err()
+        );
         assert!(state.healthy_workers().is_empty());
 
         let second = start();
         assert_ne!(first.generation, second.generation);
         assert!(state.finish_worker_registration(&first).is_err());
-        assert!(state
-            .drain_worker_generation("w1", Some(first.generation))
-            .is_err());
-        assert!(state
-            .heartbeat_generation("w1", Some(first.generation), 0, None)
-            .is_err());
+        assert!(
+            state
+                .drain_worker_generation("w1", Some(first.generation))
+                .is_err()
+        );
+        assert!(
+            state
+                .heartbeat_generation("w1", Some(first.generation), 0, None)
+                .is_err()
+        );
         state.finish_worker_registration(&second).unwrap();
 
         state
             .drain_worker_generation("w1", Some(second.generation))
             .unwrap();
-        assert!(state
-            .start_worker_registration(
-                "w1".into(),
-                second.rpc_addr.clone(),
-                None,
-                (1, 1),
-                1,
-                Some(second.generation)
-            )
-            .is_err());
+        assert!(
+            state
+                .start_worker_registration(
+                    "w1".into(),
+                    second.rpc_addr.clone(),
+                    None,
+                    (1, 1),
+                    1,
+                    Some(second.generation)
+                )
+                .is_err()
+        );
         let entry = state
             .heartbeat_generation("w1", Some(second.generation), 2, None)
             .unwrap();
@@ -1241,9 +1264,11 @@ mod tests {
             state.evict_stale_workers_at(Instant::now() + std::time::Duration::from_secs(60)),
             1
         );
-        assert!(state
-            .heartbeat_generation("w1", Some(second.generation), 0, None)
-            .is_err());
+        assert!(
+            state
+                .heartbeat_generation("w1", Some(second.generation), 0, None)
+                .is_err()
+        );
         assert_eq!(state.list_workers()[0].state, WorkerLifecycleState::Offline);
     }
 }

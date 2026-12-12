@@ -16,9 +16,9 @@ use std::io::BufReader;
 use std::io::Read;
 use std::io::Write;
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 use goose_vector::QueryDeadline;
@@ -85,7 +85,11 @@ fn interrupt_upload(stall_part: bool) {
                     "<Error><Code>SlowDown</Code></Error>",
                 )
             } else if line.starts_with("POST ") && line.contains("?uploads") {
-                ("200 OK","","<InitiateMultipartUploadResult><UploadId>fixture</UploadId></InitiateMultipartUploadResult>")
+                (
+                    "200 OK",
+                    "",
+                    "<InitiateMultipartUploadResult><UploadId>fixture</UploadId></InitiateMultipartUploadResult>",
+                )
             } else if line.starts_with("PUT ") && !stall_part {
                 ("200 OK", "ETag: \"fixture\"\r\n", "")
             } else {
@@ -110,7 +114,7 @@ fn interrupt_upload(stall_part: bool) {
             write!(s,"HTTP/1.1 {status}\r\n{extras}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         }
     });
-    let _deadline = QueryDeadline::after_ms(Some(if stall_part { 4000 } else { 800 })).enter();
+    let _part_deadline = QueryDeadline::after_ms(stall_part.then_some(4000)).enter();
     let id = ShuffleSegmentId {
         job: 1,
         attempt: 2,
@@ -121,6 +125,12 @@ fn interrupt_upload(stall_part: bool) {
         for _ in 0..3 {
             writer.append(vec![1; 5 << 20])?;
         }
+        // Flush the last full part before starting the deadline for the stalled
+        // completion response. Uploading 15 MiB can itself take longer on busy hosts.
+        if !stall_part {
+            writer.append(vec![0])?;
+        }
+        let _completion_deadline = QueryDeadline::after_ms((!stall_part).then_some(800)).enter();
         writer.finish()
     })();
     assert_eq!(result.unwrap_err().code, goose_ir::ErrorCode::Cancelled);
@@ -315,9 +325,11 @@ fn concurrent_multipart_upload_writes_parts_in_parallel_and_completes() {
     assert_eq!(reassembled.len(), patterns.len() * part_len + 1);
     for (idx, &pat) in patterns.iter().enumerate() {
         let start = idx * part_len;
-        assert!(reassembled[start..start + part_len]
-            .iter()
-            .all(|&b| b == pat));
+        assert!(
+            reassembled[start..start + part_len]
+                .iter()
+                .all(|&b| b == pat)
+        );
     }
     assert_eq!(*reassembled.last().unwrap(), 0);
     assert!(

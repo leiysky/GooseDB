@@ -15,17 +15,17 @@
 use datasketches::hll::HllSketch;
 use datasketches::hll::HllType;
 use datasketches::hll::HllUnion;
-use goose_ir::variant::VariantRef;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::VariantBuilder;
 use goose_ir::VariantValue;
+use goose_ir::variant::VariantRef;
 
+use super::AggSpec;
 use super::moments::Moments;
 use super::ordered::OrderedCollection;
 use super::scalar_as_f64;
-use super::AggSpec;
 use crate::error::ExecError;
 
 // The vector format uses 32-bit offsets for variable-width values.
@@ -314,12 +314,12 @@ impl ExtendedAgg {
     }
 
     fn array_value(&self) -> Result<Option<VariantValue>, goose_ir::IrError> {
-        if let State::Array { builder, count, .. } = &self.state {
-            if *count != 0 {
-                let mut builder = builder.clone();
-                builder.end_array()?;
-                return builder.finish().map(Some);
-            }
+        if let State::Array { builder, count, .. } = &self.state
+            && *count != 0
+        {
+            let mut builder = builder.clone();
+            builder.end_array()?;
+            return builder.finish().map(Some);
         }
         Ok(None)
     }

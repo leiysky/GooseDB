@@ -27,17 +27,15 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use goose_io::credentials::StorageCredentials;
-use goose_io::stage_scan::decode_stage_source;
 use goose_io::BoxFuture;
 use goose_io::GooseColumnWriteOptions;
 use goose_io::GooseDb;
@@ -46,6 +44,8 @@ use goose_io::GooseSortKey;
 use goose_io::GooseWriteOptions;
 use goose_io::IoError;
 use goose_io::ObjectStore;
+use goose_io::credentials::StorageCredentials;
+use goose_io::stage_scan::decode_stage_source;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
@@ -420,13 +420,11 @@ fn drain(db: &GooseDb, stage: bool) -> exn::Result<Vec<String>, IoError> {
             source.read_morsel_streaming(morsel, 333, 64 * 1024, &mut |_| Ok(true))?;
         }
 
-        if stage {
-            if let Some(payload) = source.encode_stage_source(&[])? {
-                let remote = decode_stage_source(&name, &schema, &payload, Vec::new())?;
-                let (morsels, _) = remote.plan_morsels(None, &[], 4_096)?;
-                for morsel in &morsels {
-                    remote.read_morsel(morsel, 1_000)?;
-                }
+        if stage && let Some(payload) = source.encode_stage_source(&[])? {
+            let remote = decode_stage_source(&name, &schema, &payload, Vec::new())?;
+            let (morsels, _) = remote.plan_morsels(None, &[], 4_096)?;
+            for morsel in &morsels {
+                remote.read_morsel(morsel, 1_000)?;
             }
         }
         out.extend(rows);
@@ -1160,10 +1158,12 @@ fn hostile_values(slot: &Slot, original: u64, file_len: u64) -> Vec<(u64, Expect
 fn valid_fixtures_round_trip_through_every_reader() {
     let fixture = fixture();
     assert_eq!(fixture.expected.len(), 1_500 + 300);
-    assert!(fixture
-        .expected
-        .iter()
-        .any(|row| row.contains("NaN") && row.starts_with("events:")));
+    assert!(
+        fixture
+            .expected
+            .iter()
+            .any(|row| row.contains("NaN") && row.starts_with("events:"))
+    );
     let tiny = tiny_fixture();
     assert_eq!(tiny.expected.len(), 5);
 

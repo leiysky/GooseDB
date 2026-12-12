@@ -445,15 +445,21 @@ mod tests {
                 && first.contains("3.00k rows/s"),
             "{first}"
         );
-        assert!(line(&mut state, 4000, 4_000_000, false)
-            .unwrap()
-            .contains("40%"));
-        assert!(line(&mut state, 5000, 10_000_000, false)
-            .unwrap()
-            .contains("finishing"));
-        assert!(line(&mut state, 5000, 10_000_000, true)
-            .unwrap()
-            .contains("avg 2.00 MB/s"));
+        assert!(
+            line(&mut state, 4000, 4_000_000, false)
+                .unwrap()
+                .contains("40%")
+        );
+        assert!(
+            line(&mut state, 5000, 10_000_000, false)
+                .unwrap()
+                .contains("finishing")
+        );
+        assert!(
+            line(&mut state, 5000, 10_000_000, true)
+                .unwrap()
+                .contains("avg 2.00 MB/s")
+        );
     }
 
     #[test]
@@ -528,10 +534,12 @@ mod tests {
             assert!(line.contains(&format!("stage {n}  ")));
             assert!(!line.contains(&format!("stage {n}/")));
         }
-        assert!(state
-            .line(Duration::from_secs(6), &p, true, false, 120)
-            .unwrap()
-            .contains("stage 2/2"));
+        assert!(
+            state
+                .line(Duration::from_secs(6), &p, true, false, 120)
+                .unwrap()
+                .contains("stage 2/2")
+        );
     }
 
     #[test]

@@ -20,16 +20,16 @@ use std::hash::Hasher;
 
 pub use ops::*;
 use stacksafe::stacksafe;
+pub(crate) use walk::DropWorklist;
 pub(crate) use walk::expr_children;
 pub(crate) use walk::impl_expr_walk;
-pub(crate) use walk::DropWorklist;
 
+use crate::IrError;
 use crate::types::ColumnId;
 use crate::types::DataType;
 use crate::types::Field;
 use crate::types::ScalarValue;
 use crate::types::Schema;
-use crate::IrError;
 
 #[derive(Debug)]
 pub enum Expr {
@@ -427,10 +427,10 @@ impl Expr {
         };
         let ty = |expr: &Expr| {
             let t = expr.get_type();
-            if let Some(s) = schema {
-                if t == DataType::Null || matches!(expr, Self::Column { .. }) {
-                    return expr.data_type(s).unwrap_or(DataType::Null);
-                }
+            if let Some(s) = schema
+                && (t == DataType::Null || matches!(expr, Self::Column { .. }))
+            {
+                return expr.data_type(s).unwrap_or(DataType::Null);
             }
             t
         };

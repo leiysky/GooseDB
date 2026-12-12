@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::properties::column_slot;
 use goose_ir::BinaryOp;
+use goose_ir::properties::column_slot;
 
+use super::cardinality;
+use super::filter_lineage;
 use super::*;
-use crate::engine::filter_lineage;
 
 #[derive(Debug, Clone, Default)]
 pub enum BuildSide {
@@ -53,7 +54,7 @@ fn select(
         let mut scoped = ctes.clone();
         for def in definitions {
             select(&mut def.plan, catalog, &scoped);
-            if let Some(rows) = crate::engine::filter_rows(&def.plan, catalog, &scoped) {
+            if let Some(rows) = cardinality::filter_rows(&def.plan, catalog, &scoped) {
                 scoped.insert(def.id, rows);
             } else {
                 scoped.remove(&def.id);
@@ -71,7 +72,7 @@ fn select(
     else {
         return;
     };
-    let selected = crate::engine::filter_rows(left, catalog, ctes).and_then(|preserved| {
+    let selected = cardinality::filter_rows(left, catalog, ctes).and_then(|preserved| {
         WitnessSpec::plan(plan, catalog, Some(preserved))
             .map(LeftBuild::Witness)
             .or_else(|| membership(plan, catalog, preserved))
@@ -127,11 +128,11 @@ impl WitnessSpec {
         // Every emitted group contains a row. With a required value, both
         // MIN and MAX are consequently required (the scalar aggregate admits
         // empty input, so its general state fields are conservatively nullable).
-        if !schema.field(self.right_value).nullable {
-            if let PhysicalPlan::HashAgg { schema, .. } = &mut partial {
-                for state in &mut schema.fields[1..] {
-                    state.nullable = false;
-                }
+        if !schema.field(self.right_value).nullable
+            && let PhysicalPlan::HashAgg { schema, .. } = &mut partial
+        {
+            for state in &mut schema.fields[1..] {
+                state.nullable = false;
             }
         }
         let key = col_ref(partial.schema().field(0));
@@ -283,10 +284,10 @@ pub(super) fn prepare_grouped_probe(
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     groups: f64,
 ) {
-    if let Some(selected) = membership(plan, catalog, groups) {
-        if let PhysicalPlan::HashJoin { build_side, .. } = plan {
-            *build_side = BuildSide::Left(selected);
-        }
+    if let Some(selected) = membership(plan, catalog, groups)
+        && let PhysicalPlan::HashJoin { build_side, .. } = plan
+    {
+        *build_side = BuildSide::Left(selected);
     }
 }
 
@@ -309,7 +310,7 @@ fn membership(
     if null_equals_null.iter().any(|&flag| flag) {
         return None;
     }
-    let base = crate::engine::plan_base_rows(right, catalog)?;
+    let base = cardinality::plan_base_rows(right, catalog)?;
     let eligible = match join_type {
         JoinType::Inner => {
             matches!(
@@ -388,12 +389,12 @@ mod tests {
     use goose_ir::ScalarValue;
 
     use super::*;
-    use crate::distributed::protocol::decode_physical_plan;
-    use crate::distributed::protocol::encode_physical_plan;
-    use crate::distributed::protocol::BufReader;
-    use crate::distributed::protocol::BufWriter;
     use crate::Coordinator;
     use crate::ExecutionConfig;
+    use crate::distributed::protocol::BufReader;
+    use crate::distributed::protocol::BufWriter;
+    use crate::distributed::protocol::decode_physical_plan;
+    use crate::distributed::protocol::encode_physical_plan;
 
     #[test]
     fn witness_extrema_merge_across_shards_and_preserve_duplicate_candidates() {

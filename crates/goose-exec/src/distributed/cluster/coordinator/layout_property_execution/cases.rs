@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::col;
-use goose_ir::count;
-use goose_ir::is_not_null;
 use goose_ir::AsofJoinType;
 use goose_ir::AsofMatchOp;
 use goose_ir::DataType;
@@ -27,15 +24,18 @@ use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
+use goose_ir::col;
+use goose_ir::count;
+use goose_ir::is_not_null;
 use proptest::prelude::*;
 
-use super::Row;
 use super::P;
+use super::Row;
 use crate::operators::hash_agg::HashAggMode;
 use crate::testing::layout_gen;
-use crate::testing::layout_gen::columns;
 use crate::testing::layout_gen::Case;
 use crate::testing::layout_gen::Operator;
+use crate::testing::layout_gen::columns;
 
 #[derive(Debug)]
 pub(super) struct Table {

@@ -15,8 +15,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
-use goose_ir::col_ref;
-use goose_ir::next_column_id;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::LogicalPlan;
@@ -24,18 +22,20 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::TableScanSpec;
+use goose_ir::col_ref;
+use goose_ir::next_column_id;
 
-use super::declared_name;
-use super::expr::object_name_str;
-use super::expr::SelectAliases;
-use super::query::reject_unnest;
-use super::sample;
-use super::scope::fold_unquoted_parts;
-use super::scope::ident_parts;
-use super::scope::BindScope;
-use super::scope::ScopeCol;
 use super::SchemaProvider;
 use super::SqlBinder;
+use super::declared_name;
+use super::expr::SelectAliases;
+use super::expr::object_name_str;
+use super::query::reject_unnest;
+use super::sample;
+use super::scope::BindScope;
+use super::scope::ScopeCol;
+use super::scope::fold_unquoted_parts;
+use super::scope::ident_parts;
 use crate::error::SqlError;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
@@ -332,14 +332,14 @@ impl SqlBinder<'_> {
         input: LogicalPlan,
         sample: &ast::TableSample,
     ) -> exn::Result<LogicalPlan, SqlError> {
-        use goose_ir::binary;
-        use goose_ir::lit;
-        use goose_ir::scalar_fn;
         use goose_ir::BinaryOp;
         use goose_ir::ScalarFunc;
         use goose_ir::SortExpr;
         use goose_ir::WindowExpr;
         use goose_ir::WindowFunc;
+        use goose_ir::binary;
+        use goose_ir::lit;
+        use goose_ir::scalar_fn;
         let block = match sample.name {
             Some(ast::TableSampleMethod::System) => 32_i64,
             _ => 1,
@@ -567,8 +567,10 @@ impl SqlBinder<'_> {
                 self.provider.validate_source_read()?;
                 let func_name = object_name_str(name).to_ascii_lowercase();
                 if func_name == "iceberg_snapshot" {
-                    let [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(table)), ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(id))] =
-                        table_args.args.as_slice()
+                    let [
+                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(table)),
+                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(id)),
+                    ] = table_args.args.as_slice()
                     else {
                         exn::bail!(SqlError::invalid_sql("Expected a table and snapshot ID"));
                     };
@@ -577,12 +579,12 @@ impl SqlBinder<'_> {
                         ExprKind::CompoundIdentifier(parts) => parts.clone().into(),
                         _ => exn::bail!(SqlError::invalid_sql("Expected an Iceberg table name")),
                     };
-                    if let [part] = ident_parts(&name).as_slice() {
-                        if self.resolve_cte(*part)?.is_some() {
-                            exn::bail!(SqlError::invalid_sql(
-                                "VERSION AS OF requires an Iceberg table"
-                            ));
-                        }
+                    if let [part] = ident_parts(&name).as_slice()
+                        && self.resolve_cte(*part)?.is_some()
+                    {
+                        exn::bail!(SqlError::invalid_sql(
+                            "VERSION AS OF requires an Iceberg table"
+                        ));
                     }
                     let table = self.resolve_table_reference(&name)?;
                     let id = extract_table_fn_int_arg(id, &func_name, "snapshot_id")?;
@@ -855,24 +857,22 @@ fn extract_table_fn_int_arg(
             op: ast::UnaryOperator::Minus,
             expr: inner,
         } => {
-            if let ExprKind::Value(value) = &inner.kind {
-                if let Value::Number(raw) = &value.value {
-                    return format!("-{raw}").parse::<i64>().map_err(|error| {
-                        let message = format!(
-                            "{func_name}() invalid integer for {arg_name}: '-{raw}' ({error})"
-                        );
-                        let code = if matches!(
-                            error.kind(),
-                            std::num::IntErrorKind::PosOverflow
-                                | std::num::IntErrorKind::NegOverflow
-                        ) {
-                            goose_ir::ErrorCode::Overflow
-                        } else {
-                            goose_ir::ErrorCode::InvalidSql
-                        };
-                        SqlError::new(code, message).into()
-                    });
-                }
+            if let ExprKind::Value(value) = &inner.kind
+                && let Value::Number(raw) = &value.value
+            {
+                return format!("-{raw}").parse::<i64>().map_err(|error| {
+                    let message =
+                        format!("{func_name}() invalid integer for {arg_name}: '-{raw}' ({error})");
+                    let code = if matches!(
+                        error.kind(),
+                        std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+                    ) {
+                        goose_ir::ErrorCode::Overflow
+                    } else {
+                        goose_ir::ErrorCode::InvalidSql
+                    };
+                    SqlError::new(code, message).into()
+                });
             }
             extract_table_fn_int_arg(inner, func_name, arg_name)?
                 .checked_neg()
@@ -888,10 +888,10 @@ fn extract_table_fn_int_arg(
 }
 
 fn text_option_string<'a>(expr: &'a SqlExpr, key: &str) -> exn::Result<&'a str, SqlError> {
-    if let ExprKind::Value(v) = &expr.kind {
-        if let Value::SingleQuotedString(s) = &v.value {
-            return Ok(s);
-        }
+    if let ExprKind::Value(v) = &expr.kind
+        && let Value::SingleQuotedString(s) = &v.value
+    {
+        return Ok(s);
     }
     exn::bail!(SqlError::invalid_sql(format!(
         "'{key}' requires a string literal"
@@ -1125,11 +1125,13 @@ fn validate_column_aliases(
     available: usize,
 ) -> exn::Result<(), SqlError> {
     if let Some(extra) = names.get(available) {
-        exn::bail!(SqlError::invalid_sql(format!(
-            "Column alias list names {} columns, but the relation has {available}",
-            names.len()
-        ))
-        .with_span(extra.name.span));
+        exn::bail!(
+            SqlError::invalid_sql(format!(
+                "Column alias list names {} columns, but the relation has {available}",
+                names.len()
+            ))
+            .with_span(extra.name.span)
+        );
     }
     let mut declared = std::collections::HashSet::new();
     for alias in names {

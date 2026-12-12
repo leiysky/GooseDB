@@ -27,5 +27,5 @@ pub mod sql;
 pub mod variant;
 pub mod wire;
 
-pub use mutate::smoke;
 pub use mutate::Mutator;
+pub use mutate::smoke;

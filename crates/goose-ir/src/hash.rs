@@ -17,10 +17,10 @@ use std::hash::BuildHasher;
 use std::hash::Hash;
 use std::sync::LazyLock;
 
-pub use hashcrew::xxhash::xxh3_64 as hash_bytes;
-pub use hashcrew::xxhash::xxh3_64_with_seed as hash_bytes_with_seed;
 pub use hashcrew::xxhash::Xxh3_64;
 use hashcrew::xxhash::Xxh3_64Builder;
+pub use hashcrew::xxhash::xxh3_64 as hash_bytes;
+pub use hashcrew::xxhash::xxh3_64_with_seed as hash_bytes_with_seed;
 
 /// Workers encode integer keys identically regardless of host endianness.
 #[inline]

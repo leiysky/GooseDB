@@ -32,6 +32,10 @@ use goose_vector::StringView;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 
+use super::DICT_ENTRIES_ZSTD;
+use super::MAX_DICT_CARD;
+use super::MAX_ZSTD_DICT_ENTRY_BYTES;
+use super::MAX_ZSTD_WINDOW_LOG;
 use super::bitpack::decode_null_header;
 use super::bitpack::low_bits_mask;
 use super::bitpack::read_packed_bits;
@@ -40,10 +44,6 @@ use super::bitpack::unpack_u64_lanes;
 use super::bitpack::unpack_u64_selected;
 use super::decode::PageDecodeScratch;
 use super::encode::IntLikeKind;
-use super::DICT_ENTRIES_ZSTD;
-use super::MAX_DICT_CARD;
-use super::MAX_ZSTD_DICT_ENTRY_BYTES;
-use super::MAX_ZSTD_WINDOW_LOG;
 use crate::IoError;
 
 pub(in crate::goose_db) fn decode_dict_vector(

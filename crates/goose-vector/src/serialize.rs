@@ -144,20 +144,21 @@ impl RowVectorChunkEncoder {
         if self.batch_count == 0 {
             return 0u32.to_le_bytes().to_vec();
         }
-        if compress && self.buf.len() >= 4 + MIN_COMPRESS_RAW_BYTES {
-            if let Some(codec) = crate::source::wire_chunk_compression() {
-                let raw = &self.buf[4..];
-                if raw.len() <= MAX_DECOMPRESSED_CHUNK_BYTES {
-                    let uncompressed_len = raw.len() as u32;
-                    if let Some(compressed) = codec.compress(raw) {
-                        if compressed.len().saturating_add(8) < self.buf.len() {
-                            let mut out = Vec::with_capacity(8 + compressed.len());
-                            write_u32(&mut out, self.batch_count | COMPRESSED_CHUNK_FLAG);
-                            write_u32(&mut out, uncompressed_len);
-                            out.extend_from_slice(&compressed);
-                            return out;
-                        }
-                    }
+        if compress
+            && self.buf.len() >= 4 + MIN_COMPRESS_RAW_BYTES
+            && let Some(codec) = crate::source::wire_chunk_compression()
+        {
+            let raw = &self.buf[4..];
+            if raw.len() <= MAX_DECOMPRESSED_CHUNK_BYTES {
+                let uncompressed_len = raw.len() as u32;
+                if let Some(compressed) = codec.compress(raw)
+                    && compressed.len().saturating_add(8) < self.buf.len()
+                {
+                    let mut out = Vec::with_capacity(8 + compressed.len());
+                    write_u32(&mut out, self.batch_count | COMPRESSED_CHUNK_FLAG);
+                    write_u32(&mut out, uncompressed_len);
+                    out.extend_from_slice(&compressed);
+                    return out;
                 }
             }
         }
@@ -417,9 +418,11 @@ mod chunk_tests {
         for len in 0..wire.len() {
             assert!(decode_row_vector_chunk(&wire[..len]).is_err());
         }
-        assert!(decode_row_vector_chunk(&encode_row_vector_chunk(&[]))
-            .unwrap()
-            .is_empty());
+        assert!(
+            decode_row_vector_chunk(&encode_row_vector_chunk(&[]))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

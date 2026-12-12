@@ -246,7 +246,10 @@ fn bounded_parquet_copy_streams_many_batches_and_rejects_an_oversize_value() {
         ..Default::default()
     });
     let good = dir.path().join("good.parquet");
-    let sql = format!("COPY (SELECT i, repeat(CAST(i AS VARCHAR), 60) AS s FROM generate_series(100000,159999) AS t(i)) TO '{}' (FORMAT PARQUET)", good.display());
+    let sql = format!(
+        "COPY (SELECT i, repeat(CAST(i AS VARCHAR), 60) AS s FROM generate_series(100000,159999) AS t(i)) TO '{}' (FORMAT PARQUET)",
+        good.display()
+    );
     let written = control.execute_sql(&sql, None).unwrap();
     assert_eq!(written.sink_summary.unwrap().rows_written, 60_000);
     assert_eq!(

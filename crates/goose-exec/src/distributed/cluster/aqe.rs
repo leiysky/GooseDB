@@ -16,18 +16,18 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
-use super::exchange_stream::CompletedExchange;
 use super::FragmentSources;
+use super::SHARED_EXCHANGE;
 use super::StageInputPlan;
 use super::TcpExecEnv;
-use super::SHARED_EXCHANGE;
+use super::exchange_stream::CompletedExchange;
+use crate::distributed::DistributedError;
 use crate::distributed::protocol::IncomingExchangeSpec;
 use crate::distributed::protocol::SkewChunkSlice;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::push_chunk_blocking;
 use crate::distributed::transport::restore_exchange_chunks;
 use crate::distributed::transport::send_rpc_typed;
-use crate::distributed::DistributedError;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
 
@@ -128,11 +128,11 @@ fn swap_build_sides(
     completed: &HashMap<u64, CompletedExchange>,
     config: &crate::ExecutionConfig,
 ) -> u64 {
-    if build_swap_wanted(node, completed, config) {
-        if let Some(swapped) = crate::planner::swap_build_side(node) {
-            *node = swapped;
-            return 1;
-        }
+    if build_swap_wanted(node, completed, config)
+        && let Some(swapped) = crate::planner::swap_build_side(node)
+    {
+        *node = swapped;
+        return 1;
     }
     let mut swaps = 0;
     node.for_each_child_mut(|child| swaps += swap_build_sides(child, completed, config));
@@ -917,8 +917,6 @@ mod tests {
     use std::sync::Arc;
     use std::sync::Mutex;
 
-    use goose_ir::col;
-    use goose_ir::lit;
     use goose_ir::DataType;
     use goose_ir::Expr;
     use goose_ir::Field;
@@ -927,6 +925,8 @@ mod tests {
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
+    use goose_ir::lit;
     use goose_vector::IoError;
     use goose_vector::IoMorsel;
     use goose_vector::MemoryTableSource;
@@ -1719,10 +1719,11 @@ mod tests {
                 spec.committed.len(),
                 spec.assigned_buckets.len() * SCALE_FRAGMENTS as usize
             );
-            assert!(spec
-                .committed
-                .iter()
-                .all(|run| usize::from(run.bucket) % SCALE_WORKERS == w));
+            assert!(
+                spec.committed
+                    .iter()
+                    .all(|run| usize::from(run.bucket) % SCALE_WORKERS == w)
+            );
             // Commit order survives the filter.
             assert!(spec.committed.windows(2).all(
                 |pair| (pair[0].fragment, pair[0].bucket) < (pair[1].fragment, pair[1].bucket)

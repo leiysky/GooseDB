@@ -23,20 +23,20 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::UNIX_EPOCH;
 
-use super::text::text_sink_matches_extension;
 use super::SinkCommitSummary;
 use super::SinkConfig;
 use super::SinkFormat;
 use super::SinkWriteMode;
 use super::StagedDataFile;
+use super::text::text_sink_matches_extension;
 use crate::adaptive_encoder::ParquetEncodeReport;
 use crate::child_uri;
 use crate::error::IoError;
+use crate::opendal_store::OpenDalObjectStore;
+use crate::opendal_store::RemoteCommitArtifacts;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
 use crate::opendal_store::redact_uri;
-use crate::opendal_store::OpenDalObjectStore;
-use crate::opendal_store::RemoteCommitArtifacts;
 
 pub(super) const STAGING_DIR_PREFIX: &str = ".goose-tmp-";
 
@@ -154,7 +154,7 @@ fn lock_entry_matches(file: &File, path: &Path) -> std::io::Result<bool> {
     }
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetFileInformationByHandleEx(
             file: std::os::windows::io::RawHandle,
             class: i32,
@@ -418,7 +418,7 @@ pub(crate) fn ensure_directories(root: &Path, relative: &Path) -> exn::Result<()
             return Err(exn::Exn::new(IoError::internal(format!(
                 "Failed to create directory {}: {e}",
                 root.display()
-            ))))
+            ))));
         }
     }
     let mut path = root.to_path_buf();
@@ -438,7 +438,7 @@ pub(crate) fn ensure_directories(root: &Path, relative: &Path) -> exn::Result<()
                 return Err(exn::Exn::new(IoError::internal(format!(
                     "Failed to create directory {}: {e}",
                     path.display()
-                ))))
+                ))));
             }
         }
     }
@@ -842,12 +842,12 @@ pub(super) fn commit_local_single_file(
         validate_relative_file(Path::new(&file.relative_path))?;
         validate_local_staged_source(config, file)?;
     }
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                IoError::internal(format!("Failed to create {}: {e}", parent.display()))
-            })?;
-        }
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            IoError::internal(format!("Failed to create {}: {e}", parent.display()))
+        })?;
     }
     if let Some(sf) = staged_files.into_iter().next() {
         publish_single_file(config.write_mode, &sf.staged_path, target)?;
@@ -1045,10 +1045,8 @@ pub(super) fn commit_local_dir_atomic(
                 let (written_bytes, report) = write_empty(&empty_path)?;
                 bytes_written = written_bytes;
                 rel_outputs.push(PathBuf::from(rel));
-                if keep_encode_reports {
-                    if let Some(rep) = report {
-                        encode_reports.push(rep);
-                    }
+                if keep_encode_reports && let Some(rep) = report {
+                    encode_reports.push(rep);
                 }
             } else {
                 for sf in staged_files {
@@ -1142,10 +1140,10 @@ pub(super) fn commit_remote_dataset_files(
         crate::run_io(async move { st.write_all(&key_c, data).await })?;
         ctx.remote_artifacts.push(key.clone());
         output_files.push(PathBuf::from(key));
-        if ctx.keep_encode_reports {
-            if let Some(rep) = report {
-                encode_reports.push(rep);
-            }
+        if ctx.keep_encode_reports
+            && let Some(rep) = report
+        {
+            encode_reports.push(rep);
         }
     } else {
         for sf in ctx.staged_files {

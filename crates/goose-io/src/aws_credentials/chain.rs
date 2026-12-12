@@ -33,8 +33,8 @@ use reqsign_core::Error;
 use reqsign_core::ProvideCredential;
 use reqsign_core::Signer;
 
-use super::host::context;
 use super::host::Target;
+use super::host::context;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Source {
@@ -329,10 +329,10 @@ impl Resolver {
             return Ok(lease);
         }
         let mut state = self.state.lock().await;
-        if let Some(lease) = &state.active {
-            if now_ms() < state.next_refresh {
-                return Ok(lease.clone());
-            }
+        if let Some(lease) = &state.active
+            && now_ms() < state.next_refresh
+        {
+            return Ok(lease.clone());
         }
         let result = self.config.resolve(&self.ctx).await;
         let now = now_ms();

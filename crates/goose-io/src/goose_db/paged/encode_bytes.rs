@@ -18,30 +18,10 @@ use std::io::Seek;
 use std::io::Write;
 
 use exn::Result;
-use goose_ir::hash::hash_bytes;
 use goose_ir::ScalarValue;
+use goose_ir::hash::hash_bytes;
 use goose_vector::Bitmap;
 
-use super::bitpack::bit_width_u64;
-use super::bitpack::compress_page;
-use super::bitpack::encode_null_header;
-use super::bitpack::pack_u64_lanes;
-use super::encode::codec_choice_to_page_codec;
-use super::encode::sample_page_ranges;
-use super::encode::write_block_span;
-use super::encode::zstd_level;
-use super::encode::PageSink;
-use super::encode::PagedColumnWriteResult;
-use super::encode::WriteColOpts;
-use super::index::PageEntry;
-use super::index::PageMinMax;
-use super::index::SubBlockEntry;
-use super::zstd_dict::train_zstd_dict;
-use super::zstd_dict::ZstdDictBudget;
-use super::zstd_dict::ZstdDictPageCompressor;
-use super::PageCodec;
-use super::PageEncoding;
-use super::PagedColumnMeta;
 use super::DICT_ENTRIES_ZSTD;
 use super::MAX_DICT_CARD;
 use super::MAX_MINMAX_BYTES;
@@ -49,18 +29,38 @@ use super::MAX_PAGE_SUB_BLOCK_BYTES;
 use super::MAX_ZSTD_DICT_ENTRY_BYTES;
 use super::MINMAX_BYTES_TRUNC_HI;
 use super::MINMAX_BYTES_TRUNC_LO;
+use super::PageCodec;
+use super::PageEncoding;
+use super::PagedColumnMeta;
+use super::bitpack::bit_width_u64;
+use super::bitpack::compress_page;
+use super::bitpack::encode_null_header;
+use super::bitpack::pack_u64_lanes;
+use super::encode::PageSink;
+use super::encode::PagedColumnWriteResult;
+use super::encode::WriteColOpts;
+use super::encode::codec_choice_to_page_codec;
+use super::encode::sample_page_ranges;
+use super::encode::write_block_span;
+use super::encode::zstd_level;
+use super::index::PageEntry;
+use super::index::PageMinMax;
+use super::index::SubBlockEntry;
+use super::zstd_dict::ZstdDictBudget;
+use super::zstd_dict::ZstdDictPageCompressor;
+use super::zstd_dict::train_zstd_dict;
+use crate::IoError;
 use crate::goose_db::catalog_generated::goose::format as fb;
 use crate::goose_db::codec::CodecChoice;
 use crate::goose_db::codec::DEFAULT_ZSTD_LEVEL;
 use crate::goose_db::encoding::EncodingChoice;
-use crate::goose_db::fsst::encode_utf8_fsst_rows;
 use crate::goose_db::fsst::FsstTable;
+use crate::goose_db::fsst::encode_utf8_fsst_rows;
 use crate::goose_db::io_error;
 use crate::goose_db::schema::TableHll;
 use crate::goose_db::skip_index::build_page_dict_masks;
 use crate::goose_db::skip_index::build_stripe_bloom;
 use crate::goose_db::stripe::DistinctCount;
-use crate::IoError;
 
 pub(super) fn encode_dict_codes_body(codes: &[u32], out: &mut Vec<u8>) {
     let max_c = codes.iter().copied().max().unwrap_or(0);
@@ -806,15 +806,15 @@ mod tests {
     use goose_ir::Field;
     use goose_vector::Vector;
 
+    use super::super::PageDecodeScratch;
+    use super::super::PageIndex;
+    use super::super::V2_PAGE_ROWS;
+    use super::super::V2PageDecompressor;
+    use super::super::V2StripeDecomp;
     use super::super::decode_dict_vector;
     use super::super::decode_v2_page;
     use super::super::eval_v2_page_predicates;
     use super::super::precompute_dict_pred_mask;
-    use super::super::PageDecodeScratch;
-    use super::super::PageIndex;
-    use super::super::V2PageDecompressor;
-    use super::super::V2StripeDecomp;
-    use super::super::V2_PAGE_ROWS;
     use super::*;
     use crate::adaptive_encoder::EncoderProfile;
     use crate::goose_db::skip_index::pages_with_selected_codes;
@@ -1391,9 +1391,11 @@ mod tests {
         let written = write_utf8(&rows, V2_PAGE_ROWS);
         let meta = &written.result.meta;
         assert!(meta.fsst.is_none() && meta.dict.is_none());
-        assert!(written
-            .page_kinds()
-            .contains(&(PageEncoding::Plain, PageCodec::ZstdDict)));
+        assert!(
+            written
+                .page_kinds()
+                .contains(&(PageEncoding::Plain, PageCodec::ZstdDict))
+        );
         assert_eq!(written.rows(), bytes_of(&rows));
 
         // The pages and their dictionary take under 95% of per-page Zstd of the same rows.

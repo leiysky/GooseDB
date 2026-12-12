@@ -13,15 +13,15 @@
 // limitations under the License.
 
 use goose_function::FuncRegistry;
-use goose_ir::transform_expr_up;
-use goose_ir::transform_plan_exprs;
-use goose_ir::transform_plan_up;
 use goose_ir::BinaryOp;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Transformed;
 use goose_ir::UnaryOp;
+use goose_ir::transform_expr_up;
+use goose_ir::transform_plan_exprs;
+use goose_ir::transform_plan_up;
 
 use crate::OptimizerRule;
 
@@ -274,10 +274,10 @@ fn is_one_lit(expr: &Expr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::Schema;
+    use goose_ir::col;
 
     use super::*;
 

@@ -19,11 +19,11 @@ use std::io::Write;
 use std::sync::Arc;
 
 use exn::Result;
-use goose_ir::hash::hash_bytes;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::hash::hash_bytes;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
@@ -32,6 +32,10 @@ use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
+use super::MAX_DICT_CARD;
+use super::PageCodec;
+use super::PageEncoding;
+use super::PagedColumnMeta;
 use super::alp::try_encode_alp_f32_body;
 use super::alp::try_encode_alp_f64_body;
 use super::bitpack::bit_width_u64;
@@ -47,29 +51,25 @@ use super::index::PageEntry;
 use super::index::PageIndex;
 use super::index::PageMinMax;
 use super::pfor::encode_pfor_body;
-use super::PageCodec;
-use super::PageEncoding;
-use super::PagedColumnMeta;
-use super::MAX_DICT_CARD;
+use crate::IoError;
 use crate::adaptive_encoder::EncoderProfile;
 use crate::goose_db::catalog_generated::goose::format as fb;
 use crate::goose_db::codec::CodecChoice;
 use crate::goose_db::codec::ColumnCodec;
 use crate::goose_db::codec::DEFAULT_ZSTD_LEVEL;
+use crate::goose_db::encoding::EncodingChoice;
 use crate::goose_db::encoding::fixed_bytes;
 use crate::goose_db::encoding::lane_payload;
-use crate::goose_db::encoding::EncodingChoice;
 use crate::goose_db::io_error;
+use crate::goose_db::schema::TableHll;
 use crate::goose_db::schema::micros_to_nanos;
 use crate::goose_db::schema::nanos_to_micros;
 use crate::goose_db::schema::physical_type_for_ir;
-use crate::goose_db::schema::TableHll;
 use crate::goose_db::skip_index::build_flat_bloom;
 use crate::goose_db::skip_index::build_page_dict_masks;
 use crate::goose_db::skip_index::build_stripe_bloom;
 use crate::goose_db::stripe::BlockSpan;
 use crate::goose_db::stripe::DistinctCount;
-use crate::IoError;
 
 fn encode_i64_for_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: &mut Vec<u8>) {
     if vals.is_empty() {
@@ -160,11 +160,11 @@ fn encode_i64_rle_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: 
             prev
         };
         prev = cur;
-        if let Some(&last_v) = run_vals.last() {
-            if last_v == cur {
-                *run_lens.last_mut().unwrap() += 1;
-                continue;
-            }
+        if let Some(&last_v) = run_vals.last()
+            && last_v == cur
+        {
+            *run_lens.last_mut().unwrap() += 1;
+            continue;
         }
         run_vals.push(cur);
         run_lens.push(1);
@@ -626,15 +626,14 @@ pub(in crate::goose_db) fn write_paged_column(
     let nulls = flat.nulls().cloned();
 
     // Validate non-nullable constraint upfront.
-    if !field.nullable {
-        if let Some(bm) = &nulls {
-            if bm.count_ones() < num_rows {
-                exn::bail!(IoError::type_mismatch(format!(
-                    "Null in Goose column '{}'",
-                    field.name
-                )));
-            }
-        }
+    if !field.nullable
+        && let Some(bm) = &nulls
+        && bm.count_ones() < num_rows
+    {
+        exn::bail!(IoError::type_mismatch(format!(
+            "Null in Goose column '{}'",
+            field.name
+        )));
     }
 
     let logical_bytes = compute_logical_bytes(field, vector, &nulls);

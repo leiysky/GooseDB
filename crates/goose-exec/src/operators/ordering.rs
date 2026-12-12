@@ -153,24 +153,20 @@ pub(super) fn column_comparator(v: &FlatVector, asc: bool, nulls_first: bool) ->
                                 Ordering::Less
                             } else {
                                 Ordering::Greater
-                            }
+                            };
                         }
                         (true, false) => {
                             return if nulls_first {
                                 Ordering::Greater
                             } else {
                                 Ordering::Less
-                            }
+                            };
                         }
                         _ => {}
                     }
                 }
                 let order: Ordering = compare(a, b);
-                if asc {
-                    order
-                } else {
-                    order.reverse()
-                }
+                if asc { order } else { order.reverse() }
             })
         }};
     }
@@ -234,16 +230,16 @@ pub(super) fn comparator<'a>(keys: &'a [FlatVector], specs: &[SortExpr]) -> Comp
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
+    use goose_ir::col;
     use goose_vector::AlignedBuffer;
 
     use super::*;
+    use crate::operators::sort::LocalTopNState;
     use crate::operators::sort::compare_scalars_with_sort;
     use crate::operators::sort::merge_topn_states;
-    use crate::operators::sort::LocalTopNState;
 
     #[test]
     fn canonical_sql_float_order_agrees_across_sort_window_and_topn() {

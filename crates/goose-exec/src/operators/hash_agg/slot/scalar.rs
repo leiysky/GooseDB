@@ -15,21 +15,21 @@
 //! Row-at-a-time aggregate state used by window frames, empty ROLLUP groups and
 //! aggregates without a columnar accumulator.
 
-use goose_ir::hash::TableSet;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_ir::hash::TableSet;
 
+use super::AggSpec;
 use super::scalar_as_f64;
 use super::scalar_as_i64;
 use super::scalar_heap_bytes;
 use super::signed_sum_scalar;
-use super::AggSpec;
 use crate::error::ExecError;
 use crate::operators::hash_agg::extended;
+use crate::operators::hash_agg::numeric::WideDecimal;
 use crate::operators::hash_agg::numeric::add_variance;
 use crate::operators::hash_agg::numeric::merge_variance;
-use crate::operators::hash_agg::numeric::WideDecimal;
 
 /// Exact coefficient sum and count for a decimal average.
 #[derive(Clone, Debug)]
@@ -475,7 +475,7 @@ impl AggSlot {
         Ok(match self {
             Self::Extended(state) => return state.finish(output_type),
             Self::Distinct { inner, .. } | Self::DistinctRows { inner, .. } => {
-                return inner.finalize(output_type)
+                return inner.finalize(output_type);
             }
             Self::DecimalAvg(avg) => avg.finish(),
             Self::DecimalSum { sum, seen } => {

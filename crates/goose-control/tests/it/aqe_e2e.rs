@@ -19,8 +19,8 @@ use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::PhysicalPlanner;
 use goose_io::ensure_wire_chunk_compression;
-use goose_sql::sql_to_plan;
 use goose_sql::SqlStatement;
+use goose_sql::sql_to_plan;
 
 use crate::common::test_dir::TestDir;
 use crate::parquet_fixture::write_aqe_join_inputs;
@@ -77,15 +77,13 @@ fn aqe_elides_probe_exchange_and_repeated_queries_keep_the_same_plan() {
     let shuffle = dto.shuffle.unwrap();
     let path = shuffle.critical_path.unwrap();
     assert_eq!(path["path"].as_array().unwrap().len(), 2);
-    assert!(path["groups"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|g| g["operators"]
+    assert!(path["groups"].as_array().unwrap().iter().any(|g| {
+        g["operators"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|op| op == "Hash join")));
+            .any(|op| op == "Hash join")
+    }));
     assert!(!path.to_string().contains("probe"));
     assert!(path["span_ns"].as_u64().unwrap() <= prof.total_wall_ns);
     for saved in path["savings_ns"].as_object().unwrap().values() {

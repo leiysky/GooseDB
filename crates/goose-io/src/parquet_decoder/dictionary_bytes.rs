@@ -15,10 +15,10 @@
 use std::cmp::Ordering;
 
 use goose_function::string::LiteralLikeMatcher;
-use goose_ir::hash::hash_bytes;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_ir::hash::hash_bytes;
 use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
 
@@ -276,14 +276,16 @@ mod tests {
             assert_eq!(offsets.last(), Some(&(page.len() as u32)));
         }
         page[4] = 0xff;
-        assert!(eval_plain_bytes(
-            &DataType::Utf8,
-            &[EarlyPredicate::Like("%never%".into())],
-            &page,
-            inputs.len(),
-            None
-        )
-        .is_err());
+        assert!(
+            eval_plain_bytes(
+                &DataType::Utf8,
+                &[EarlyPredicate::Like("%never%".into())],
+                &page,
+                inputs.len(),
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -22,20 +22,20 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
 
 use goose_dataframe::SessionContext;
-use goose_exec::pool::MorselThreadPool;
 use goose_exec::ExecGlobalContext;
 use goose_exec::ExecutionConfig;
+use goose_exec::pool::MorselThreadPool;
 use goose_io::BoxFuture;
 use goose_io::CoalesceOptions;
 use goose_io::GooseDb;

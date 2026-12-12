@@ -15,9 +15,9 @@
 //! Deterministic byte mutations for replaying fuzz entry points under `cargo test`.
 
 use std::fmt::Write;
+use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::panic::resume_unwind;
-use std::panic::AssertUnwindSafe;
 
 /// Largest mutated input; keeps one smoke case cheap even after repeated insertions.
 const MAX_INPUT_BYTES: usize = 1 << 16;

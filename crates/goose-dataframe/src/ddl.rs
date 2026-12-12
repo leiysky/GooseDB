@@ -23,14 +23,14 @@ use goose_sql::SinkTableTarget;
 use goose_sql::SqlStatement;
 use goose_vector::RowVector;
 
+use super::SessionContext;
+use super::SqlOutput;
+use super::TableStorageOwnership;
 use super::ddl_status_output;
 use super::registration::directory_sink_target;
 use super::registration::infer_storage_ownership;
 use super::rows_output;
 use super::runtime::location_within_directory;
-use super::SessionContext;
-use super::SqlOutput;
-use super::TableStorageOwnership;
 use crate::error::DataFrameError;
 
 struct EmptyTableSpec<'a> {
@@ -112,7 +112,7 @@ impl SessionContext {
                             match database.open_table(&name, Some(table)) {
                                 Ok(_) => {}
                                 Err(error) if error.code == goose_ir::ErrorCode::TableNotFound => {
-                                    return Err(DataFrameError::from_io(e))
+                                    return Err(DataFrameError::from_io(e));
                                 }
                                 Err(error) => return Err(DataFrameError::from_io(error)),
                             }
@@ -590,10 +590,8 @@ impl SessionContext {
         purge: bool,
         temporary: bool,
     ) -> exn::Result<String, DataFrameError> {
-        if !temporary {
-            if let Some(message) = self.drop_mounted_table(name, if_exists, purge)? {
-                return Ok(message);
-            }
+        if !temporary && let Some(message) = self.drop_mounted_table(name, if_exists, purge)? {
+            return Ok(message);
         }
         let canonical = self.catalog.get_key_value(name).map(|(key, _)| key.clone());
         let Some(canonical) = canonical else {
@@ -626,7 +624,9 @@ impl SessionContext {
             .filter(|target| target.format == SinkFormat::Goose)
         {
             if purge {
-                exn::bail!(DataFrameError::invalid_sql("Goose tables share a database file. Use DROP TABLE, then compact the database to reclaim space"));
+                exn::bail!(DataFrameError::invalid_sql(
+                    "Goose tables share a database file. Use DROP TABLE, then compact the database to reclaim space"
+                ));
             }
             let credentials = self
                 .credentials_for_sink(&target.path, Some(&canonical))
@@ -932,11 +932,13 @@ mod tests {
             assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
             assert!(error.message.contains("read-only mount"));
         }
-        assert!(session
-            .validate_sink_write(&spec, &Schema::empty())
-            .unwrap_err()
-            .message
-            .contains("read-only mount"));
+        assert!(
+            session
+                .validate_sink_write(&spec, &Schema::empty())
+                .unwrap_err()
+                .message
+                .contains("read-only mount")
+        );
         spec.format = SinkFormat::Memory;
         assert!(session.validate_sink_write(&spec, &Schema::empty()).is_ok());
     }

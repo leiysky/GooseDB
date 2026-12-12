@@ -19,19 +19,19 @@ use goose_ir::JoinType;
 use goose_ir::Partitioning;
 use parking_lot::Mutex;
 
-use super::stage_dag::PipelineEdge;
 use super::Coordinator;
 use super::FragmentSources;
+use super::SHARED_EXCHANGE;
 use super::StageExchanges;
 use super::TcpExecEnv;
-use super::SHARED_EXCHANGE;
+use super::stage_dag::PipelineEdge;
 use crate::distributed::DistributedError;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_join::emits_build_after_probe;
-use crate::planner::properties::distribution_from_children;
+use crate::planner::PhysicalPlan as P;
 use crate::planner::properties::Distribution;
 use crate::planner::properties::JoinAlignment;
-use crate::planner::PhysicalPlan as P;
+use crate::planner::properties::distribution_from_children;
 
 /// Layouts of the exchange outputs selected by this execution. An inlined
 /// producer has no entry: its operators are visited in the consuming fragment.
@@ -172,42 +172,40 @@ impl Layouts {
             group_exprs,
             ..
         } = plan
-        {
-            if let P::Expand {
+            && let P::Expand {
                 input: expand_in,
                 projections,
                 ..
             } = input.as_mut()
-            {
-                let in_dist = self.walk(expand_in, workers, repair)?;
-                let common: Vec<goose_ir::Expr> = (0..group_exprs.len())
-                    .filter(|&i| {
-                        spec.complete_levels > 0
-                            && spec.complete_levels <= projections.len()
-                            && projections.first().is_some_and(|first| {
-                                matches!(first.get(i), Some(goose_ir::Expr::Column { .. }))
-                                    && projections[..spec.complete_levels]
-                                        .iter()
-                                        .all(|s| s.get(i) == first.get(i))
-                            })
-                    })
-                    .map(|i| projections[0][i].clone())
-                    .collect();
-                let req_part = if common.is_empty() {
-                    Partitioning::Single
-                } else {
-                    Partitioning::Hash(common, workers)
-                };
-                if !in_dist.colocates(&expand_in.schema_ref(), &req_part, true) {
-                    repair(
-                        expand_in,
-                        req_part,
-                        "RollupPrunedPartial",
-                        in_dist == Distribution::Broadcast,
-                    )?;
-                }
-                return Ok(Distribution::Any);
+        {
+            let in_dist = self.walk(expand_in, workers, repair)?;
+            let common: Vec<goose_ir::Expr> = (0..group_exprs.len())
+                .filter(|&i| {
+                    spec.complete_levels > 0
+                        && spec.complete_levels <= projections.len()
+                        && projections.first().is_some_and(|first| {
+                            matches!(first.get(i), Some(goose_ir::Expr::Column { .. }))
+                                && projections[..spec.complete_levels]
+                                    .iter()
+                                    .all(|s| s.get(i) == first.get(i))
+                        })
+                })
+                .map(|i| projections[0][i].clone())
+                .collect();
+            let req_part = if common.is_empty() {
+                Partitioning::Single
+            } else {
+                Partitioning::Hash(common, workers)
+            };
+            if !in_dist.colocates(&expand_in.schema_ref(), &req_part, true) {
+                repair(
+                    expand_in,
+                    req_part,
+                    "RollupPrunedPartial",
+                    in_dist == Distribution::Broadcast,
+                )?;
             }
+            return Ok(Distribution::Any);
         }
         let mut children = Vec::new();
         let mut status = Ok(());
@@ -315,7 +313,7 @@ impl Layouts {
         } else {
             match &mut *plan {
                 P::Filter { .. } | P::Project { .. } if children[0] == Distribution::Broadcast => {
-                    return Ok(Distribution::Broadcast)
+                    return Ok(Distribution::Broadcast);
                 }
                 P::Union { inputs, .. } => {
                     for (i, input) in inputs.iter_mut().enumerate() {
@@ -435,10 +433,10 @@ impl Layouts {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::Schema;
+    use goose_ir::col;
 
     use super::*;
 
@@ -542,9 +540,11 @@ mod tests {
         let error = layouts
             .check_fragment(&mut join, 4, &state, &mut run)
             .unwrap_err();
-        assert!(error
-            .message
-            .contains("Join requires an additional distributed exchange Hash"));
+        assert!(
+            error
+                .message
+                .contains("Join requires an additional distributed exchange Hash")
+        );
         layouts.publish(1, &part, &source(1), Distribution::Any);
         layouts
             .check_fragment(&mut join, 4, &state, &mut run)
@@ -784,5 +784,4 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "stage_layout_properties.rs"]
 mod algebra_tests;

@@ -14,11 +14,6 @@
 
 use std::collections::HashSet;
 
-use goose_ir::binary;
-use goose_ir::cast;
-use goose_ir::col_ref;
-use goose_ir::lit;
-use goose_ir::next_column_id;
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnKey;
@@ -30,19 +25,24 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
+use goose_ir::binary;
+use goose_ir::cast;
+use goose_ir::col_ref;
+use goose_ir::lit;
+use goose_ir::next_column_id;
 
+use super::SqlBinder;
+use super::SqlStatement;
 use super::declared_name;
 use super::query::allocate_cte_id;
 use super::scope::BindScope;
-use super::SqlBinder;
-use super::SqlStatement;
+use crate::SqlError;
 use crate::syntax::ast::ExplainOptions;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::ExprWithAlias;
 use crate::syntax::ast::{self};
 use crate::syntax::exploratory::Exploratory;
-use crate::SqlError;
 
 const PIVOT_MAX_VALUES: usize = 1024;
 #[derive(Debug, Clone)]

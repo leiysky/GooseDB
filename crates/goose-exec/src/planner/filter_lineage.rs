@@ -14,15 +14,97 @@
 
 //! Track passthrough columns by position. A join still checks every key and residual.
 //! Stop at operators that change row membership independently of the key.
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::JoinType;
+use goose_ir::Schema;
+use goose_ir::UnaryOp;
+use goose_ir::properties::NumericBound;
 pub(crate) use goose_ir::properties::direct_slot as column_index;
 use goose_ir::properties::sum_bound;
-use goose_ir::properties::NumericBound;
+use goose_vector::RuntimeFilter;
+use goose_vector::TableSource;
 
-use super::*;
-use crate::error::ExecError;
-use crate::planner::properties::filter_origin;
-use crate::planner::properties::join_exprs_are_infallible;
-use crate::planner::properties::LineageUse;
+use super::PhysicalPlan;
+use super::cardinality::estimated_filter_rows;
+use super::cardinality::plan_base_rows;
+use super::cardinality::plan_has_filter_or_reduction;
+use super::properties::LineageUse;
+use super::properties::ProbeScope;
+use super::properties::filter_origin;
+use super::properties::join_exprs_are_infallible;
+use super::properties::join_input_slots;
+use crate::operators::hash_agg::HashAggMode;
+
+/// Recognized `Filter(NOT(marker), HashJoin(LeftMarkIn))` shape whose mark can be
+/// fused into a probe-side membership selection.
+pub(crate) struct FusedNotInPlan<'a> {
+    pub(crate) plan: &'a PhysicalPlan,
+    pub(crate) left: &'a PhysicalPlan,
+    pub(crate) right: &'a PhysicalPlan,
+    pub(crate) probe: usize,
+    pub(crate) member: usize,
+    pub(crate) schema: &'a Schema,
+}
+
+impl<'a> FusedNotInPlan<'a> {
+    pub(crate) fn match_plan(plan: &'a PhysicalPlan) -> Option<Self> {
+        let PhysicalPlan::Filter {
+            input,
+            predicate:
+                Expr::UnaryExpr {
+                    op: UnaryOp::Not,
+                    expr,
+                    ..
+                },
+        } = plan
+        else {
+            return None;
+        };
+        let PhysicalPlan::HashJoin {
+            left,
+            right,
+            on,
+            join_type: JoinType::LeftMarkIn,
+            filter: None,
+            null_equals_null,
+            output_projection: None,
+            schema,
+            ..
+        } = input.as_ref()
+        else {
+            return None;
+        };
+        let [(probe, member)] = on.as_slice() else {
+            return None;
+        };
+        let ls = left.schema();
+        let rs = right.schema();
+        let marker = column_index(expr, schema)?;
+        if marker != ls.len()
+            || schema.len() != marker + 1
+            || null_equals_null.iter().any(|&flag| flag)
+        {
+            return None;
+        }
+        let probe = column_index(probe, &ls)?;
+        let member = column_index(member, &rs)?;
+        if ls.field(probe).data_type != rs.field(member).data_type {
+            return None;
+        }
+        Some(Self {
+            plan,
+            left,
+            right,
+            probe,
+            member,
+            schema,
+        })
+    }
+}
 
 // Equality membership survives an injective widening. Reverse/union propagation
 // still requires an identical physical type because those paths reuse a built filter.
@@ -45,19 +127,19 @@ fn equality_column(expr: &Expr, schema: &Schema) -> Option<usize> {
     }
 }
 
-pub(super) struct ResidualBoundSpec {
-    pub(super) scan_col: String,
-    pub(super) build_col_idx: usize,
+pub(crate) struct ResidualBoundSpec {
+    pub(crate) scan_col: String,
+    pub(crate) build_col_idx: usize,
     /// Normalized to `probe_col <op> build_col` (`Lt`, `LtEq`, `Gt`, or `GtEq`).
-    pub(super) op: goose_ir::BinaryOp,
+    pub(crate) op: goose_ir::BinaryOp,
 }
 
 #[derive(Default)]
-pub(super) struct JoinFilterSpec {
-    pub(super) grouped: bool,
-    pub(super) rev_idx: usize,
-    pub(super) keys: Vec<(usize, String)>,
-    pub(super) residual_bounds: Vec<ResidualBoundSpec>,
+pub(crate) struct JoinFilterSpec {
+    pub(crate) grouped: bool,
+    pub(crate) rev_idx: usize,
+    pub(crate) keys: Vec<(usize, String)>,
+    pub(crate) residual_bounds: Vec<ResidualBoundSpec>,
 }
 
 fn unwrap_int_cast<'a>(e: &Expr, schema: &'a Schema) -> Option<(usize, &'a DataType)> {
@@ -139,19 +221,19 @@ fn collect_residual_bounds(
     }
 }
 
-pub(super) struct GroupedColumns {
-    pub(super) names: HashMap<String, String>,
+pub(crate) struct GroupedColumns {
+    pub(crate) names: HashMap<String, String>,
     // Maximum absolute coefficient and scale, indexed by aggregate output slot.
     decimal_bounds: HashMap<usize, NumericBound>,
 }
 
 /// Route advisory membership on a group key to the same raw column. Filtering
 /// whole groups commutes with aggregation; filtering their measures does not.
-pub(super) fn grouped_columns(
+pub(crate) fn grouped_columns(
     plan: &PhysicalPlan,
-    ctx: &ExecutionContext<'_>,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
 ) -> Option<GroupedColumns> {
-    grouped_layout(plan, HashAggMode::Single, ctx.catalog)
+    grouped_layout(plan, HashAggMode::Single, catalog)
 }
 
 /// A published equality domain may restrict a complete group only after proving
@@ -220,7 +302,7 @@ fn grouped_layout(
     if *mode != expected_mode
         || group_exprs.is_empty()
         || !default_groups.is_empty()
-        || !crate::planner::properties::ProbeScope::Group.safe(input)
+        || !ProbeScope::Group.safe(input)
     {
         return None;
     }
@@ -280,10 +362,10 @@ fn grouped_layout(
         if raw.field(slot).data_type != schema.field(i).data_type {
             return None;
         }
-        if LineageUse::Filter.field(schema, i).is_some() {
-            if let Some(name) = build_scan_column(input, slot) {
-                columns.insert(schema.field(i).name.clone(), name);
-            }
+        if LineageUse::Filter.field(schema, i).is_some()
+            && let Some(name) = build_scan_column(input, slot)
+        {
+            columns.insert(schema.field(i).name.clone(), name);
         }
     }
     (!columns.is_empty()).then_some(GroupedColumns {
@@ -402,7 +484,7 @@ fn safe_group_expr(e: &Expr, schema: &Schema, bounds: Option<&GroupedColumns>) -
     )
 }
 
-pub(super) fn keys(
+pub(crate) fn keys(
     source: &PhysicalPlan,
     nodes: &[&PhysicalPlan],
     grouped: Option<&GroupedColumns>,
@@ -437,7 +519,7 @@ pub(super) fn keys(
             PhysicalPlan::Filter { input, predicate } => {
                 // Fusing the mark does not authorize new scan-side pruning
                 // across the subquery boundary or its other probe expressions.
-                if super::not_in::Spec::new(node).is_some()
+                if FusedNotInPlan::match_plan(node).is_some()
                     || !safe_group_expr(
                         predicate,
                         &input.schema_ref(),
@@ -494,11 +576,7 @@ pub(super) fn keys(
                         .collect();
                 columns = (0..schema.len())
                     .map(|out| {
-                        let (l, r) = crate::planner::properties::join_input_slots(
-                            out,
-                            ls.len(),
-                            output_projection.as_ref(),
-                        );
+                        let (l, r) = join_input_slots(out, ls.len(), output_projection.as_ref());
                         let probe = l.or_else(|| {
                             let build = r?;
                             (*join_type == JoinType::Inner)
@@ -525,10 +603,10 @@ pub(super) fn keys(
 /// A later inner join may constrain a column supplied by the preceding join's
 /// build scan. Bind the destination by output slot so aliases and repeated scans
 /// cannot route a filter to another occurrence of the same column.
-pub(super) fn preceding_build_key<'a>(
+pub(crate) fn preceding_build_key<'a>(
     consumer: &'a PhysicalPlan,
     producer: &'a PhysicalPlan,
-    ctx: &ExecutionContext<'_>,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
 ) -> Option<(goose_ir::Field, &'a PhysicalPlan)> {
     let PhysicalPlan::HashJoin {
         left,
@@ -577,11 +655,8 @@ pub(super) fn preceding_build_key<'a>(
         return None;
     }
     let slot = column_index(probe, &consumer.schema_ref())?;
-    let (fact_slot, input_slot) = crate::planner::properties::join_input_slots(
-        slot,
-        fact.schema_ref().len(),
-        output_projection.as_ref(),
-    );
+    let (fact_slot, input_slot) =
+        join_input_slots(slot, fact.schema_ref().len(), output_projection.as_ref());
     let field = if let (Some(slot), PhysicalPlan::Scan { spec }) = (input_slot, input.as_ref()) {
         spec.schema
             .fields
@@ -606,7 +681,7 @@ pub(super) fn preceding_build_key<'a>(
         if !matches!(source, PhysicalPlan::HashAgg { .. }) {
             return None;
         }
-        let name = sibling_column(input, right_slot, ctx)?;
+        let name = sibling_column(input, right_slot, catalog)?;
         let mut field = input_schema.fields.get(right_slot)?.clone();
         field.name = name;
         field
@@ -617,11 +692,11 @@ pub(super) fn preceding_build_key<'a>(
         .get(column_index(build, &build_schema)?)?;
     // Price both reductions before changing build order. Only publish a
     // smaller dimension when it can prune a substantially larger build scan.
-    let producer_rows = super::estimated_filter_rows(right, ctx.catalog)?;
+    let producer_rows = estimated_filter_rows(right, catalog)?;
     let receiver_rows = if matches!(input.as_ref(), PhysicalPlan::Scan { .. }) {
-        super::estimated_filter_rows(input, ctx.catalog)?
+        estimated_filter_rows(input, catalog)?
     } else {
-        super::plan_base_rows(input, ctx.catalog)? as f64
+        plan_base_rows(input, catalog)? as f64
     };
     (field.data_type == key.data_type
         && matches!(field.data_type, DataType::Int32 | DataType::Int64)
@@ -632,10 +707,10 @@ pub(super) fn preceding_build_key<'a>(
 /// A sibling build consumes advisory filters in the scan's namespace or, for
 /// a grouped source, in the aggregate's own group-key namespace. Trace aliases
 /// above the group without pushing a restriction past a fallible expression.
-pub(super) fn sibling_column(
+pub(crate) fn sibling_column(
     mut plan: &PhysicalPlan,
     mut slot: usize,
-    ctx: &ExecutionContext<'_>,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
 ) -> Option<String> {
     if let Some(name) = build_scan_column(plan, slot) {
         return Some(name);
@@ -648,7 +723,7 @@ pub(super) fn sibling_column(
                 schema,
             } => {
                 let source = input.schema_ref();
-                let groups = grouped_columns(input, ctx);
+                let groups = grouped_columns(input, catalog);
                 if !safe_group_project(exprs, &source, groups.as_ref()) {
                     return None;
                 }
@@ -659,13 +734,13 @@ pub(super) fn sibling_column(
                 if safe_group_expr(
                     predicate,
                     &input.schema_ref(),
-                    grouped_columns(input, ctx).as_ref(),
+                    grouped_columns(input, catalog).as_ref(),
                 ) =>
             {
                 plan = input;
             }
             _ => {
-                let groups = grouped_columns(plan, ctx)?;
+                let groups = grouped_columns(plan, catalog)?;
                 let schema = plan.schema_ref();
                 let name = &schema.fields.get(slot)?.name;
                 return groups.names.contains_key(name).then(|| name.clone());
@@ -689,7 +764,7 @@ pub(crate) fn membership_target_column(
         }
         match plan {
             PhysicalPlan::Window { input, .. }
-                if super::steps::streams_row_numbers(plan) && slot < input.schema_ref().len() =>
+                if plan.streams_row_numbers() && slot < input.schema_ref().len() =>
             {
                 plan = input;
             }
@@ -708,7 +783,7 @@ pub(crate) fn membership_target_column(
             }
             PhysicalPlan::Filter { predicate, input } => {
                 let groups = grouped_layout(input, HashAggMode::Single, catalog);
-                if super::not_in::Spec::new(plan).is_some()
+                if FusedNotInPlan::match_plan(plan).is_some()
                     || !safe_group_expr(predicate, &input.schema_ref(), groups.as_ref())
                 {
                     return None;
@@ -734,11 +809,7 @@ pub(crate) fn membership_target_column(
                 if !join_exprs_are_infallible(on, filter.as_ref(), &ls, &rs) {
                     return None;
                 }
-                let (l, r) = crate::planner::properties::join_input_slots(
-                    slot,
-                    ls.len(),
-                    output_projection.as_ref(),
-                );
+                let (l, r) = join_input_slots(slot, ls.len(), output_projection.as_ref());
                 slot = match (l, r) {
                     (Some(l), _) => l,
                     (None, Some(r)) if *join_type == JoinType::Inner => {
@@ -779,7 +850,7 @@ fn destination(plan: &PhysicalPlan, slot: usize) -> Option<String> {
     filter_origin(plan, slot, LineageUse::Filter).map(|(_, field)| field.name.clone())
 }
 
-pub(super) fn union_filters(
+pub(crate) fn union_filters(
     input: &PhysicalPlan,
     schema: &Schema,
     filters: &[RuntimeFilter],
@@ -799,53 +870,14 @@ pub(super) fn union_filters(
         .collect::<Vec<_>>()
 }
 
-pub(super) fn union(
-    inputs: &[PhysicalPlan],
-    schema: &Schema,
-    filters: &[RuntimeFilter],
-    ctx: &ExecutionContext<'_>,
-    sink: &mut Option<SinkCommitInfo>,
-) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
-    let metrics = OperatorMetrics::new_arc();
-    let start = Instant::now();
-    let mut streams = Vec::with_capacity(inputs.len());
-    let mut children = vec![];
-    let out_schema = Arc::new(schema.clone());
-    for input in inputs {
-        let routed = union_filters(input, schema, filters);
-        let (out, profile) = if routed.is_empty() {
-            execute_node_stream(input, ctx, sink)?
-        } else {
-            let run = run_pipeline_with_filters(input, PipelineSinkKind::Collect, ctx, routed)?;
-            let GlobalSinkResult::Batches(out) = run.sink_result else {
-                unreachable!()
-            };
-            (out, run.profile)
-        };
-        streams.push(out.with_schema(Arc::clone(&out_schema)));
-        children.push(profile);
-    }
-    let batches = BatchStream::concat(streams);
-    metrics.add_rows_out(batches.num_rows() as u64);
-    metrics.add_batches_out(batches.num_batches() as u64);
-    metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
-    Ok((
-        batches,
-        ExecutionProfileNode {
-            kind: Kind::Union,
-            rf_meta: Default::default(),
-            operator: "UnionExec".into(),
-            metrics: metrics.snapshot(),
-            children,
-        },
-    ))
-}
-
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
     use goose_ir::Field;
+    use goose_ir::ScalarValue;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
+    use goose_vector::RowVector;
+    use goose_vector::Vector;
 
     use super::*;
     #[test]
@@ -930,8 +962,6 @@ mod tests {
             vec![batch],
         ));
         let catalog = HashMap::from([("fact".into(), table)]);
-        let config = ExecutionConfig::default();
-        let ctx = ExecutionContext::local(&config, &catalog);
         let scan = PhysicalPlan::Scan {
             spec: TableScanSpec::new("fact", schema.clone()),
         };
@@ -958,7 +988,7 @@ mod tests {
                     default_key_positions: vec![],
                     default_groups: vec![],
                 },
-                &ctx,
+                &catalog,
             )
         };
         let grouped = PhysicalPlan::HashAgg {
@@ -978,8 +1008,11 @@ mod tests {
             input: Box::new(grouped.clone()),
             exprs: vec![col("bucket").alias("alias")],
         };
-        assert_eq!(sibling_column(&renamed, 0, &ctx).as_deref(), Some("bucket"));
-        assert!(sibling_column(&grouped, 1, &ctx).is_none());
+        assert_eq!(
+            sibling_column(&renamed, 0, &catalog).as_deref(),
+            Some("bucket")
+        );
+        assert!(sibling_column(&grouped, 1, &catalog).is_none());
         let published =
             crate::planner::properties::probe_columns(&mut renamed, 0, true, false, &catalog);
         assert_eq!(published.len(), 1);
@@ -1014,118 +1047,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn union_passes_filters_through_nested_membership_joins() {
-        use goose_ir::ScalarValue;
-        use goose_vector::MemoryTableSource;
-        let schema = Schema::new(vec![
-            Field::new("text", DataType::Utf8, true),
-            Field::new("ts", DataType::TimestampMicros, true),
-        ]);
-        let mut catalog = HashMap::<String, Arc<dyn TableSource>>::new();
-        let mut scan = |name: &str, n: usize| {
-            let flat = |ty: &DataType, make: &dyn Fn(usize) -> ScalarValue| {
-                Arc::new(Vector::from_scalars(ty, &(0..n).map(make).collect::<Vec<_>>()).unwrap())
-            };
-            let strings = flat(&DataType::Utf8, &|i| {
-                ScalarValue::Utf8(if i % 2 == 0 { "first" } else { "second" }.into())
-            });
-            let times = flat(&DataType::TimestampMicros, &|i| {
-                if i % 3 == 2 {
-                    ScalarValue::Null(DataType::TimestampMicros)
-                } else {
-                    ScalarValue::TimestampMicros((i % 2) as i64)
-                }
-            });
-            let batch = RowVector::new(Arc::new(schema.clone()), vec![strings, times]).unwrap();
-            catalog.insert(
-                name.into(),
-                Arc::new(MemoryTableSource::new(name, schema.clone(), vec![batch])),
-            );
-            PhysicalPlan::Scan {
-                spec: TableScanSpec::new(name, schema.clone()),
-            }
-        };
-        let small = scan("small", 3);
-        let big = scan("big", 5000);
-        let join = |ty| PhysicalPlan::HashJoin {
-            build_side: Default::default(),
-            left: Box::new(small.clone()),
-            right: Box::new(big.clone()),
-            join_type: ty,
-            on: vec![(col("text"), col("text")), (col("ts"), col("ts"))],
-            filter: None,
-            null_equals_null: Vec::new(),
-            output_projection: Some((vec![1, 0], vec![])),
-            schema: Schema::new(vec![schema.fields[1].clone(), schema.fields[0].clone()]),
-        };
-        let config = ExecutionConfig::default();
-        let ctx = ExecutionContext::local(&config, &catalog);
-        for (ty, n) in [
-            (JoinType::LeftSemi, 2),
-            (JoinType::LeftAnti, 1),
-            (JoinType::Left, 3335),
-        ] {
-            let mut plan = join(ty);
-            crate::planner::build_side::prepare(&mut plan, &catalog);
-            let PhysicalPlan::HashJoin {
-                build_side:
-                    crate::planner::BuildSide::Left(crate::planner::LeftBuild::Membership {
-                        keys, ..
-                    }),
-                ..
-            } = &plan
-            else {
-                panic!("missing preserved-side filters")
-            };
-            assert_eq!(keys.as_slice(), [(0, "text".into()), (1, "ts".into())]);
-            use crate::distributed::protocol::decode_physical_plan;
-            use crate::distributed::protocol::encode_physical_plan;
-            use crate::distributed::protocol::BufReader;
-            use crate::distributed::protocol::BufWriter;
-            let mut wire = BufWriter::new();
-            encode_physical_plan(&mut wire, &plan);
-            let mut restored = decode_physical_plan(&mut BufReader::new(&wire.buf)).unwrap();
-            let mut reencoded = BufWriter::new();
-            encode_physical_plan(&mut reencoded, &restored);
-            assert_eq!(wire.buf, reencoded.buf);
-            assert!(!restored.display_tree().contains("build=left"));
-            crate::planner::build_side::prepare(&mut restored, &catalog);
-            assert_eq!(plan.display_tree(), restored.display_tree());
-            let (out, prof) = execute_node(&restored, &ctx, &mut None).unwrap();
-            assert_eq!(out.iter().map(RowVector::active_rows).sum::<usize>(), n);
-            let profile = format!("{prof:?}");
-            assert!(
-                profile.contains("build scan filtered=true")
-                    && profile.contains("RuntimeFilterExec ([text, ts])"),
-                "{profile}"
-            );
-        }
-        let children = vec![join(JoinType::LeftSemi), join(JoinType::LeftAnti)];
-        let public = Schema::new(vec![
-            Field::new("time_alias", DataType::TimestampMicros, true),
-            Field::new("key_alias", DataType::Utf8, true),
-        ]);
-        let keep = Vector::new_constant(ScalarValue::TimestampMicros(1), 1).to_flat();
-        let rf = RuntimeFilter::from_key_vectors("time_alias", &DataType::TimestampMicros, &[keep])
-            .unwrap();
-        let (out, prof) = union(&children, &public, &[rf], &ctx, &mut None).unwrap();
-        let rows = out
-            .into_batches()
-            .unwrap()
-            .into_iter()
-            .map(|b| b.compact())
-            .flat_map(|b| (0..b.num_rows).map(|r| b.get_row(r)).collect::<Vec<_>>())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            rows,
-            [vec![
-                ScalarValue::TimestampMicros(1),
-                ScalarValue::Utf8("second".into())
-            ]]
-        );
-        assert!(format!("{prof:?}").contains("RuntimeFilterExec ([ts])"));
-    }
     #[test]
     fn membership_target_crosses_only_equal_inner_keys_to_the_probe_spine() {
         let fact = Schema::new(vec![

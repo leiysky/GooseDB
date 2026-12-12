@@ -46,38 +46,38 @@ use crate::adaptive_encoder::ParquetEncodeReport;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
+use crate::iceberg::manifest::ManifestEntry;
+use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::manifest::read_snapshot_manifest_at;
 use crate::iceberg::manifest::write_manifest_file_to_bytes;
 use crate::iceberg::manifest::write_manifest_file_with_version;
 use crate::iceberg::manifest::write_manifest_list_to_bytes;
 use crate::iceberg::manifest::write_manifest_list_with_meta;
-use crate::iceberg::manifest::ManifestEntry;
-use crate::iceberg::manifest::ManifestListEntry;
-use crate::iceberg::metadata::find_latest_metadata_location_in_store;
-use crate::iceberg::metadata::path_to_file_uri;
-use crate::iceberg::metadata::resolve_iceberg_location;
-use crate::iceberg::metadata::resolve_iceberg_path_with_location;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::find_latest_metadata_location_in_store;
+use crate::iceberg::metadata::path_to_file_uri;
+use crate::iceberg::metadata::resolve_iceberg_location;
+use crate::iceberg::metadata::resolve_iceberg_path_with_location;
+use crate::iceberg::reader::TrackedFile;
 use crate::iceberg::reader::data_file_key;
 use crate::iceberg::reader::eq_delete_applies;
 use crate::iceberg::reader::pos_delete_applies;
-use crate::iceberg::reader::TrackedFile;
+use crate::iceberg::writer::CommitArtifacts;
 use crate::iceberg::writer::compute_partition_summaries;
 use crate::iceberg::writer::current_timestamp_ms;
 use crate::iceberg::writer::load_existing_metadata_version;
 use crate::iceberg::writer::write_metadata_and_hint;
 use crate::iceberg::writer::write_remote_metadata_and_hint;
-use crate::iceberg::writer::CommitArtifacts;
 use crate::object_store::ObjectStore;
+use crate::opendal_store::OpenDalObjectStore;
+use crate::opendal_store::RemoteCommitArtifacts;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
 use crate::opendal_store::redact_uri;
-use crate::opendal_store::OpenDalObjectStore;
-use crate::opendal_store::RemoteCommitArtifacts;
 use crate::sink::ensure_directories;
 use crate::sink::lock_sink_target;
 use crate::sink::new_run_id;
@@ -365,10 +365,10 @@ impl CompactionRun {
 
 impl Drop for CompactionRun {
     fn drop(&mut self) {
-        if let Ok(_guard) = lock_sink_target(&self.table) {
-            if self.lock.unlock().is_ok() {
-                let _ = reap_compaction_run(&self.staging_dir);
-            }
+        if let Ok(_guard) = lock_sink_target(&self.table)
+            && self.lock.unlock().is_ok()
+        {
+            let _ = reap_compaction_run(&self.staging_dir);
         }
     }
 }
@@ -440,7 +440,7 @@ pub(super) fn validate_maintenance_layout(table: &Path) -> exn::Result<(), IoErr
                 return Err(exn::Exn::new(IoError::internal(format!(
                     "Expected a regular Iceberg directory at {}",
                     path.display()
-                ))))
+                ))));
             }
         }
     }
@@ -569,10 +569,10 @@ impl CompactBackend {
         &self,
         metadata: &mut IcebergTableMetadata,
     ) -> exn::Result<(), IoError> {
-        if let Self::Local(table_dir) = self {
-            if !metadata.location.starts_with("file://") {
-                metadata.location = path_to_file_uri(table_dir)?;
-            }
+        if let Self::Local(table_dir) = self
+            && !metadata.location.starts_with("file://")
+        {
+            metadata.location = path_to_file_uri(table_dir)?;
         }
         Ok(())
     }

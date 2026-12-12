@@ -16,20 +16,20 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::sync::Arc;
 
-use goose_ir::variant::parse_json;
-use goose_ir::variant::VariantBuilder;
-use goose_ir::variant::VariantRef;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::decode_row_vector_chunk;
-use goose_vector::encode_row_vector_chunk;
-use goose_vector::hash_vector;
+use goose_ir::variant::VariantBuilder;
+use goose_ir::variant::VariantRef;
+use goose_ir::variant::parse_json;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
+use goose_vector::decode_row_vector_chunk;
+use goose_vector::encode_row_vector_chunk;
+use goose_vector::hash_vector;
 
 fn variant_hash(v: VariantRef<'_>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();

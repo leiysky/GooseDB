@@ -439,10 +439,10 @@ impl SessionContext {
         let format = BuiltinFileFormat::named(kind).ok_or_else(|| {
             goose_io::IoError::invalid_sql(format!("Unsupported goose_scan kind '{kind}'"))
         })?;
-        if let BuiltinFileFormat::Text(text) = format {
-            if stdin {
-                return self.open_stdin(canonical_name, text, params.text_options);
-            }
+        if let BuiltinFileFormat::Text(text) = format
+            && stdin
+        {
+            return self.open_stdin(canonical_name, text, params.text_options);
         }
         format.open(
             canonical_name,
@@ -460,11 +460,11 @@ fn open_sample_scan(
     kind: &str,
     query: &str,
 ) -> exn::Result<Arc<dyn TableSource>, goose_io::IoError> {
-    use goose_io::sample::SampleDataset;
-    use goose_io::sample::DEFAULT_SAMPLE_SEED;
     use goose_io::IoError;
     use goose_io::SampleMetadataSource;
     use goose_io::SampleTableSource;
+    use goose_io::sample::DEFAULT_SAMPLE_SEED;
+    use goose_io::sample::SampleDataset;
 
     let mut args = BTreeMap::new();
     if !query.is_empty() {

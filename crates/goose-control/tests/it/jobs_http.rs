@@ -13,23 +13,23 @@
 // limitations under the License.
 
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use goose_control::http_request;
 use goose_control::BearerToken;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::JobOptions;
 use goose_control::MemoryJobStore;
+use goose_control::http_request;
 use goose_io::MemoryTableSource;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use serde_json::json;
 use serde_json::Value;
+use serde_json::json;
 
 use crate::common::counting_source::PacedCountingSource;
 use crate::parquet_fixture::rows_from_columns;
@@ -162,9 +162,11 @@ async fn jobs_http_restart_auth_guards_and_cancellation() {
             assert_eq!(code, status);
             assert_eq!(page["rows"], rows);
         }
-        assert!(control
-            .prometheus_metrics()
-            .contains("goose_queries_total 1\n"));
+        assert!(
+            control
+                .prometheus_metrics()
+                .contains("goose_queries_total 1\n")
+        );
         assert_eq!(
             call(
                 &base,
@@ -310,11 +312,13 @@ async fn jobs_http_restart_auth_guards_and_cancellation() {
             assert_eq!(limited["total_count"], jobs["total_count"]);
             assert!(limited["total_count"].as_u64().unwrap() > 1);
             assert_eq!(limited["truncated"], true);
-            assert!(jobs["jobs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|r| r["sql"] == "select 77"));
+            assert!(
+                jobs["jobs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["sql"] == "select 77")
+            );
         }
         http_server.stop().await;
         drop(control);
@@ -616,10 +620,24 @@ async fn result_formats_and_workspace_bound_retries() {
         }
         assert_eq!(response.status, 200);
         match mime {
-            "application/json"=>assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap()["rows"][0],expected),
-            "application/x-ndjson"=>{let row:Value=serde_json::from_slice(&response.body).unwrap();for(i,k)in ["label","n","u","d","b","v"].iter().enumerate(){assert_eq!(row[k],expected[i]);}},
-            "text/csv"=>assert_eq!(String::from_utf8(response.body).unwrap(),"label,n,u,d,b,v\r\n\";,\",9007199254740992,18446744073709551615,12.34,00ab,[1]\r\n"),
-            _=>assert_eq!(String::from_utf8(response.body).unwrap(),"label\tn\tu\td\tb\tv\r\n;,\t9007199254740992\t18446744073709551615\t12.34\t00ab\t[1]\r\n"),
+            "application/json" => assert_eq!(
+                serde_json::from_slice::<Value>(&response.body).unwrap()["rows"][0],
+                expected
+            ),
+            "application/x-ndjson" => {
+                let row: Value = serde_json::from_slice(&response.body).unwrap();
+                for (i, k) in ["label", "n", "u", "d", "b", "v"].iter().enumerate() {
+                    assert_eq!(row[k], expected[i]);
+                }
+            }
+            "text/csv" => assert_eq!(
+                String::from_utf8(response.body).unwrap(),
+                "label,n,u,d,b,v\r\n\";,\",9007199254740992,18446744073709551615,12.34,00ab,[1]\r\n"
+            ),
+            _ => assert_eq!(
+                String::from_utf8(response.body).unwrap(),
+                "label\tn\tu\td\tb\tv\r\n;,\t9007199254740992\t18446744073709551615\t12.34\t00ab\t[1]\r\n"
+            ),
         }
     }
     let duplicates = json!({"sql": "select 1 as a, 2 as a, 3 as a_2, 4 as a, 5 as a_2"});
@@ -640,9 +658,11 @@ async fn result_formats_and_workspace_bound_retries() {
         serde_json::from_slice::<Value>(&response.body).unwrap(),
         json!({"a": 1, "a_3": 2, "a_2": 3, "a_4": 4, "a_2_2": 5})
     );
-    assert!(std::fs::read_dir(&dir)
-        .unwrap()
-        .all(|p| p.unwrap().file_name() == "results"));
+    assert!(
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .all(|p| p.unwrap().file_name() == "results")
+    );
     let (_, history) = call(&base, "GET", "/api/v1/queries", None).await;
     assert!(!history.to_string().contains("fixture-only"));
     std::fs::remove_file(job["result_uri"].as_str().unwrap()).unwrap();

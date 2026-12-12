@@ -22,8 +22,8 @@ use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_vector::RowVector;
 
-use crate::sql_fixture::SqlFixture;
 use crate::TestUtilError;
+use crate::sql_fixture::SqlFixture;
 
 /// Runs declarative `.slt` SQL logic test files supporting:
 /// - `statement ok` (including `CREATE TABLE name AS <query>`)
@@ -351,12 +351,11 @@ fn rows_match(actual: &[String], expected: &[String], types_str: &str) -> bool {
                 continue;
             }
             let tc = types_str.as_bytes().get(idx).copied().unwrap_or(b'T');
-            if tc == b'R' {
-                if let (Ok(af), Ok(ef)) = (at.parse::<f64>(), et.parse::<f64>()) {
-                    if (af - ef).abs() <= 1e-3 * ef.abs().max(1.0) {
-                        continue;
-                    }
-                }
+            if tc == b'R'
+                && let (Ok(af), Ok(ef)) = (at.parse::<f64>(), et.parse::<f64>())
+                && (af - ef).abs() <= 1e-3 * ef.abs().max(1.0)
+            {
+                continue;
             }
             return false;
         }
@@ -414,10 +413,12 @@ mod tests {
         let mut ctx = SessionContext::new();
         for directive in ["statement", "statement surprise", "statement ok extra"] {
             let input = format!("{directive}\nSELECT 1");
-            assert!(run_slt_str(&mut ctx, &input, "test")
-                .unwrap_err()
-                .message
-                .contains("expected 'statement ok'"));
+            assert!(
+                run_slt_str(&mut ctx, &input, "test")
+                    .unwrap_err()
+                    .message
+                    .contains("expected 'statement ok'")
+            );
         }
         let error =
             run_slt_str(&mut ctx, "statement error Overflow\nSELECT 1 / 0", "test").unwrap_err();

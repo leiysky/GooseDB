@@ -21,9 +21,9 @@ use std::io;
 use std::io::Write;
 
 use goose_control::ProfileNodeDto;
-use goose_ir::variant::VariantRef;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::variant::VariantRef;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
@@ -253,7 +253,7 @@ fn cell(mut vector: &Vector, mut row: usize) -> Cell<'_> {
                     ScalarValue::Variant(value) => Cell::Variant(value.as_ref()),
                     ScalarValue::Null(_) => Cell::Null,
                     value => Cell::Value(value.clone()),
-                }
+                };
             }
             Vector::Flat(flat) if flat.is_null(row) => return Cell::Null,
             Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) => {
@@ -1016,7 +1016,10 @@ pub(crate) fn render_sql_output(
         && res.schema.fields.iter().any(|field| field.name == "kind")
     {
         out.flush()?;
-        writeln!(err, "Hint: no tables in the default session; try 'SHOW TABLES FROM sample' or 'use sample.tpch'.")?;
+        writeln!(
+            err,
+            "Hint: no tables in the default session; try 'SHOW TABLES FROM sample' or 'use sample.tpch'."
+        )?;
     }
 
     if let Some(sink) = res.sink_summary.as_ref().filter(|_| {
@@ -1051,7 +1054,8 @@ pub(crate) fn render_sql_output(
 
     if show_profile && format != OutputFormat::Json {
         out.flush()?;
-        writeln!(err,
+        writeln!(
+            err,
             "\nWhite-Box Profile [routing={:?}, wall={:.2} ms, rows={}, bytes_scanned={}, pruned_rgs={}, pruned_files={}]:",
             res.routing_mode,
             res.wall_ms,
@@ -1078,7 +1082,8 @@ fn print_adaptive_encode_report(
     rep: &goose_io::ParquetEncodeReport,
     out: &mut dyn Write,
 ) -> io::Result<()> {
-    writeln!(out,
+    writeln!(
+        out,
         "\nParquet Encoder Report [profile={}, row_group_rows={}, compression_ratio={:.2}x, throughput={:.1} MB/s]:",
         rep.profile.as_str(),
         rep.chosen_row_group_rows,
@@ -1286,13 +1291,15 @@ mod tests {
             grid.lines().filter(|line| line.starts_with('│')).count(),
             43
         );
-        assert!(grid
-            .lines()
-            .any(|line| line.starts_with('│') && line.contains('·')));
-        assert!(grid
-            .lines()
-            .filter(|line| line.starts_with('│'))
-            .all(|line| line.width() <= 70));
+        assert!(
+            grid.lines()
+                .any(|line| line.starts_with('│') && line.contains('·'))
+        );
+        assert!(
+            grid.lines()
+                .filter(|line| line.starts_with('│'))
+                .all(|line| line.width() <= 70)
+        );
 
         let narrow = render(OutputFormat::Box, &columns, &rows, |opts| {
             opts.max_width = 16
@@ -1300,10 +1307,12 @@ mod tests {
         assert!(narrow.contains("5 columns (2 shown)"), "{narrow}");
         assert!(narrow.contains('…'));
         assert!(!narrow.contains("middle"));
-        assert!(narrow
-            .lines()
-            .filter(|line| line.starts_with('│'))
-            .all(|line| line.width() <= 16));
+        assert!(
+            narrow
+                .lines()
+                .filter(|line| line.starts_with('│'))
+                .all(|line| line.width() <= 16)
+        );
     }
 
     #[test]

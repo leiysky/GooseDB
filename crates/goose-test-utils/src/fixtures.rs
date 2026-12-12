@@ -185,7 +185,8 @@ pub fn compare_with_oracle(
         if actual != expected {
             exn::bail!(crate::TestUtilError::internal(format!(
                 "Oracle mismatch with {:?} and {} drivers for {sql}\nExpected: {expected:?}\nActual: {actual:?}",
-                ctx.config().execution_mode, ctx.config().num_drivers
+                ctx.config().execution_mode,
+                ctx.config().num_drivers
             )));
         }
     }

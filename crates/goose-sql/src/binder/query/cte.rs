@@ -21,10 +21,10 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 
 use super::allocate_cte_id;
+use crate::binder::SqlBinder;
 use crate::binder::declared_name;
 use crate::binder::scan::rename_table_columns;
 use crate::binder::scope::IdentRef;
-use crate::binder::SqlBinder;
 use crate::error::SqlError;
 use crate::syntax::ast;
 

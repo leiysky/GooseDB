@@ -14,10 +14,6 @@
 
 use std::collections::HashSet;
 
-use goose_ir::col_ref;
-use goose_ir::col_with_id;
-use goose_ir::lit;
-use goose_ir::next_column_id;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -26,11 +22,15 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::col_ref;
+use goose_ir::col_with_id;
+use goose_ir::lit;
+use goose_ir::next_column_id;
 
-use super::expr::object_name_str;
-use super::expr::SelectAliases;
-use super::scope::BindScope;
 use super::SqlBinder;
+use super::expr::SelectAliases;
+use super::expr::object_name_str;
+use super::scope::BindScope;
 use crate::error::SqlError;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;

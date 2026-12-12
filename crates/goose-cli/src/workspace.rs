@@ -16,15 +16,15 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+use goose_io::IoError;
+use goose_io::ObjectStore;
+use goose_io::OpenDalObjectStore;
 use goose_io::credentials::StorageCredentials;
 use goose_io::secrets::SecretRegistry;
 use goose_io::workspace::SessionSettings;
 use goose_io::workspace::WorkspaceParseMode;
 use goose_io::workspace::WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
-use goose_io::IoError;
-use goose_io::ObjectStore;
-use goose_io::OpenDalObjectStore;
 
 use crate::error::CliError;
 
@@ -366,11 +366,10 @@ mod tests {
             credentials.for_location_now(uri).unwrap().config["s3.access-key-id"],
             "fixture-id"
         );
-        assert!(remote_script_credentials(
-            "s3://other/workspaces/file",
-            WorkspacePosture::TrustedHost
-        )
-        .is_err());
+        assert!(
+            remote_script_credentials("s3://other/workspaces/file", WorkspacePosture::TrustedHost)
+                .is_err()
+        );
         assert!(
             remote_script_credentials(uri, WorkspacePosture::RemoteUntrusted)
                 .unwrap()

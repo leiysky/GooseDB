@@ -15,14 +15,14 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::col_ref;
-use goose_ir::properties::LogicalProperties;
 use goose_ir::ColumnKey;
 use goose_ir::Expr;
 use goose_ir::IrError;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
+use goose_ir::col_ref;
+use goose_ir::properties::LogicalProperties;
 
 use crate::OptimizerRule;
 
@@ -715,11 +715,11 @@ fn prune(
             Ok((plan, lc || rc || schema_changed))
         }
         LogicalPlan::CteRef { id, schema } => {
-            if let Some(pruned_schema) = uses.schemas.get(id) {
-                if *pruned_schema != *schema {
-                    *schema = pruned_schema.clone();
-                    return Ok((plan, true));
-                }
+            if let Some(pruned_schema) = uses.schemas.get(id)
+                && *pruned_schema != *schema
+            {
+                *schema = pruned_schema.clone();
+                return Ok((plan, true));
             }
             Ok((plan, false))
         }
@@ -834,10 +834,10 @@ fn prune_set_inputs(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
 
     use super::*;
 

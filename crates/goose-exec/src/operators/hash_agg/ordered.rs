@@ -21,10 +21,10 @@ use goose_ir::SortExpr;
 use goose_ir::VariantBuilder;
 
 use super::extended::value_bytes;
-use crate::distributed::protocol::decode_scalar;
-use crate::distributed::protocol::encode_scalar;
 use crate::distributed::protocol::BufReader;
 use crate::distributed::protocol::BufWriter;
+use crate::distributed::protocol::decode_scalar;
+use crate::distributed::protocol::encode_scalar;
 use crate::error::ExecError;
 use crate::operators::sort::compare_scalars_with_sort;
 

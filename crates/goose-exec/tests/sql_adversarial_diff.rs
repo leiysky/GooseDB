@@ -683,11 +683,7 @@ fn order<T>(
         }
         (Some(x), Some(y)) => {
             let o = cmp(x, y);
-            if desc {
-                o.reverse()
-            } else {
-                o
-            }
+            if desc { o.reverse() } else { o }
         }
     }
 }
@@ -1914,11 +1910,7 @@ impl BoolExpr {
             BoolExpr::Not(a) => not3(a.eval(r)),
             BoolExpr::In(a, list, neg) => {
                 let m = in3(a.eval(r), list);
-                if *neg {
-                    not3(m)
-                } else {
-                    m
-                }
+                if *neg { not3(m) } else { m }
             }
             BoolExpr::Between(a, lo, hi) => {
                 let x = a.eval(r);
@@ -2260,11 +2252,13 @@ fn harness_reports_wrong_rows_order_and_errors() {
     assert!(evaluate(&case("extra row", "SELECT id FROM t", duplicated), &db).is_some());
     let mut reversed = ids.clone();
     reversed.reverse();
-    assert!(evaluate(
-        &ordered("order", "SELECT id FROM t ORDER BY id", reversed),
-        &db
-    )
-    .is_some());
+    assert!(
+        evaluate(
+            &ordered("order", "SELECT id FROM t ORDER BY id", reversed),
+            &db
+        )
+        .is_some()
+    );
     assert!(evaluate(&ordered("order", "SELECT id FROM t ORDER BY id", ids), &db).is_none());
     let nulls: Vec<Vec<V>> = data.t.iter().map(|r| vec![oi(r.k)]).collect();
     let zeros: Vec<Vec<V>> = data.t.iter().map(|r| vec![i(r.k.unwrap_or(0))]).collect();

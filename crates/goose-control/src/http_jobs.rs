@@ -15,22 +15,22 @@
 use std::io::Write;
 use std::time::Duration;
 
-use serde_json::json;
 use serde_json::Value;
+use serde_json::json;
 
 use super::HttpOut;
 use super::ParsedHttpRequest;
-use crate::jobs::format::Encoder;
-use crate::jobs::format::Format;
-use crate::jobs::format::JsonWindow;
-use crate::jobs::view::ColumnStatsRequest;
-use crate::jobs::view::ResultQueryRequest;
-use crate::jobs::PageError;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::JobRecord;
 use crate::JobRequest;
 use crate::JobState;
+use crate::jobs::PageError;
+use crate::jobs::format::Encoder;
+use crate::jobs::format::Format;
+use crate::jobs::format::JsonWindow;
+use crate::jobs::view::ColumnStatsRequest;
+use crate::jobs::view::ResultQueryRequest;
 
 fn error(code: u16, message: impl ToString) -> HttpOut {
     let message = goose_io::redact_uri_in_text(&message.to_string());
@@ -273,14 +273,14 @@ pub(super) async fn route(
                     "declarations": spec.mounts.len() + spec.secrets.len(),
                     "default_stage_execution_mode": control.catalog.read_session().config().stage_execution_mode.as_str(),
                 });
-                if let Some(source) = dsl {
-                    if let Ok(inspection) = goose_io::workspace::document::Document::inspect(
+                if let Some(source) = dsl
+                    && let Ok(inspection) = goose_io::workspace::document::Document::inspect(
                         &source,
                         goose_io::workspace::WorkspacePosture::RemoteUntrusted,
-                    ) {
-                        body["plan"] = serde_json::json!(inspection.plan);
-                        body["formatted"] = serde_json::json!(inspection.formatted);
-                    }
+                    )
+                {
+                    body["plan"] = serde_json::json!(inspection.plan);
+                    body["formatted"] = serde_json::json!(inspection.formatted);
                 }
                 HttpOut::json(200, &body)
             }
@@ -315,7 +315,7 @@ pub(super) async fn route(
                     match crate::spawn_blocking(move || ctrl.jobs.submit(ctrl.clone(), q)).await {
                         Ok(Ok(j)) => j,
                         Ok(Err(e)) if e.code == goose_ir::ErrorCode::QuotaExceeded => {
-                            return HttpOut::error(&e).with_header("Retry-After", "1")
+                            return HttpOut::error(&e).with_header("Retry-After", "1");
                         }
                         Ok(Err(e)) => return HttpOut::error(&e),
                         Err(e) => return error(500, e),

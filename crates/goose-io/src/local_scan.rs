@@ -31,13 +31,13 @@ use parking_lot::MutexGuard;
 use crate::error::IoError;
 use crate::pread::ColumnChunkSlice;
 use crate::pread::PreadFile;
-use crate::uring::uring_unavailable;
 use crate::uring::ColumnRangeReq;
+use crate::uring::DIRECT_MIN_FILE_BYTES;
 use crate::uring::LocalIoMode;
 use crate::uring::PooledUring;
 use crate::uring::ScanStrategyCache;
 use crate::uring::UringBatchHandle;
-use crate::uring::DIRECT_MIN_FILE_BYTES;
+use crate::uring::uring_unavailable;
 
 /// Number of large files a scan probes for cold pages before choosing `io_uring` reads.
 pub(crate) const LOCAL_URING_PROBED_FILES: usize = 4;

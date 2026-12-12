@@ -27,12 +27,12 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
 use goose_vector::Vector;
-pub(crate) use merge::finish_sort_states;
-pub(crate) use merge::finish_sort_states_for_output;
-pub(crate) use merge::finish_sort_states_with_spill_output;
 pub use merge::FinishSortParams;
 pub use merge::LocalSortState;
 pub(crate) use merge::SortOutput;
+pub(crate) use merge::finish_sort_states;
+pub(crate) use merge::finish_sort_states_for_output;
+pub(crate) use merge::finish_sort_states_with_spill_output;
 
 use super::ordering::comparator;
 use super::ordering::concat_batches;
@@ -40,9 +40,9 @@ use super::ordering::sql_cmp_f32;
 use super::ordering::sql_cmp_f64;
 use crate::error::ExecError;
 use crate::expr_eval::eval_expr;
-use crate::memory_pool::estimate_batches_bytes;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::memory_pool::estimate_batches_bytes;
 use crate::pool::MorselThreadPool;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
@@ -71,11 +71,7 @@ pub fn compare_scalars_with_sort(a: &ScalarValue, b: &ScalarValue, s: &SortExpr)
                 (ScalarValue::Float64(x), ScalarValue::Float64(y)) => sql_cmp_f64(*x, *y),
                 _ => a.sql_partial_cmp(b).unwrap_or_else(|| a.cmp(b)),
             };
-            if s.asc {
-                base
-            } else {
-                base.reverse()
-            }
+            if s.asc { base } else { base.reverse() }
         }
     }
 }
@@ -141,11 +137,7 @@ pub(super) fn compare_vector_row_to_scalar(
                     return compare_scalars_with_sort(&a, other, s);
                 }
             };
-            if s.asc {
-                base
-            } else {
-                base.reverse()
-            }
+            if s.asc { base } else { base.reverse() }
         }
     }
 }
@@ -194,11 +186,7 @@ fn sort_prefixes(key: &FlatVector, spec: &SortExpr) -> Option<Vec<u64>> {
     let valid = key.nulls();
     let normalize = |row: usize, value: u64| {
         if valid.is_some_and(|mask| !mask.is_set(row)) {
-            if spec.nulls_first {
-                0
-            } else {
-                u64::MAX
-            }
+            if spec.nulls_first { 0 } else { u64::MAX }
         } else if spec.asc {
             value
         } else {
@@ -788,11 +776,9 @@ mod topn_budget_tests {
             metrics.add_rows_in(batch.num_rows as u64);
             metrics.add_batches_in(1);
             state.ingest(&batch).unwrap();
-            if !strict_failed {
-                if let Err(err) = strict.ingest(&batch) {
-                    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
-                    strict_failed = true;
-                }
+            if !strict_failed && let Err(err) = strict.ingest(&batch) {
+                assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+                strict_failed = true;
             }
         }
         assert!(strict_failed && state.sorting);

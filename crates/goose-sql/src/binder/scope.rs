@@ -14,12 +14,12 @@
 
 use std::collections::HashSet;
 
-use goose_ir::next_column_id;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::Schema;
+use goose_ir::next_column_id;
 
 use crate::error::SqlError;
 use crate::syntax::ast;
@@ -302,11 +302,12 @@ pub(super) fn name_distance(left: &str, right: &str) -> Option<usize> {
 pub(super) fn assign_project_ids(exprs: &[Expr], fields: &mut [Field]) {
     let mut seen = HashSet::new();
     for (expr, field) in exprs.iter().zip(fields.iter_mut()) {
-        if let Expr::Column { id, .. } = expr {
-            if id.is_bound() && seen.insert(*id) {
-                field.id = Some(*id);
-                continue;
-            }
+        if let Expr::Column { id, .. } = expr
+            && id.is_bound()
+            && seen.insert(*id)
+        {
+            field.id = Some(*id);
+            continue;
         }
         let fresh = next_column_id();
         seen.insert(fresh);
@@ -351,9 +352,9 @@ pub(super) fn build_output_scope(
 
 #[cfg(test)]
 mod tests {
+    use goose_ir::ErrorCode;
     use goose_ir::col_with_id;
     use goose_ir::lit;
-    use goose_ir::ErrorCode;
 
     use super::*;
 
@@ -499,9 +500,11 @@ mod tests {
         scope.cols[0].qualifier_suffixes = true;
         assert!(scope.resolve(Some(&full[2..]), unquoted("x")).is_ok());
         assert!(scope.resolve(Some(&full[1..]), unquoted("X")).is_ok());
-        assert!(scope
-            .resolve(Some(&[unquoted("other"), unquoted("tbl")]), unquoted("x"))
-            .is_err());
+        assert!(
+            scope
+                .resolve(Some(&[unquoted("other"), unquoted("tbl")]), unquoted("x"))
+                .is_err()
+        );
         // A longer qualifier than the stored one never matches.
         let longer = [
             unquoted("db"),

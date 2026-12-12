@@ -18,29 +18,29 @@ use std::io::Seek;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use goose_io::workspace::WorkspaceSpec;
 use goose_io::IcebergTableSource;
 use goose_io::ParquetTableSource;
 use goose_io::TableSource;
+use goose_io::workspace::WorkspaceSpec;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::catalog_refresh;
-use crate::http_protocol::spawn_checked;
-use crate::http_protocol::Authority;
-use crate::http_protocol::HttpOut;
-use crate::http_protocol::ParsedHttpRequest;
 use crate::ControlCatalog;
 use crate::ControlError;
 use crate::ControlPlane;
+use crate::catalog_refresh;
+use crate::http_protocol::Authority;
+use crate::http_protocol::HttpOut;
+use crate::http_protocol::ParsedHttpRequest;
+use crate::http_protocol::spawn_checked;
 
 const MAX_NOTEBOOK_BYTES: usize = 4 * 1024 * 1024;
 const FULL_HASH_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -179,10 +179,10 @@ fn hash_local_file(path: &Path, h: &mut blake3::Hasher) -> Option<(u64, Option<u
     let len = meta.len();
     let mtime = local_mtime_ms(&meta);
     h.update(&len.to_le_bytes());
-    if let Ok(modified) = meta.modified() {
-        if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
-            h.update(&dur.as_nanos().to_le_bytes());
-        }
+    if let Ok(modified) = meta.modified()
+        && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
+    {
+        h.update(&dur.as_nanos().to_le_bytes());
     }
     #[cfg(unix)]
     {
@@ -208,10 +208,9 @@ fn hash_local_file(path: &Path, h: &mut blake3::Hasher) -> Option<(u64, Option<u
             if file
                 .seek(SeekFrom::End(-(PARTIAL_HASH_EDGE_BYTES as i64)))
                 .is_ok()
+                && let Ok(n) = file.read(&mut buf)
             {
-                if let Ok(n) = file.read(&mut buf) {
-                    h.update(&buf[..n]);
-                }
+                h.update(&buf[..n]);
             }
         }
     }
@@ -237,10 +236,10 @@ fn stamp_locations(
             any_size = true;
             if goose_io::is_remote_uri(loc) {
                 remote_etags.push(format!("{ver:016x}"));
-            } else if let Ok(path) = goose_io::local_path_from_location(loc) {
-                if let Some((_, Some(ms))) = hash_local_file(&path, &mut h) {
-                    max_mtime_ms = Some(max_mtime_ms.map_or(ms, |cur| cur.max(ms)));
-                }
+            } else if let Ok(path) = goose_io::local_path_from_location(loc)
+                && let Some((_, Some(ms))) = hash_local_file(&path, &mut h)
+            {
+                max_mtime_ms = Some(max_mtime_ms.map_or(ms, |cur| cur.max(ms)));
             }
         }
     } else {
@@ -248,15 +247,14 @@ fn stamp_locations(
         sorted.sort();
         for loc in sorted {
             h.update(loc.as_bytes());
-            if !goose_io::is_remote_uri(loc) {
-                if let Ok(path) = goose_io::local_path_from_location(loc) {
-                    if let Some((len, mtime)) = hash_local_file(&path, &mut h) {
-                        total_size = total_size.saturating_add(len);
-                        any_size = true;
-                        if let Some(ms) = mtime {
-                            max_mtime_ms = Some(max_mtime_ms.map_or(ms, |cur| cur.max(ms)));
-                        }
-                    }
+            if !goose_io::is_remote_uri(loc)
+                && let Ok(path) = goose_io::local_path_from_location(loc)
+                && let Some((len, mtime)) = hash_local_file(&path, &mut h)
+            {
+                total_size = total_size.saturating_add(len);
+                any_size = true;
+                if let Some(ms) = mtime {
+                    max_mtime_ms = Some(max_mtime_ms.map_or(ms, |cur| cur.max(ms)));
                 }
             }
         }
@@ -313,10 +311,10 @@ fn version_for_source(
                 h.update(&ver.to_le_bytes());
                 if goose_io::is_remote_uri(&meta_key) {
                     etag = Some(format!("{ver:016x}"));
-                } else if let Ok(path) = goose_io::local_path_from_location(&meta_key) {
-                    if let Some((_, ms)) = hash_local_file(&path, &mut h) {
-                        mtime_ms = ms;
-                    }
+                } else if let Ok(path) = goose_io::local_path_from_location(&meta_key)
+                    && let Some((_, ms)) = hash_local_file(&path, &mut h)
+                {
+                    mtime_ms = ms;
                 }
                 if size_bytes.is_none() {
                     size_bytes = Some(len);
@@ -799,12 +797,12 @@ mod safe_fs {
     use std::sync::atomic::Ordering;
     use std::time::UNIX_EPOCH;
 
+    use super::MAX_NOTEBOOK_BYTES;
+    use super::NotebookMetaDto;
+    use super::TEMP_SEQ;
     use super::probe_notebook_title;
     use super::read_notebook_text;
     use super::validate_notebook_name;
-    use super::NotebookMetaDto;
-    use super::MAX_NOTEBOOK_BYTES;
-    use super::TEMP_SEQ;
     use crate::ControlError;
 
     fn c_name(s: &str) -> exn::Result<CString, ControlError> {
@@ -1103,12 +1101,12 @@ mod safe_fs {
     use std::sync::atomic::Ordering;
     use std::time::UNIX_EPOCH;
 
+    use super::MAX_NOTEBOOK_BYTES;
+    use super::NotebookMetaDto;
+    use super::TEMP_SEQ;
     use super::probe_notebook_title;
     use super::read_notebook_text;
     use super::validate_notebook_name;
-    use super::NotebookMetaDto;
-    use super::MAX_NOTEBOOK_BYTES;
-    use super::TEMP_SEQ;
     use crate::ControlError;
 
     fn ensure_dir(dir: &Path, create: bool) -> exn::Result<bool, ControlError> {
@@ -1294,12 +1292,12 @@ pub(crate) fn verify_same_origin_write(
     req: &ParsedHttpRequest,
     local: SocketAddr,
 ) -> exn::Result<(), ControlError> {
-    if let Some(fetch_site) = req.headers.get("sec-fetch-site") {
-        if !fetch_site.trim().eq_ignore_ascii_case("same-origin") {
-            exn::bail!(ControlError::access_denied(
-                "Cross-site notebook write rejected (Sec-Fetch-Site must be same-origin)"
-            ));
-        }
+    if let Some(fetch_site) = req.headers.get("sec-fetch-site")
+        && !fetch_site.trim().eq_ignore_ascii_case("same-origin")
+    {
+        exn::bail!(ControlError::access_denied(
+            "Cross-site notebook write rejected (Sec-Fetch-Site must be same-origin)"
+        ));
     }
     let Some(host) = req
         .headers
@@ -1436,10 +1434,10 @@ pub(crate) async fn route(
             Err(e) => HttpOut::error(&ControlError::internal(e.to_string())),
         },
         "PUT" => {
-            if !control.jobs.options.requires_auth() {
-                if let Err(e) = verify_same_origin_write(req, local) {
-                    return HttpOut::error(&e);
-                }
+            if !control.jobs.options.requires_auth()
+                && let Err(e) = verify_same_origin_write(req, local)
+            {
+                return HttpOut::error(&e);
             }
             if !req.headers.get("content-type").is_some_and(|v| {
                 v.split(';')
@@ -1480,10 +1478,10 @@ pub(crate) async fn route(
             }
         }
         "DELETE" => {
-            if !control.jobs.options.requires_auth() {
-                if let Err(e) = verify_same_origin_write(req, local) {
-                    return HttpOut::error(&e);
-                }
+            if !control.jobs.options.requires_auth()
+                && let Err(e) = verify_same_origin_write(req, local)
+            {
+                return HttpOut::error(&e);
             }
             match crate::spawn_blocking(move || safe_fs::delete_notebook(&dir, &name)).await {
                 Ok(Ok(())) => HttpOut::json(200, &json!({ "deleted": true, "name": raw_name })),
@@ -1510,13 +1508,13 @@ mod tests {
     use goose_vector::Vector;
 
     use super::*;
-    use crate::http_server::route_request;
     use crate::ControlPlaneConfig;
     use crate::JobOptions;
     use crate::JobRequest;
     use crate::JobState;
     use crate::JobStore;
     use crate::MemoryJobStore;
+    use crate::http_server::route_request;
 
     fn make_req(
         method: &str,
@@ -1543,10 +1541,10 @@ mod tests {
 
     async fn wait_job(control: &ControlPlane, id: u64) -> crate::JobRecord {
         for _ in 0..100 {
-            if let Some(rec) = control.jobs.wait(id, Duration::from_millis(200)).await {
-                if rec.state.terminal() {
-                    return rec;
-                }
+            if let Some(rec) = control.jobs.wait(id, Duration::from_millis(200)).await
+                && rec.state.terminal()
+            {
+                return rec;
             }
         }
         panic!("job {id} did not reach terminal state");
@@ -1652,10 +1650,11 @@ mod tests {
         let j1 = wait_job(&control, j1.job_id).await;
         assert_eq!(j1.state, JobState::Succeeded);
         assert_eq!(j1.total_rows, 3);
-        assert!(j1
-            .source_versions
-            .iter()
-            .any(|v| v.table == "events" && v.kind == "parquet"));
+        assert!(
+            j1.source_versions
+                .iter()
+                .any(|v| v.table == "events" && v.kind == "parquet")
+        );
 
         // Delete backing Parquet file to prove downstream cell reuses materialized output.
         std::fs::remove_file(&pq_path).unwrap();
@@ -1738,9 +1737,10 @@ mod tests {
             .jobs
             .submit(control.clone(), req_leaf)
             .expect_err("leaf alias `orders` must conflict with `sales.orders`");
-        assert!(err
-            .message
-            .contains("conflicts with an existing table or view"));
+        assert!(
+            err.message
+                .contains("conflicts with an existing table or view")
+        );
 
         // Lazy directory mount conflict: `lazy_events` conflicts with undiscovered
         // `raw.lazy_events`.
@@ -1750,9 +1750,10 @@ mod tests {
             .jobs
             .submit(control.clone(), req_lazy)
             .expect_err("alias `lazy_events` must conflict with lazy mounted `raw.lazy_events`");
-        assert!(err
-            .message
-            .contains("conflicts with an existing table or view"));
+        assert!(
+            err.message
+                .contains("conflicts with an existing table or view")
+        );
     }
 
     #[tokio::test]
@@ -1794,9 +1795,10 @@ mod tests {
             .jobs
             .submit(control.clone(), req_raise)
             .expect_err("untrusted request must NOT be able to raise server max_input_rows");
-        assert!(err
-            .message
-            .contains("exceeds cell input row limit (5 rows)"));
+        assert!(
+            err.message
+                .contains("exceeds cell input row limit (5 rows)")
+        );
         assert!(err.message.contains("--max-cell-input-rows"));
 
         // Tightening below server cap (e.g. 2 rows on a 4-row job) IS enforced.
@@ -1822,9 +1824,10 @@ mod tests {
             .jobs
             .submit(control.clone(), req_tighten)
             .expect_err("tighter per-request cap (2) must reject 4 rows");
-        assert!(err
-            .message
-            .contains("exceeds cell input row limit (2 rows)"));
+        assert!(
+            err.message
+                .contains("exceeds cell input row limit (2 rows)")
+        );
 
         // Duplicate aliases pointing to the SAME job_id count rows/bytes only ONCE!
         let mut req_dedup =
@@ -1881,9 +1884,10 @@ mod tests {
             .jobs
             .submit(control.clone(), req_unknown_bytes)
             .expect_err("unknown total_bytes must inspect actual bytes and enforce 64-byte limit");
-        assert!(err
-            .message
-            .contains("exceeds cell input byte limit (64 bytes)"));
+        assert!(
+            err.message
+                .contains("exceeds cell input byte limit (64 bytes)")
+        );
 
         // Cumulative row cap across 2 distinct jobs (6 + 6 = 12 > 10).
         let control_rows = ControlPlane::new(Default::default())

@@ -28,12 +28,12 @@ use goose_vector::TableSource;
 use goose_vector::Vector;
 
 use crate::config::ExecutionConfig;
+use crate::engine::ExecutionContext;
+use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::run_pipeline_with_filters;
 use crate::engine::pipeline::source::build_scan_source;
-use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::steps::GlobalSinkResult;
 use crate::engine::steps::PipelineSource;
-use crate::engine::ExecutionContext;
 use crate::metrics::ExecutionProfileNode;
 use crate::planner::PhysicalPlan;
 

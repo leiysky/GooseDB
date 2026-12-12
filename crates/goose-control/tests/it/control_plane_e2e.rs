@@ -15,24 +15,24 @@
 use std::sync::Arc;
 
 use asyncband::shutdown as async_shutdown;
-use goose_control::http_post_json;
-use goose_control::http_request;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::HttpControlServer;
+use goose_control::http_post_json;
+use goose_control::http_request;
 use goose_exec::ExecutionConfig;
-use goose_io::iceberg::rest_client::IcebergRestClient;
-use goose_io::write_parquet_file;
 use goose_io::IcebergTableWriter;
 use goose_io::PartitionConfig;
 use goose_io::PartitionTransform;
-use goose_ir::parse_date32;
+use goose_io::iceberg::rest_client::IcebergRestClient;
+use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use serde_json::json;
+use goose_ir::parse_date32;
 use serde_json::Value;
+use serde_json::json;
 
 use crate::common;
 use crate::common::orders::write_orders_and_customers;
@@ -56,9 +56,11 @@ fn failed_catalog_sync_keeps_reachable_worker_out_of_routing() {
         .unwrap();
 
     // Unreachable worker address cannot enter routing.
-    assert!(control
-        .register_worker("unreachable".into(), "127.0.0.1:1".into(), None, 2)
-        .is_err());
+    assert!(
+        control
+            .register_worker("unreachable".into(), "127.0.0.1:1".into(), None, 2)
+            .is_err()
+    );
     assert!(control.cluster.healthy_workers().is_empty());
     assert!(control.cluster.heartbeat("unreachable", 0, None).is_err());
 
@@ -391,12 +393,16 @@ async fn test_iceberg_rest_catalog_discovery_query_and_maintenance_e2e() {
         "fixture-scope-token"
     );
     assert!(grants.for_location(file, 2_000_000_000_000).is_none());
-    assert!(grants
-        .for_location("s3://test-bucket/events2/file", 1)
-        .is_none());
-    assert!(grants
-        .for_location("s3://test-bucket/events/../other", 1)
-        .is_none());
+    assert!(
+        grants
+            .for_location("s3://test-bucket/events2/file", 1)
+            .is_none()
+    );
+    assert!(
+        grants
+            .for_location("s3://test-bucket/events/../other", 1)
+            .is_none()
+    );
     assert_eq!(
         grants
             .for_location(&ice_dir.join("data/a").to_string_lossy(), 1)
@@ -794,9 +800,11 @@ fn auto_routing_retries_read_and_evicts_only_the_unreachable_worker() {
         roster.iter().find(|w| w.worker_id == "live").unwrap().state,
         WorkerLifecycleState::Healthy
     );
-    assert!(control
-        .execute_sql("SELECT SUM(o_amount) FROM orders", None)
-        .is_ok());
+    assert!(
+        control
+            .execute_sql("SELECT SUM(o_amount) FROM orders", None)
+            .is_ok()
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1123,12 +1131,16 @@ fn unified_catalog_and_prepare_sql_fast_path() {
         .catalog
         .register_iceberg("pinned_ice", &ice_dir, Some(snap_id))
         .unwrap();
-    assert!(control
-        .execute_sql("INSERT INTO pinned_ice SELECT 2", None)
-        .is_err());
-    assert!(control
-        .execute_sql("INSERT INTO PINNED_ICE SELECT 2", None)
-        .is_err());
+    assert!(
+        control
+            .execute_sql("INSERT INTO pinned_ice SELECT 2", None)
+            .is_err()
+    );
+    assert!(
+        control
+            .execute_sql("INSERT INTO PINNED_ICE SELECT 2", None)
+            .is_err()
+    );
 
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1356,10 +1368,10 @@ fn dynamic_pivot_shares_scan_limits_across_discovery_execution_and_inspection() 
 
 #[test]
 fn dynamic_pivot_discovery_releases_catalog_writers_and_observes_cancellation() {
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc;
-    use std::sync::Mutex;
     use std::time::Duration;
     for replace_source in [false, true] {
         let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
@@ -1467,16 +1479,20 @@ fn coordinator_describes_dynamic_pivot_without_materializing_its_input() {
         "EXPLAIN PIVOT counted ON n USING COUNT(*)",
         "EXPLAIN SELECT * FROM counted PIVOT(COUNT(*) FOR n IN (ANY))",
     ] {
-        assert!(control
-            .execute_sql(sql, None)
-            .unwrap()
-            .explain_text
-            .is_some());
+        assert!(
+            control
+                .execute_sql(sql, None)
+                .unwrap()
+                .explain_text
+                .is_some()
+        );
         assert_eq!(control.describe_sql_schema(sql).unwrap().unwrap().len(), 1);
     }
-    assert!(control
-        .describe_sql_schema("SELECT * FROM counted PIVOT(COUNT(*) FOR n IN (ANY))")
-        .is_err());
+    assert!(
+        control
+            .describe_sql_schema("SELECT * FROM counted PIVOT(COUNT(*) FOR n IN (ANY))")
+            .is_err()
+    );
     assert_eq!(source.reads.load(std::sync::atomic::Ordering::Relaxed), 0);
 
     control.catalog.register_custom_table(

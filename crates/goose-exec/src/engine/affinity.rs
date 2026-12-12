@@ -18,9 +18,9 @@ use std::sync::Arc;
 use goose_ir::hash::hash_u64;
 use goose_vector::IoMorsel;
 
+use crate::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
-use crate::ExecError;
 
 pub(crate) fn path_hash(path: &str) -> u64 {
     goose_ir::hash::hash_bytes(path.as_bytes())
@@ -29,10 +29,10 @@ pub(crate) fn path_hash(path: &str) -> u64 {
 fn key(split: &IoMorsel, subdivide: bool) -> Option<u64> {
     let (object, range) = split.locality_key()?;
     let unit = hash_u64(path_hash(object) ^ hash_u64(range));
-    if let IoMorsel::Custom(m) = split {
-        if subdivide {
-            return Some(hash_u64(unit ^ m.locality_offset()));
-        }
+    if let IoMorsel::Custom(m) = split
+        && subdivide
+    {
+        return Some(hash_u64(unit ^ m.locality_offset()));
     }
     Some(unit)
 }
@@ -192,15 +192,18 @@ mod tests {
         reversed.reverse();
         assert_eq!(ids, placement(&reversed, &[63, 19, 26, 31], false).0);
         let survivors = placement(&equal, &workers[1..], false).0;
-        assert!(ids
-            .iter()
-            .all(|(key, id)| *id == workers[0] || survivors[key] == *id));
+        assert!(
+            ids.iter()
+                .all(|(key, id)| *id == workers[0] || survivors[key] == *id)
+        );
         let mixed: Vec<_> = (0..128).map(|i| (i, 1 + u128::from(i).pow(2))).collect();
         let total: u128 = mixed.iter().map(|(_, bytes)| *bytes).sum();
-        assert!(placement(&mixed, &workers, false)
-            .1
-            .iter()
-            .all(|n| *n <= (5 * total).div_ceil(16)));
+        assert!(
+            placement(&mixed, &workers, false)
+                .1
+                .iter()
+                .all(|n| *n <= (5 * total).div_ceil(16))
+        );
         let (_, load) = placement(&[(7, 9999), (8, 1), (9, 1)], &workers, false);
         assert_eq!(*load.iter().max().unwrap(), 9999);
     }

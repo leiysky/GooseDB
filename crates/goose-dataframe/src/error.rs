@@ -23,8 +23,8 @@ use goose_ir::ErrorCode;
 use goose_ir::ErrorReport;
 use goose_ir::IrError;
 use goose_sql::SqlError;
-use goose_vector::report_from_exn_frame;
 use goose_vector::VectorError;
+use goose_vector::report_from_exn_frame;
 
 /// Structured DataFrame / SessionContext error carrying a typed `ErrorCode`.
 #[derive(Debug, Clone, PartialEq, Eq)]

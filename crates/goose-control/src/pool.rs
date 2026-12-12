@@ -14,10 +14,10 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -30,14 +30,14 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::provisioner::DesiredPoolState;
-use crate::provisioner::WorkerProvisioner;
-use crate::routing::WorkerDemand;
 use crate::ClusterState;
 use crate::ControlError;
 use crate::JobState;
 use crate::WorkerEntry;
 use crate::WorkerLifecycleState;
+use crate::provisioner::DesiredPoolState;
+use crate::provisioner::WorkerProvisioner;
+use crate::routing::WorkerDemand;
 
 pub const DEFAULT_COLD_SCALE_OUT_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024;
 /// Provisioning demand estimate for workers that have not registered yet.
@@ -639,10 +639,10 @@ impl Pool {
                     (None, state.epoch, false)
                 } else {
                     let mut healthy = cluster.healthy_workers();
-                    if let Some(hint) = &state.prewarm {
-                        if healthy.len() >= hint.workers || Instant::now() >= hint.expires_at {
-                            state.prewarm = None;
-                        }
+                    if let Some(hint) = &state.prewarm
+                        && (healthy.len() >= hint.workers || Instant::now() >= hint.expires_at)
+                    {
+                        state.prewarm = None;
                     }
                     let demand = state.demand(&self.cfg);
                     healthy.sort_by_key(|w| (w.registered_at_ms, w.generation));
@@ -1038,10 +1038,11 @@ mod tests {
         assert_eq!(second.addrs.len(), 1);
         assert!(!first.addrs.contains(&second.addrs[0]));
         drop((first, second));
-        assert!(pool
-            .tenant_slots()
-            .iter()
-            .all(|(row, queued, leased)| row.active_refs == 0 && *queued == 0 && *leased == 0));
+        assert!(
+            pool.tenant_slots()
+                .iter()
+                .all(|(row, queued, leased)| row.active_refs == 0 && *queued == 0 && *leased == 0)
+        );
         assert_eq!(pool.state.lock().demand(&pool.cfg), 0);
         assert_eq!(
             pool.preview_width(&cluster, &WorkerDemand::new(1, 40 << 20, None, 1, 1)),

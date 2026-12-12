@@ -158,12 +158,13 @@ fn attached_goose_database_persists_catalog_and_data() {
         ctx.fixture_query(&ext).unwrap().collect().unwrap()[0].get_row(0),
         [ScalarValue::Int64(19)]
     );
-    assert!(ctx
-        .execute_etl_sql(&format!(
+    assert!(
+        ctx.execute_etl_sql(&format!(
             "COPY (SELECT 0) TO '{}' (FORMAT PARQUET)",
             path.display()
         ))
-        .is_err());
+        .is_err()
+    );
     ctx.execute_etl_sql(&format!(
         "COPY (SELECT 11 AS value) TO '{}' (TABLE 'copied')",
         path.display()
@@ -223,23 +224,41 @@ fn generated_ranges_and_scalar_values() {
         rows("SELECT count(*) FROM range(100000)"),
         numbers(&[100000])
     );
-    assert_eq!(rows("SELECT EXTRACT(DAY FROM t) FROM generate_series(TIMESTAMP '2024-01-31 07:30:00', TIMESTAMP '2024-04-30 07:30:00', INTERVAL '1 month') AS series(t) ORDER BY t"),
-        [31, 29, 31, 30].map(|d| vec![ScalarValue::Int32(d)]));
-    assert_eq!(rows("SELECT EXTRACT(HOUR FROM t) FROM range(TIMESTAMP '2024-01-01 01:00:00', TIMESTAMP '2024-01-01 06:00:00', INTERVAL 2 HOUR) r(t) ORDER BY t"),
-        numbers(&[1, 3, 5]));
-    assert_eq!(rows("SELECT column1 FROM (VALUES (4 + 5), (4::BIGINT), (CASE WHEN true THEN 2 ELSE 5 END)) v ORDER BY 1"),
-        numbers(&[2, 4, 9]));
+    assert_eq!(
+        rows(
+            "SELECT EXTRACT(DAY FROM t) FROM generate_series(TIMESTAMP '2024-01-31 07:30:00', TIMESTAMP '2024-04-30 07:30:00', INTERVAL '1 month') AS series(t) ORDER BY t"
+        ),
+        [31, 29, 31, 30].map(|d| vec![ScalarValue::Int32(d)])
+    );
+    assert_eq!(
+        rows(
+            "SELECT EXTRACT(HOUR FROM t) FROM range(TIMESTAMP '2024-01-01 01:00:00', TIMESTAMP '2024-01-01 06:00:00', INTERVAL 2 HOUR) r(t) ORDER BY t"
+        ),
+        numbers(&[1, 3, 5])
+    );
+    assert_eq!(
+        rows(
+            "SELECT column1 FROM (VALUES (4 + 5), (4::BIGINT), (CASE WHEN true THEN 2 ELSE 5 END)) v ORDER BY 1"
+        ),
+        numbers(&[2, 4, 9])
+    );
     assert_eq!(
         rows("SELECT column1['answer']::BIGINT FROM (VALUES (PARSE_JSON('{\"answer\":42}'))) v"),
         numbers(&[42])
     );
-    assert_eq!(rows("SELECT EXTRACT(HOUR FROM t) FROM generate_series(TIMESTAMP '2024-01-01 05:00:00', TIMESTAMP '2024-01-01 01:00:00', -INTERVAL 2 HOUR) r(t) ORDER BY t"), numbers(&[1, 3, 5]));
+    assert_eq!(
+        rows(
+            "SELECT EXTRACT(HOUR FROM t) FROM generate_series(TIMESTAMP '2024-01-01 05:00:00', TIMESTAMP '2024-01-01 01:00:00', -INTERVAL 2 HOUR) r(t) ORDER BY t"
+        ),
+        numbers(&[1, 3, 5])
+    );
     assert!(ctx.fixture_query("SELECT * FROM range(1, 4, 0)").is_err());
-    assert!(ctx
-        .fixture_query(
+    assert!(
+        ctx.fixture_query(
             "SELECT * FROM generate_series(-9223372036854775808::BIGINT, 9223372036854775807)"
         )
-        .is_err());
+        .is_err()
+    );
 }
 
 #[test]
@@ -287,21 +306,26 @@ fn temp_table_lifecycle_reorders_values_and_respects_memory_limit() {
         out[0].get_row(1),
         vec![ScalarValue::Int64(42), ScalarValue::Utf8("GOOSE".into())]
     );
-    assert!(ctx
-        .execute_etl_sql("INSERT INTO t VALUES (NULL, 'bad')")
-        .is_err());
-    assert!(ctx
-        .execute_etl_sql("INSERT INTO t SELECT id, 'large' FROM range(20000) r(id)")
-        .is_err());
-    assert!(ctx
-        .execute_etl_sql("CREATE TEMP TABLE invalid(a INT) LOCATION '/tmp/x'")
-        .is_err());
-    assert!(ctx
-        .execute_etl_sql("CREATE TEMP TABLE invalid(a INT) USING parquet")
-        .is_err());
-    assert!(ctx
-        .execute_etl_sql("CREATE TEMP TABLE invalid(a INT) PARTITIONED BY (a)")
-        .is_err());
+    assert!(
+        ctx.execute_etl_sql("INSERT INTO t VALUES (NULL, 'bad')")
+            .is_err()
+    );
+    assert!(
+        ctx.execute_etl_sql("INSERT INTO t SELECT id, 'large' FROM range(20000) r(id)")
+            .is_err()
+    );
+    assert!(
+        ctx.execute_etl_sql("CREATE TEMP TABLE invalid(a INT) LOCATION '/tmp/x'")
+            .is_err()
+    );
+    assert!(
+        ctx.execute_etl_sql("CREATE TEMP TABLE invalid(a INT) USING parquet")
+            .is_err()
+    );
+    assert!(
+        ctx.execute_etl_sql("CREATE TEMP TABLE invalid(a INT) PARTITIONED BY (a)")
+            .is_err()
+    );
     ctx.execute_etl_sql(
         "INSERT OVERWRITE t SELECT 7, 'small'; CREATE OR REPLACE TEMP TABLE t AS SELECT a FROM t;",
     )

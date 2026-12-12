@@ -14,9 +14,9 @@
 
 //! Logical driver intervals run independently of the thread which executes a quantum.
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 use goose_ir::timeline::DriverInterval;
@@ -24,6 +24,15 @@ use goose_ir::timeline::{self};
 
 use super::DriverBlock;
 use super::ScopeTask;
+
+/// Per-tenant driver counters captured in a worker slot snapshot.
+#[derive(Clone, Debug)]
+pub struct DriverUsage {
+    pub tenant: String,
+    pub weight: u32,
+    pub service_ns: u64,
+    pub runnable: usize,
+}
 
 struct Pending {
     since: u64,

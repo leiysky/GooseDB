@@ -134,7 +134,7 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
             let format = match rec.kind {
                 TableKind::Parquet => Some(SinkFormat::Parquet),
                 TableKind::Goose | TableKind::Iceberg | TableKind::Custom => {
-                    return self.session.sink_target_checked(&rec.name)
+                    return self.session.sink_target_checked(&rec.name);
                 }
                 TableKind::IcebergRest
                 | TableKind::Memory
@@ -354,15 +354,13 @@ impl ControlPlane {
     }
 
     fn authorize_statement(&self, stmt: &SqlStatement) -> exn::Result<(), ControlError> {
-        if !self.principal.scopes.contains("query:read") {
-            if let SqlStatement::Query(plan) | SqlStatement::Explain { plan, .. } = stmt {
-                if !plan.referenced_tables().is_empty() {
-                    return Err(ControlError::access_denied(
-                        "Reading a source table requires query:read",
-                    )
-                    .into());
-                }
-            }
+        if !self.principal.scopes.contains("query:read")
+            && let SqlStatement::Query(plan) | SqlStatement::Explain { plan, .. } = stmt
+            && !plan.referenced_tables().is_empty()
+        {
+            return Err(
+                ControlError::access_denied("Reading a source table requires query:read").into(),
+            );
         }
         Ok(())
     }
@@ -595,22 +593,21 @@ impl ControlPlane {
         capture: PlanCapture,
         session: &SessionContext,
     ) -> exn::Result<PreparedSql, ControlError> {
-        if let LogicalPlan::Sink { spec, .. } = &mut logical {
-            if spec.format != goose_ir::SinkFormat::Memory
-                && spec.format.custom_driver().is_none()
-                && crate::catalog::is_relative_local_sink(&spec.target_path)
-            {
-                let resolved = goose_io::absolute_local_path(&spec.target_path)
-                    .map_err(ControlError::from_io)?;
-                spec.target_path = resolved
-                    .to_str()
-                    .ok_or_else(|| ControlError::invalid_sql("Sink path must be UTF-8"))?
-                    .to_owned();
-                session
-                    .location_policy()
-                    .check_write_path(&spec.target_path)
-                    .map_err(ControlError::from_io)?;
-            }
+        if let LogicalPlan::Sink { spec, .. } = &mut logical
+            && spec.format != goose_ir::SinkFormat::Memory
+            && spec.format.custom_driver().is_none()
+            && crate::catalog::is_relative_local_sink(&spec.target_path)
+        {
+            let resolved =
+                goose_io::absolute_local_path(&spec.target_path).map_err(ControlError::from_io)?;
+            spec.target_path = resolved
+                .to_str()
+                .ok_or_else(|| ControlError::invalid_sql("Sink path must be UTF-8"))?
+                .to_owned();
+            session
+                .location_policy()
+                .check_write_path(&spec.target_path)
+                .map_err(ControlError::from_io)?;
         }
         // The optimizer takes ownership of the bound plan. Capture its original text
         // only for callers that return it, before the first rewrite.

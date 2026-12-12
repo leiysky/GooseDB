@@ -21,11 +21,11 @@ use goose_ir::ScalarValue;
 use goose_ir::UntypedExpr;
 
 use super::SelectAliases;
+use crate::binder::SqlBinder;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::IdentRef;
 use crate::binder::scope::ResolveError;
 use crate::binder::scope::ScopeCol;
-use crate::binder::SqlBinder;
 use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::Query;

@@ -19,22 +19,23 @@
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_ir::hash::TableMap;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
+use goose_ir::hash::TableMap;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::bare_column_index;
-use super::run_streaming_pipeline;
 use super::ExecutionContext;
 use super::GlobalSinkResult;
 use super::PipelineSinkKind;
+use super::bare_column_index;
+use super::run_streaming_pipeline;
+use crate::ProfileOperatorKind;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
@@ -43,7 +44,6 @@ use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
-use crate::ProfileOperatorKind;
 
 #[derive(Clone, Copy)]
 pub(super) struct Spec {
@@ -449,11 +449,7 @@ pub(super) fn rank_complete_groups(
 const NULL: i128 = i128::MIN;
 
 fn orient(n: i128, minimum: bool) -> i128 {
-    if minimum && n != NULL {
-        !n
-    } else {
-        n
-    }
+    if minimum && n != NULL { !n } else { n }
 }
 
 fn decode(n: i128, ty: &DataType) -> exn::Result<ScalarValue, ExecError> {

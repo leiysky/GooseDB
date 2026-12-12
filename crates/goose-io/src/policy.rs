@@ -20,10 +20,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use reqwest::Url;
 use reqwest::dns::Name;
 use reqwest::dns::Resolve;
 use reqwest::dns::Resolving;
-use reqwest::Url;
 
 use crate::IoError;
 
@@ -371,9 +371,11 @@ mod tests {
         }
         assert!(policy.check_write_path(target.to_str().unwrap()).is_ok());
         let child_via_allowed_alias = inside_link.join("new.csv");
-        assert!(policy
-            .check_write_path(child_via_allowed_alias.to_str().unwrap())
-            .is_ok());
+        assert!(
+            policy
+                .check_write_path(child_via_allowed_alias.to_str().unwrap())
+                .is_ok()
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -424,9 +426,11 @@ mod tests {
             assert!(confined.validate_http_url(url).is_err(), "{url}");
         }
         assert!(confined.validate_http_url("https://example.com").is_ok());
-        assert!(confined
-            .validate_http_url("http://[2001:4860:4860::8888]")
-            .is_ok());
+        assert!(
+            confined
+                .validate_http_url("http://[2001:4860:4860::8888]")
+                .is_ok()
+        );
     }
 
     #[cfg(unix)]
@@ -451,12 +455,16 @@ mod tests {
             assert!(policy.check_read_path(location).is_err(), "{location}");
             assert!(policy.check_write_path(location).is_err(), "{location}");
         }
-        assert!(policy
-            .check_write_path(allowed.join("new.csv").to_str().unwrap())
-            .is_ok());
-        assert!(policy
-            .check_read_path(other.join("*.csv").to_str().unwrap())
-            .is_err());
+        assert!(
+            policy
+                .check_write_path(allowed.join("new.csv").to_str().unwrap())
+                .is_ok()
+        );
+        assert!(
+            policy
+                .check_read_path(other.join("*.csv").to_str().unwrap())
+                .is_err()
+        );
         std::fs::remove_dir_all(temp).unwrap();
     }
 }

@@ -14,13 +14,13 @@
 
 use std::sync::Arc;
 
+use goose_ir::ScalarValue;
 use goose_ir::hash::hash_bytes;
 use goose_ir::hash::hash_bytes_with_seed;
 use goose_ir::hash::hash_u64;
 use goose_ir::hash::hash_value;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
-use goose_ir::ScalarValue;
 
 use crate::vector::FlatVector;
 use crate::vector::StringView;
@@ -85,11 +85,7 @@ pub fn hash_key_row(columns: &[Arc<Vector>], row: usize) -> u64 {
 
 #[inline]
 fn integer_word<const PAIR: bool>(bits: u64) -> u64 {
-    if PAIR {
-        bits
-    } else {
-        hash_u64(bits)
-    }
+    if PAIR { bits } else { hash_u64(bits) }
 }
 
 #[inline]

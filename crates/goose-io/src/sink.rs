@@ -32,9 +32,9 @@ use std::io::Seek;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use goose_ir::ErrorCode;
 use goose_ir::Schema;
@@ -49,6 +49,7 @@ use goose_vector::SinkMemoryReservations;
 use hive::format_hive_relative_path;
 use hive::scalar_to_partition_string;
 use hive::staged_files_to_iceberg;
+use lock::STAGING_DIR_PREFIX;
 pub use lock::cleanup_staging_dir;
 use lock::delete_remote_objects;
 use lock::dir_is_empty;
@@ -63,13 +64,12 @@ pub(crate) use lock::validate_relative_file;
 pub use lock::validate_sink_run_id;
 pub(crate) use lock::validate_staging_dir;
 pub(crate) use lock::validate_staging_dir_location;
-use lock::STAGING_DIR_PREFIX;
 pub use parquet::discover_parquet_files;
 use serde::Deserialize;
 use serde::Serialize;
+use text::TextPartWriter;
 use text::empty_text_encode_report;
 use text::text_sink_matches_extension;
-use text::TextPartWriter;
 
 use crate::adaptive_encoder::AdaptiveEncoderConfig;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
@@ -80,22 +80,22 @@ use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::goose_db::GooseFragment;
 use crate::goose_db::GooseWriteOptions;
-use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::WRITE_FORMAT_DEFAULT;
-use crate::iceberg::writer::iceberg_schema_for_write;
-use crate::iceberg::writer::resolve_iceberg_write_field_ids_location;
-use crate::iceberg::writer::resolve_iceberg_write_layout_location;
+use crate::iceberg::metadata::find_latest_metadata_location_in_store;
+use crate::iceberg::writer::DEFAULT_ICEBERG_FORMAT_VERSION;
 use crate::iceberg::writer::IcebergCommitMode;
 use crate::iceberg::writer::IcebergTableWriter;
 use crate::iceberg::writer::ParquetFooterStats;
-use crate::iceberg::writer::DEFAULT_ICEBERG_FORMAT_VERSION;
+use crate::iceberg::writer::iceberg_schema_for_write;
+use crate::iceberg::writer::resolve_iceberg_write_field_ids_location;
+use crate::iceberg::writer::resolve_iceberg_write_layout_location;
+use crate::opendal_store::OpenDalObjectStore;
+use crate::opendal_store::RemoteCommitArtifacts;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
 use crate::opendal_store::redact_uri;
-use crate::opendal_store::OpenDalObjectStore;
-use crate::opendal_store::RemoteCommitArtifacts;
 
 const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -2031,10 +2031,10 @@ impl Drop for SinkCommitCleanup<'_> {
             if !self.remote {
                 cleanup_staging_dir(dir);
             }
-            if let Some(config) = self.remote_abort {
-                if let Some(run_id) = staging_run_id(dir) {
-                    cleanup_aborted_remote_sink(config, run_id);
-                }
+            if let Some(config) = self.remote_abort
+                && let Some(run_id) = staging_run_id(dir)
+            {
+                cleanup_aborted_remote_sink(config, run_id);
             }
         }
     }
@@ -2617,16 +2617,16 @@ mod goose_memory_tests {
 
 #[cfg(test)]
 mod iceberg_layout_tests {
+    use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
-    use std::sync::Barrier;
 
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::Schema;
 
-    use super::shared_iceberg_write_layout;
     use super::IcebergLayoutKey;
+    use super::shared_iceberg_write_layout;
     use crate::error::IoError;
     use crate::iceberg::metadata::IcebergDataFormat;
     use crate::new_run_id;

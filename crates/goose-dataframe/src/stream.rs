@@ -13,17 +13,17 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use goose_exec::metrics::CardinalitySummary;
 use goose_exec::ExecutionProfile;
 use goose_exec::PhysicalPlan;
 use goose_exec::PhysicalPlanner;
+use goose_exec::metrics::CardinalitySummary;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_optimizer::OptimizationResult;
@@ -108,9 +108,11 @@ impl RecordBatchStream {
         schema: Schema,
         cancelled: Arc<AtomicBool>,
         deadline: goose_vector::QueryDeadline,
-        run: impl FnOnce(goose_exec::engine::RootOutput) -> exn::Result<ExecutionProfile, DataFrameError>
-            + Send
-            + 'static,
+        run: impl FnOnce(
+            goose_exec::engine::RootOutput,
+        ) -> exn::Result<ExecutionProfile, DataFrameError>
+        + Send
+        + 'static,
     ) -> exn::Result<Self, DataFrameError> {
         // Each root producer holds its charged batch until the reader takes it.
         let (sender, batches) = mpsc::channel();
@@ -133,7 +135,7 @@ impl RecordBatchStream {
                         return Err(goose_exec::ExecError::cancelled(
                             "Result stream closed or cancelled",
                         )
-                        .into())
+                        .into());
                     }
                 }
             }

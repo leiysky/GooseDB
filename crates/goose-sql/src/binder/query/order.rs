@@ -15,9 +15,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::col_with_id;
-use goose_ir::next_column_id;
-use goose_ir::transform_expr_up_infallible;
 use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -25,12 +22,15 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::Transformed;
+use goose_ir::col_with_id;
+use goose_ir::next_column_id;
+use goose_ir::transform_expr_up_infallible;
 
 use super::transform::reject_unnest;
+use crate::binder::SqlBinder;
 use crate::binder::expr::SelectAliases;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::ScopeCol;
-use crate::binder::SqlBinder;
 use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::Expr as SqlExpr;
@@ -109,18 +109,15 @@ impl SqlBinder<'_> {
 
             // 2. Unambiguous bare SELECT output alias/column name takes precedence over pre-alias
             //    input expressions (e.g. `SELECT a AS x, -a AS a ORDER BY a`).
-            if matches!(&oe.expr.kind, ExprKind::Identifier(_)) {
-                if let Some(bound) =
+            if matches!(&oe.expr.kind, ExprKind::Identifier(_))
+                && let Some(bound) =
                     self.bind_order_output(&oe.expr, (&prospective_out_scope, from_scope))?
-                {
-                    if !bound.contains_aggregate()
-                        && !bound.contains_window()
-                        && !bound.contains_grouping()
-                    {
-                        keys.push((PlannedOrderKey::OutExpr(bound), asc, nulls_first));
-                        continue;
-                    }
-                }
+                && !bound.contains_aggregate()
+                && !bound.contains_window()
+                && !bound.contains_grouping()
+            {
+                keys.push((PlannedOrderKey::OutExpr(bound), asc, nulls_first));
+                continue;
             }
 
             // 3. Exact AST match to a visible SELECT item
@@ -142,15 +139,13 @@ impl SqlBinder<'_> {
             // 4. General expression over visible SELECT outputs (including aliases)
             if let Some(bound) =
                 self.bind_order_output(&oe.expr, (&prospective_out_scope, from_scope))?
+                && !bound.contains_aggregate()
+                && !bound.contains_window()
+                && !bound.contains_grouping()
+                && !bound.contains_unnest()
             {
-                if !bound.contains_aggregate()
-                    && !bound.contains_window()
-                    && !bound.contains_grouping()
-                    && !bound.contains_unnest()
-                {
-                    keys.push((PlannedOrderKey::OutExpr(bound), asc, nulls_first));
-                    continue;
-                }
+                keys.push((PlannedOrderKey::OutExpr(bound), asc, nulls_first));
+                continue;
             }
 
             // 5. Hidden ORDER BY key (only allowed without SELECT DISTINCT)
@@ -196,16 +191,16 @@ impl SqlBinder<'_> {
                 }
                 PlannedOrderKey::OutExpr(expr) => {
                     transform_expr_up_infallible(expr, &mut |e| {
-                        if let Expr::Column { id, .. } = &e {
-                            if let Some(&slot) = order.prospective_slot_by_id.get(id) {
-                                let c = &out_scope.cols[slot];
-                                return Transformed::yes(col_with_id(
-                                    c.id,
-                                    None,
-                                    &c.ir_name,
-                                    c.data_type.clone(),
-                                ));
-                            }
+                        if let Expr::Column { id, .. } = &e
+                            && let Some(&slot) = order.prospective_slot_by_id.get(id)
+                        {
+                            let c = &out_scope.cols[slot];
+                            return Transformed::yes(col_with_id(
+                                c.id,
+                                None,
+                                &c.ir_name,
+                                c.data_type.clone(),
+                            ));
                         }
                         Transformed::no(e)
                     })

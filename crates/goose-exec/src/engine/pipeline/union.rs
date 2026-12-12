@@ -39,9 +39,9 @@ use parking_lot::Mutex;
 use super::ExecutionContext;
 use crate::error::ExecError;
 use crate::metrics::ExecutionProfileNode;
-use crate::planner::cardinality;
 use crate::planner::BuildSide;
 use crate::planner::PhysicalPlan;
+use crate::planner::cardinality;
 use crate::pool::MorselThreadPool;
 
 /// Maximum incremental working-memory overhead permitted for concurrently executing
@@ -266,8 +266,9 @@ pub(super) fn run_parallel_union_branches(
     ctx: &ExecutionContext<'_>,
     done: &(dyn Fn() -> bool + Sync),
     flush: &(dyn Fn() -> exn::Result<(), ExecError> + Sync),
-    run_branch: &(dyn Fn(usize, &AtomicBool) -> exn::Result<ExecutionProfileNode, ExecError>
-          + Sync),
+    run_branch: &(
+         dyn Fn(usize, &AtomicBool) -> exn::Result<ExecutionProfileNode, ExecError> + Sync
+     ),
 ) -> exn::Result<Vec<ExecutionProfileNode>, ExecError> {
     let num_inputs = schedule.ordered.len();
     let outcomes: Vec<Mutex<Option<exn::Result<ExecutionProfileNode, ExecError>>>> =
@@ -525,6 +526,53 @@ fn estimate_branch(
     }
 }
 
+pub(in crate::engine) fn execute_filtered_union(
+    inputs: &[PhysicalPlan],
+    schema: &Schema,
+    filters: &[goose_vector::RuntimeFilter],
+    ctx: &ExecutionContext<'_>,
+    sink: &mut Option<goose_vector::SinkCommitInfo>,
+) -> exn::Result<(crate::spill_buffer::BatchStream, ExecutionProfileNode), ExecError> {
+    let metrics = crate::metrics::OperatorMetrics::new_arc();
+    let start = fastant::Instant::now();
+    let mut streams = Vec::with_capacity(inputs.len());
+    let mut children = vec![];
+    let out_schema = std::sync::Arc::new(schema.clone());
+    for input in inputs {
+        let routed = crate::planner::filter_lineage::union_filters(input, schema, filters);
+        let (out, profile) = if routed.is_empty() {
+            crate::engine::execute_node_stream(input, ctx, sink)?
+        } else {
+            let run = super::run_pipeline_with_filters(
+                input,
+                super::PipelineSinkKind::Collect,
+                ctx,
+                routed,
+            )?;
+            let crate::engine::steps::GlobalSinkResult::Batches(out) = run.sink_result else {
+                unreachable!()
+            };
+            (out, run.profile)
+        };
+        streams.push(out.with_schema(std::sync::Arc::clone(&out_schema)));
+        children.push(profile);
+    }
+    let batches = crate::spill_buffer::BatchStream::concat(streams);
+    metrics.add_rows_out(batches.num_rows() as u64);
+    metrics.add_batches_out(batches.num_batches() as u64);
+    metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
+    Ok((
+        batches,
+        ExecutionProfileNode {
+            kind: crate::ProfileOperatorKind::Union,
+            rf_meta: Default::default(),
+            operator: "UnionExec".into(),
+            metrics: metrics.snapshot(),
+            children,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -588,12 +636,14 @@ mod tests {
         assert_eq!(s.ordered[0].idx, 2);
 
         // Multiple heavy branches (> 64 MiB each): sequential (None).
-        assert!(schedule_from_estimates(
-            vec![branch(0, Some(200 * MIB)), branch(1, Some(300 * MIB))],
-            8,
-            64 * MIB,
-        )
-        .is_none());
+        assert!(
+            schedule_from_estimates(
+                vec![branch(0, Some(200 * MIB)), branch(1, Some(300 * MIB))],
+                8,
+                64 * MIB,
+            )
+            .is_none()
+        );
 
         // Multiple unknown-memory branches: sequential (None).
         assert!(
@@ -761,5 +811,129 @@ mod tests {
             })
             .expect_err("branch failure must surface");
         assert!(err.to_string().contains("synthetic branch failure"));
+    }
+
+    #[test]
+    fn union_passes_filters_through_nested_membership_joins() {
+        use std::sync::Arc;
+
+        use goose_ir::Field;
+        use goose_ir::ScalarValue;
+        use goose_ir::TableScanSpec;
+        use goose_ir::col;
+        use goose_vector::MemoryTableSource;
+        use goose_vector::RowVector;
+        use goose_vector::RuntimeFilter;
+        use goose_vector::TableSource;
+        use goose_vector::Vector;
+
+        let schema = Schema::new(vec![
+            Field::new("text", DataType::Utf8, true),
+            Field::new("ts", DataType::TimestampMicros, true),
+        ]);
+        let mut catalog = HashMap::<String, Arc<dyn TableSource>>::new();
+        let mut scan = |name: &str, n: usize| {
+            let flat = |ty: &DataType, make: &dyn Fn(usize) -> ScalarValue| {
+                Arc::new(Vector::from_scalars(ty, &(0..n).map(make).collect::<Vec<_>>()).unwrap())
+            };
+            let strings = flat(&DataType::Utf8, &|i| {
+                ScalarValue::Utf8(if i % 2 == 0 { "first" } else { "second" }.into())
+            });
+            let times = flat(&DataType::TimestampMicros, &|i| {
+                if i % 3 == 2 {
+                    ScalarValue::Null(DataType::TimestampMicros)
+                } else {
+                    ScalarValue::TimestampMicros((i % 2) as i64)
+                }
+            });
+            let batch = RowVector::new(Arc::new(schema.clone()), vec![strings, times]).unwrap();
+            catalog.insert(
+                name.into(),
+                Arc::new(MemoryTableSource::new(name, schema.clone(), vec![batch])),
+            );
+            PhysicalPlan::Scan {
+                spec: TableScanSpec::new(name, schema.clone()),
+            }
+        };
+        let small = scan("small", 3);
+        let big = scan("big", 5000);
+        let join = |ty| PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(small.clone()),
+            right: Box::new(big.clone()),
+            join_type: ty,
+            on: vec![(col("text"), col("text")), (col("ts"), col("ts"))],
+            filter: None,
+            null_equals_null: Vec::new(),
+            output_projection: Some((vec![1, 0], vec![])),
+            schema: Schema::new(vec![schema.fields[1].clone(), schema.fields[0].clone()]),
+        };
+        let config = ExecutionConfig::default();
+        let ctx = ExecutionContext::local(&config, &catalog);
+        for (ty, n) in [
+            (JoinType::LeftSemi, 2),
+            (JoinType::LeftAnti, 1),
+            (JoinType::Left, 3335),
+        ] {
+            let mut plan = join(ty);
+            crate::planner::build_side::prepare(&mut plan, &catalog);
+            let PhysicalPlan::HashJoin {
+                build_side:
+                    crate::planner::BuildSide::Left(crate::planner::LeftBuild::Membership {
+                        keys, ..
+                    }),
+                ..
+            } = &plan
+            else {
+                panic!("missing preserved-side filters")
+            };
+            assert_eq!(keys.as_slice(), [(0, "text".into()), (1, "ts".into())]);
+            use crate::distributed::protocol::BufReader;
+            use crate::distributed::protocol::BufWriter;
+            use crate::distributed::protocol::decode_physical_plan;
+            use crate::distributed::protocol::encode_physical_plan;
+            let mut wire = BufWriter::new();
+            encode_physical_plan(&mut wire, &plan);
+            let mut restored = decode_physical_plan(&mut BufReader::new(&wire.buf)).unwrap();
+            let mut reencoded = BufWriter::new();
+            encode_physical_plan(&mut reencoded, &restored);
+            assert_eq!(wire.buf, reencoded.buf);
+            assert!(!restored.display_tree().contains("build=left"));
+            crate::planner::build_side::prepare(&mut restored, &catalog);
+            assert_eq!(plan.display_tree(), restored.display_tree());
+            let (out, prof) = crate::engine::execute_node(&restored, &ctx, &mut None).unwrap();
+            assert_eq!(out.iter().map(RowVector::active_rows).sum::<usize>(), n);
+            let profile = format!("{prof:?}");
+            assert!(
+                profile.contains("build scan filtered=true")
+                    && profile.contains("RuntimeFilterExec ([text, ts])"),
+                "{profile}"
+            );
+        }
+        let children = vec![join(JoinType::LeftSemi), join(JoinType::LeftAnti)];
+        let public = Schema::new(vec![
+            Field::new("time_alias", DataType::TimestampMicros, true),
+            Field::new("key_alias", DataType::Utf8, true),
+        ]);
+        let keep = Vector::new_constant(ScalarValue::TimestampMicros(1), 1).to_flat();
+        let rf = RuntimeFilter::from_key_vectors("time_alias", &DataType::TimestampMicros, &[keep])
+            .unwrap();
+        let (out, prof) =
+            execute_filtered_union(&children, &public, &[rf], &ctx, &mut None).unwrap();
+        let rows = out
+            .into_batches()
+            .unwrap()
+            .into_iter()
+            .map(|b| b.compact())
+            .flat_map(|b| (0..b.num_rows).map(|r| b.get_row(r)).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [vec![
+                ScalarValue::TimestampMicros(1),
+                ScalarValue::Utf8("second".into())
+            ]]
+        );
+        assert!(format!("{prof:?}").contains("RuntimeFilterExec ([ts])"));
     }
 }

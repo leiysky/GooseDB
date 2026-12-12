@@ -14,11 +14,6 @@
 
 use std::collections::HashSet;
 
-use goose_ir::col_ref;
-use goose_ir::col_with_id;
-use goose_ir::next_column_id;
-use goose_ir::transform_expr_up_infallible;
-use goose_ir::try_transform_expr_up;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -29,15 +24,20 @@ use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
+use goose_ir::col_ref;
+use goose_ir::col_with_id;
+use goose_ir::next_column_id;
+use goose_ir::transform_expr_up_infallible;
+use goose_ir::try_transform_expr_up;
 
-use crate::binder::expr::alias_if_renamed;
+use crate::binder::SqlBinder;
 use crate::binder::expr::SelectAliases;
+use crate::binder::expr::alias_if_renamed;
 use crate::binder::grouping::Grouping;
-use crate::binder::scope::ident_parts;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::IdentRef;
 use crate::binder::scope::ScopeCol;
-use crate::binder::SqlBinder;
+use crate::binder::scope::ident_parts;
 use crate::error::SqlError;
 use crate::syntax::ast;
 

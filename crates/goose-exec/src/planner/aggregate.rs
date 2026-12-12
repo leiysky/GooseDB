@@ -83,19 +83,20 @@ impl PhysicalPlanner<'_> {
         let inp = self.plan_with_preference(input, num_workers, sizes, &child_pref)?;
         goose_ir::plan::validate_default_groups(default_groups, group_exprs, &inp.schema(), schema)
             .map_err(ExecError::from)?;
-        if default_groups.is_empty() && !group_exprs.is_empty() {
-            if let Some(key) = distinct_count_key(aggr_exprs) {
-                // The compact grouped set needs a single table locally. Pair
-                // materialization pays for itself when it reduces network rows
-                // or the estimated working set requires spillable deduplication.
-                if num_workers > 1
-                    || self
-                        .config
-                        .memory_limit_bytes
-                        .is_some_and(|limit| sizes.size(input).est_bytes >= (limit / 2) as u64)
-                {
-                    return plan_pair_count(inp, group_exprs, key, schema, num_workers, &positions);
-                }
+        if default_groups.is_empty()
+            && !group_exprs.is_empty()
+            && let Some(key) = distinct_count_key(aggr_exprs)
+        {
+            // The compact grouped set needs a single table locally. Pair
+            // materialization pays for itself when it reduces network rows
+            // or the estimated working set requires spillable deduplication.
+            if num_workers > 1
+                || self
+                    .config
+                    .memory_limit_bytes
+                    .is_some_and(|limit| sizes.size(input).est_bytes >= (limit / 2) as u64)
+            {
+                return plan_pair_count(inp, group_exprs, key, schema, num_workers, &positions);
             }
         }
         let already_partitioned = num_workers > 1
@@ -111,19 +112,17 @@ impl PhysicalPlanner<'_> {
             && default_groups.is_empty()
             && !already_partitioned
             && !matches!(input, LogicalPlan::Expand { .. })
-        {
-            if let Some(spec) =
+            && let Some(spec) =
                 analyze_distributed_distinct(group_exprs, aggr_exprs, &inp.schema(), schema)?
-            {
-                return plan_distributed_distinct(
-                    inp,
-                    group_exprs,
-                    spec,
-                    schema,
-                    num_workers,
-                    &positions,
-                );
-            }
+        {
+            return plan_distributed_distinct(
+                inp,
+                group_exprs,
+                spec,
+                schema,
+                num_workers,
+                &positions,
+            );
         }
         let requires_single_phase = aggr_exprs.iter().any(|aggregate| {
             let expression = match aggregate {

@@ -27,8 +27,8 @@ use goose_vector::Vector;
 use roaring::RoaringTreemap;
 
 use super::deletes::BoundEqualityDelete;
-use super::evolution::promote_vector;
 use super::evolution::FileColumnSource;
+use super::evolution::promote_vector;
 use crate::error::IoError;
 use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_reader::collect_table_early_predicates;
@@ -275,10 +275,10 @@ pub(super) fn stream_adapted_iceberg_morsel(
     for offset in (0..morsel.num_rows).step_by(rows) {
         window.start_row_in_rg = morsel.start_row_in_rg + offset;
         window.num_rows = rows.min(morsel.num_rows - offset);
-        if let Some(batch) = adapt_window(&window)? {
-            if !crate::table_source::emit_window(batch, batch_size.max(1), emit)? {
-                break;
-            }
+        if let Some(batch) = adapt_window(&window)?
+            && !crate::table_source::emit_window(batch, batch_size.max(1), emit)?
+        {
+            break;
         }
     }
     Ok(())

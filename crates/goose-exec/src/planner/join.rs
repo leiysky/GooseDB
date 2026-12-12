@@ -240,29 +240,27 @@ impl PhysicalPlanner<'_> {
                     rbytes,
                 )
             });
-            if let Some(align) = alignment.as_mut() {
-                if align.left.is_some()
-                    && align.right.is_some()
-                    && !preferred.is_empty()
-                    && hash_keys.len() > 1
-                    && join_type != JoinType::Full
-                {
-                    if let Some((lk, rk)) = preferred_join_subset(
-                        preferred,
-                        hash_keys,
-                        join_type,
-                        &l_schema,
-                        &r_schema,
-                        schema,
-                        left,
-                        right,
-                        sizes,
-                        num_workers,
-                    ) {
-                        align.left = Some(lk);
-                        align.right = Some(rk);
-                    }
-                }
+            if let Some(align) = alignment.as_mut()
+                && align.left.is_some()
+                && align.right.is_some()
+                && !preferred.is_empty()
+                && hash_keys.len() > 1
+                && join_type != JoinType::Full
+                && let Some((lk, rk)) = preferred_join_subset(
+                    preferred,
+                    hash_keys,
+                    join_type,
+                    &l_schema,
+                    &r_schema,
+                    schema,
+                    left,
+                    right,
+                    sizes,
+                    num_workers,
+                )
+            {
+                align.left = Some(lk);
+                align.right = Some(rk);
             }
             let hash_bytes = alignment.as_ref().map(|a| a.shuffle_bytes(lbytes, rbytes));
             let repart_cost = hash_bytes.map(|h| {
@@ -337,8 +335,7 @@ impl PhysicalPlanner<'_> {
                 && (join_type == JoinType::Right
                     || join_type == JoinType::Inner
                         && l_est.broadcast_bytes < r_est.broadcast_bytes)
-            {
-                if let Some(flipped) = flip_join(
+                && let Some(flipped) = flip_join(
                     &p_left,
                     &p_right,
                     join_type,
@@ -348,9 +345,9 @@ impl PhysicalPlanner<'_> {
                     schema,
                     None,
                     Some(num_workers),
-                ) {
-                    return Ok(flipped);
-                }
+                )
+            {
+                return Ok(flipped);
             }
             let can_broadcast = strategy == Some(size::Strategy::BroadcastRight);
             if !can_hash && matches!(join_type, JoinType::Right | JoinType::Full) {
@@ -370,8 +367,8 @@ impl PhysicalPlanner<'_> {
                 }
                 // Hash alignment gives each build row one owner that sees every probe
                 // row with its key, as a right semi join requires.
-                if should_flip_semi_join(join_type, &filter, l_est, r_est) {
-                    if let Some(flipped) = flip_join(
+                if should_flip_semi_join(join_type, &filter, l_est, r_est)
+                    && let Some(flipped) = flip_join(
                         &p_left,
                         &p_right,
                         join_type,
@@ -381,9 +378,9 @@ impl PhysicalPlanner<'_> {
                         schema,
                         None,
                         Some(num_workers),
-                    ) {
-                        return Ok(flipped);
-                    }
+                    )
+                {
+                    return Ok(flipped);
                 }
             }
         } else if !on.is_empty()
@@ -407,11 +404,16 @@ impl PhysicalPlanner<'_> {
                     .is_some_and(|(left, right)| left * 2.0 < right);
             let compact_groups =
                 join_type == JoinType::Inner && filter.is_none() && filtered_group_keys(left, &on);
-            if smaller_scan_build
-                || should_flip_local_join(join_type, filter.is_none(), compact_groups, l_est, r_est)
-                || should_flip_semi_join(join_type, &filter, l_est, r_est)
-            {
-                if let Some(flipped) = flip_join(
+            if (smaller_scan_build
+                || should_flip_local_join(
+                    join_type,
+                    filter.is_none(),
+                    compact_groups,
+                    l_est,
+                    r_est,
+                )
+                || should_flip_semi_join(join_type, &filter, l_est, r_est))
+                && let Some(flipped) = flip_join(
                     &p_left,
                     &p_right,
                     join_type,
@@ -421,9 +423,9 @@ impl PhysicalPlanner<'_> {
                     schema,
                     None,
                     Some(num_workers),
-                ) {
-                    return Ok(flipped);
-                }
+                )
+            {
+                return Ok(flipped);
             }
         }
 
@@ -970,10 +972,10 @@ fn preferred_join_subset(
         } else {
             None
         };
-        if let Some(i) = matched {
-            if !sub_idx.contains(&i) {
-                sub_idx.push(i);
-            }
+        if let Some(i) = matched
+            && !sub_idx.contains(&i)
+        {
+            sub_idx.push(i);
         }
     }
     if sub_idx.is_empty() || sub_idx.len() >= exchange_keys.len() {

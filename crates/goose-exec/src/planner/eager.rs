@@ -14,9 +14,9 @@
 
 //! Place the existing typed partial/final aggregate stages around expansion or a dimension join.
 //! Final reads states by position, so each rewrite explicitly lays out keys followed by states.
-use goose_ir::transform_expr_up;
 use goose_ir::AggFunc;
 use goose_ir::Transformed;
+use goose_ir::transform_expr_up;
 
 use super::cardinality::bare;
 use super::cardinality::fact_rows as rows;
@@ -210,7 +210,7 @@ fn unfiltered_dimension(p: &PhysicalPlan) -> bool {
         PhysicalPlan::Project { input, .. } | PhysicalPlan::Exchange { input, .. } => {
             unfiltered_dimension(input)
         }
-        _ => !crate::engine::plan_has_filter_or_reduction(p),
+        _ => !super::cardinality::plan_has_filter_or_reduction(p),
     }
 }
 
@@ -240,12 +240,14 @@ fn conditional_parts<'a>(
     if !matches!(func, AggFunc::Sum | AggFunc::Count) {
         return None;
     }
-    let [Expr::Case {
-        operand: None,
-        when_then,
-        else_expr,
-        data_type: case_type,
-    }] = inputs
+    let [
+        Expr::Case {
+            operand: None,
+            when_then,
+            else_expr,
+            data_type: case_type,
+        },
+    ] = inputs
     else {
         return None;
     };
@@ -459,15 +461,13 @@ fn join(
     let mut cond_count = 0usize;
     let mut needs_exact_bound = false;
     let mut push_partial = |agg: Expr, dedup: bool| -> exn::Result<usize, ExecError> {
-        if dedup {
-            if let Some(key) = shared_key(&agg) {
-                if let Some(i) = partials
-                    .iter()
-                    .position(|p| shared_key(p).as_ref() == Some(&key))
-                {
-                    return Ok(i);
-                }
-            }
+        if dedup
+            && let Some(key) = shared_key(&agg)
+            && let Some(i) = partials
+                .iter()
+                .position(|p| shared_key(p).as_ref() == Some(&key))
+        {
+            return Ok(i);
         }
         partial_specs.push(AggSpec::from_expr(&agg, &fs)?);
         partials.push(agg);
@@ -914,9 +914,9 @@ pub(super) fn plan_distinct(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::lit;
     use goose_ir::BinaryOp;
     use goose_ir::ScalarFunc;
+    use goose_ir::lit;
 
     use super::*;
     #[test]
@@ -952,17 +952,19 @@ mod tests {
                 null_equals_null: vec![],
                 output_projection: None,
             };
-            assert!(plan(
-                &input,
-                &[col("label")],
-                &[goose_ir::count_distinct(amount.clone())],
-                &schema,
-                4,
-                &HashMap::new(),
-                None,
-            )
-            .unwrap()
-            .is_none());
+            assert!(
+                plan(
+                    &input,
+                    &[col("label")],
+                    &[goose_ir::count_distinct(amount.clone())],
+                    &schema,
+                    4,
+                    &HashMap::new(),
+                    None,
+                )
+                .unwrap()
+                .is_none()
+            );
             if route == Partitioning::Hash(vec![col("fk")], 4) {
                 for retained in [col("pk"), col("fk")] {
                     let rewritten = join(
@@ -1063,11 +1065,13 @@ mod tests {
             .unwrap()
         };
         assert!(candidate(source.clone()).is_some());
-        assert!(candidate(PhysicalPlan::Distinct {
-            input: Box::new(source),
-            partial: true
-        })
-        .is_none());
+        assert!(
+            candidate(PhysicalPlan::Distinct {
+                input: Box::new(source),
+                partial: true
+            })
+            .is_none()
+        );
     }
 
     #[test]

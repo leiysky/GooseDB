@@ -170,20 +170,20 @@ fn single_pred_prunes_page(entry: &PageEntry, data_type: &DataType, pred: &Early
                 },
                 Some(prefix),
             ) = (&entry.min_max, literal_like_prefix(pattern))
+                && !prefix.is_empty()
+                && *truncated_flags == 0
             {
-                if !prefix.is_empty() && *truncated_flags == 0 {
-                    if hi.as_slice() < prefix {
-                        return true;
+                if hi.as_slice() < prefix {
+                    return true;
+                }
+                // Upper bound: increment prefix lexically.
+                let mut upper = prefix.to_vec();
+                while let Some(&last) = upper.last() {
+                    if last < 0xFF {
+                        *upper.last_mut().unwrap() = last + 1;
+                        return lo.as_slice() >= upper.as_slice();
                     }
-                    // Upper bound: increment prefix lexically.
-                    let mut upper = prefix.to_vec();
-                    while let Some(&last) = upper.last() {
-                        if last < 0xFF {
-                            *upper.last_mut().unwrap() = last + 1;
-                            return lo.as_slice() >= upper.as_slice();
-                        }
-                        upper.pop();
-                    }
+                    upper.pop();
                 }
             }
             false
@@ -208,10 +208,9 @@ fn runtime_filter_prunes_page(entry: &PageEntry, data_type: &DataType, rf: &Runt
     }
     if let (PageMinMax::I64(lo, hi), Some(keys)) =
         (&entry.min_max, rf.sorted_integer_keys(data_type))
+        && sparse_keys_exclude(keys, *lo, *hi)
     {
-        if sparse_keys_exclude(keys, *lo, *hi) {
-            return true;
-        }
+        return true;
     }
     let rf_type_matches = |expected_dec: bool| -> bool {
         if expected_dec {

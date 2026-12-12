@@ -25,8 +25,8 @@ use goose_ir::ErrorFrame;
 use goose_ir::ErrorReport;
 use goose_ir::IrError;
 use goose_sql::SqlError;
-use goose_vector::report_from_exn_frame;
 use goose_vector::VectorError;
+use goose_vector::report_from_exn_frame;
 
 /// Structured execution origin metadata serialized in HTTP / job `error_detail`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

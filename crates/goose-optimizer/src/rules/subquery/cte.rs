@@ -15,19 +15,19 @@
 //! Attach correlated WITH definitions to their binding domain before lifting them.
 use std::collections::HashMap;
 
-use goose_ir::transform_expr_up;
-use goose_ir::transform_plan_exprs;
-use goose_ir::transform_plan_up;
 use goose_ir::Expr;
 use goose_ir::IrError;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::transform_expr_up;
+use goose_ir::transform_plan_exprs;
+use goose_ir::transform_plan_up;
 
+use super::Rewrite;
 use super::dependent::DependentJoin;
 use super::has_parent_reference;
 use super::restore;
-use super::Rewrite;
 use crate::rules::bindings::wrap_filter;
 
 #[derive(Clone)]
@@ -96,24 +96,24 @@ fn bind_consumers(
         .data;
     }
     let node = plan;
-    if let LogicalPlan::CteRef { id, schema } = &node {
-        if let Some(cte) = bound.get(id) {
-            let source = LogicalPlan::CteRef {
-                id: *id,
-                schema: cte.schema.clone(),
-            };
-            let mut predicates = Vec::new();
-            for predicate in &cte.predicates {
-                let adjusted = transform_expr_up(predicate.clone(), &mut |mut e| {
-                    if let Expr::OuterColumn { depth: d, .. } = &mut e {
-                        *d = depth;
-                    }
-                    Ok(Transformed::yes(e))
-                })?;
-                predicates.push(adjusted.data);
-            }
-            return Ok(restore(wrap_filter(source, predicates), schema.clone()));
+    if let LogicalPlan::CteRef { id, schema } = &node
+        && let Some(cte) = bound.get(id)
+    {
+        let source = LogicalPlan::CteRef {
+            id: *id,
+            schema: cte.schema.clone(),
+        };
+        let mut predicates = Vec::new();
+        for predicate in &cte.predicates {
+            let adjusted = transform_expr_up(predicate.clone(), &mut |mut e| {
+                if let Expr::OuterColumn { depth: d, .. } = &mut e {
+                    *d = depth;
+                }
+                Ok(Transformed::yes(e))
+            })?;
+            predicates.push(adjusted.data);
         }
+        return Ok(restore(wrap_filter(source, predicates), schema.clone()));
     }
     Ok(transform_plan_exprs(node, &mut |expr| {
         transform_expr_up(expr, &mut |mut e| match &mut e {

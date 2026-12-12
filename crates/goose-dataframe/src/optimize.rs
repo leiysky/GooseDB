@@ -18,22 +18,22 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::UNIX_EPOCH;
 
+use goose_exec::DistributedError;
 use goose_exec::distributed::cluster::next_distributed_job_id;
 use goose_exec::distributed::protocol::WireMessage;
 use goose_exec::distributed::transport::send_rpc;
 use goose_exec::distributed::transport::spawn_rpc;
 use goose_exec::pool::MorselThreadPool;
-use goose_exec::DistributedError;
+use goose_io::IcebergTableSource;
 use goose_io::credentials::StorageCredentials;
-use goose_io::iceberg::compact::CompactionRun;
-use goose_io::iceberg::decode_compaction_outcome_json;
-use goose_io::iceberg::encode_compaction_task_json;
 use goose_io::iceberg::CompactionGroupOutcome;
 use goose_io::iceberg::CompactionGroupTask;
 use goose_io::iceberg::DataCompactionConfig;
 use goose_io::iceberg::DataCompactionPlan;
 use goose_io::iceberg::DataCompactionReport;
-use goose_io::IcebergTableSource;
+use goose_io::iceberg::compact::CompactionRun;
+use goose_io::iceberg::decode_compaction_outcome_json;
+use goose_io::iceberg::encode_compaction_task_json;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
@@ -42,9 +42,9 @@ use goose_sql::ContextTarget;
 use goose_sql::OptimizeKind;
 use parking_lot::Mutex;
 
-use super::runtime::context_rows;
 use super::SessionContext;
 use super::SqlOutput;
+use super::runtime::context_rows;
 use crate::DataFrameError;
 
 #[derive(Clone, Debug)]
@@ -734,10 +734,10 @@ fn execute_data_compaction_with_cancel(
             .map_err(io)
             .map(|report| (report, distributed, used))
     };
-    if committed.is_ok() {
-        if let Some(cleanup) = &mut cleanup {
-            cleanup.armed = false;
-        }
+    if committed.is_ok()
+        && let Some(cleanup) = &mut cleanup
+    {
+        cleanup.armed = false;
     }
     committed
 }

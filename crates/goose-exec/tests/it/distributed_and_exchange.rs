@@ -15,11 +15,6 @@
 use std::sync::Arc;
 
 use goose_exec::*;
-use goose_ir::avg;
-use goose_ir::col;
-use goose_ir::count_star;
-use goose_ir::lit;
-use goose_ir::sum;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::LogicalPlan;
@@ -27,16 +22,21 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
+use goose_ir::avg;
+use goose_ir::col;
+use goose_ir::count_star;
+use goose_ir::lit;
+use goose_ir::sum;
 use goose_vector::RowVector;
 
 use crate::common::make_test_catalog;
 
 #[test]
 fn grouping_metadata_roundtrip_validates_types_width_and_mode() {
-    use goose_exec::distributed::protocol::decode_physical_plan;
-    use goose_exec::distributed::protocol::encode_physical_plan;
     use goose_exec::distributed::protocol::BufReader;
     use goose_exec::distributed::protocol::BufWriter;
+    use goose_exec::distributed::protocol::decode_physical_plan;
+    use goose_exec::distributed::protocol::encode_physical_plan;
     let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
     let input = PhysicalPlan::Values {
         schema: schema.clone(),
@@ -60,11 +60,13 @@ fn grouping_metadata_roundtrip_validates_types_width_and_mode() {
     assert!(roundtrip(&agg(keys.clone(), HashAggMode::Final)).is_ok());
     assert!(roundtrip(&agg(keys, HashAggMode::Partial)).is_err());
     assert!(roundtrip(&agg(vec![vec![]], HashAggMode::Single)).is_err());
-    assert!(roundtrip(&agg(
-        vec![vec![ScalarValue::Null(DataType::Utf8)]],
-        HashAggMode::Single
-    ))
-    .is_err());
+    assert!(
+        roundtrip(&agg(
+            vec![vec![ScalarValue::Null(DataType::Utf8)]],
+            HashAggMode::Single
+        ))
+        .is_err()
+    );
 
     let mut ordered = goose_ir::Expr::Aggregate {
         func: goose_ir::AggFunc::ArrayAgg,
@@ -94,16 +96,20 @@ fn grouping_metadata_roundtrip_validates_types_width_and_mode() {
         schema,
     };
     assert!(roundtrip(&expand(vec![vec![col("k")], vec![]], schema.clone())).is_err());
-    assert!(roundtrip(&expand(
-        vec![vec![col("k")], vec![lit("oops")]],
-        schema.clone()
-    ))
-    .is_err());
-    assert!(roundtrip(&expand(
-        vec![vec![col("k")]],
-        Schema::new(vec![Field::new("k", DataType::Int64, false)])
-    ))
-    .is_err());
+    assert!(
+        roundtrip(&expand(
+            vec![vec![col("k")], vec![lit("oops")]],
+            schema.clone()
+        ))
+        .is_err()
+    );
+    assert!(
+        roundtrip(&expand(
+            vec![vec![col("k")]],
+            Schema::new(vec![Field::new("k", DataType::Int64, false)])
+        ))
+        .is_err()
+    );
     assert!(roundtrip(&expand(vec![vec![], vec![]], Schema::empty())).is_ok());
 }
 

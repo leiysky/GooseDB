@@ -15,8 +15,8 @@
 mod ranges;
 
 use std::cmp::Ordering;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use fastant::Instant;
 use goose_ir::DataType;
@@ -39,14 +39,14 @@ use super::compare_scalars_with_sort;
 use super::sort_batches_parallel_with_reservation;
 use crate::error::ExecError;
 use crate::expr_eval::eval_expr;
-use crate::memory_pool::estimate_batches_bytes;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::memory_pool::estimate_batches_bytes;
 use crate::metrics::OperatorMetrics;
 use crate::pool::MorselThreadPool;
-use crate::spill_buffer::spill_decode_scratch;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
+use crate::spill_buffer::spill_decode_scratch;
 
 const MAX_SORT_MERGE_FAN_IN: usize = 128;
 
@@ -178,11 +178,7 @@ fn compare_flat_rows(
             return compare_scalars_with_sort(&sa, &sb, spec);
         }
     };
-    if spec.asc {
-        base
-    } else {
-        base.reverse()
-    }
+    if spec.asc { base } else { base.reverse() }
 }
 
 struct BatchRowBuilder {

@@ -27,15 +27,15 @@ use goose_ir::ScalarValue;
 #[cfg(test)]
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
-use goose_vector::eval_between_selection;
-use goose_vector::eval_cmp_selection_with_active;
-use goose_vector::eval_is_null;
-use goose_vector::select_boolean;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
+use goose_vector::eval_between_selection;
+use goose_vector::eval_cmp_selection_with_active;
+use goose_vector::eval_is_null;
+use goose_vector::select_boolean;
 use stacksafe::stacksafe;
 
 use crate::error::ExecError;
@@ -270,12 +270,12 @@ pub fn eval_expr_with_active(
             right,
             data_type,
         } => {
-            if *op == BinaryOp::Mul && matches!(data_type, DataType::Decimal(..)) {
-                if let Some(v) =
+            if *op == BinaryOp::Mul
+                && matches!(data_type, DataType::Decimal(..))
+                && let Some(v) =
                     adjusted_decimal_product([left, right], [None, None], data_type, batch, active)
-                {
-                    return Ok(Arc::new(v));
-                }
+            {
+                return Ok(Arc::new(v));
             }
             let lv = eval_expr_with_active(left, batch, active)?;
             let rv = if matches!(op, BinaryOp::And | BinaryOp::Or)
@@ -409,12 +409,11 @@ pub fn eval_expr_with_active(
                 }
                 _ => batch,
             };
-            if let (None, [(when, then)]) = (operand, when_then.as_slice()) {
-                if let Some(out) =
+            if let (None, [(when, then)]) = (operand, when_then.as_slice())
+                && let Some(out) =
                     conditional::simple_case(case_batch, &target, when, then, else_expr.as_deref())?
-                {
-                    return Ok(out);
-                }
+            {
+                return Ok(out);
             }
             conditional::case(
                 case_batch,
@@ -443,36 +442,36 @@ pub fn eval_expr_with_active(
                     func: ScalarFunc::VariantGetField,
                     ..
                 })
-            ) {
-                if let Some((root, fields, text)) = expr.exact_variant_path() {
-                    if fields.len() > 1 {
-                        let input = eval_expr_with_active(root, batch, active)?;
-                        return goose_function::variant::eval_variant_field_path(
-                            &input, &fields, text, active,
-                        )
-                        .map(Arc::new)
-                        .map_err(ExecError::from_function);
-                    }
-                }
+            ) && let Some((root, fields, text)) = expr.exact_variant_path()
+                && fields.len() > 1
+            {
+                let input = eval_expr_with_active(root, batch, active)?;
+                return goose_function::variant::eval_variant_field_path(
+                    &input, &fields, text, active,
+                )
+                .map(Arc::new)
+                .map_err(ExecError::from_function);
             }
             if let (
                 ScalarFunc::Like,
-                [Expr::ScalarFunction {
-                    func: ScalarFunc::Lower,
-                    args: lower_args,
-                    ..
-                }, Expr::Literal(ScalarValue::Utf8(pattern))],
+                [
+                    Expr::ScalarFunction {
+                        func: ScalarFunc::Lower,
+                        args: lower_args,
+                        ..
+                    },
+                    Expr::Literal(ScalarValue::Utf8(pattern)),
+                ],
             ) = (func, args.as_slice())
+                && let [source] = lower_args.as_slice()
             {
-                if let [source] = lower_args.as_slice() {
-                    let input = eval_expr_with_active(source, batch, active)?;
-                    if let Some(text) = input.downcast::<goose_vector::Utf8Type>() {
-                        return goose_function::string::match_literal_like(
-                            &text, pattern, true, active,
-                        )
-                        .map(Arc::new)
-                        .map_err(ExecError::from_function);
-                    }
+                let input = eval_expr_with_active(source, batch, active)?;
+                if let Some(text) = input.downcast::<goose_vector::Utf8Type>() {
+                    return goose_function::string::match_literal_like(
+                        &text, pattern, true, active,
+                    )
+                    .map(Arc::new)
+                    .map_err(ExecError::from_function);
                 }
             }
             let mut arg_vecs = Vec::with_capacity(args.len());
@@ -678,12 +677,10 @@ pub(crate) fn filter_with<'a>(
         list,
         negated,
     } = expr
-    {
-        if let Some(selected) =
+        && let Some(selected) =
             conditional::short_prefix_in_filter(input, list, *negated, batch, active)
-        {
-            return Ok(selected);
-        }
+    {
+        return Ok(selected);
     }
     if let Some(act) = active {
         if act.active_count() == 0 {
@@ -871,14 +868,16 @@ mod arithmetic_tests {
             output.clone(),
         );
         let invalid = batch(&[Some(1), Some(99_999)], &[Some(1_i128 << 100), None]);
-        assert!(adjusted_decimal_product(
-            [&multiplier, &adjustment],
-            [None, None],
-            &output,
-            &invalid,
-            None
-        )
-        .is_none());
+        assert!(
+            adjusted_decimal_product(
+                [&multiplier, &adjustment],
+                [None, None],
+                &output,
+                &invalid,
+                None
+            )
+            .is_none()
+        );
         let error = eval_expr(&outer, &invalid).unwrap_err();
         let expected = eval_expr(&adjustment, &invalid).unwrap_err();
         assert_eq!(error.to_string(), expected.to_string());
@@ -915,24 +914,28 @@ mod arithmetic_tests {
             assert!(fused.get_scalar(63).is_null());
         }
         let overflow = batch(&[Some(99_999)], &[Some(0)]);
-        assert!(adjusted_decimal_product(
-            [&multiplier, &adjustment],
-            [None, None],
-            &output,
-            &overflow,
-            None
-        )
-        .is_none());
+        assert!(
+            adjusted_decimal_product(
+                [&multiplier, &adjustment],
+                [None, None],
+                &output,
+                &overflow,
+                None
+            )
+            .is_none()
+        );
         assert!(eval_expr(&outer, &overflow).is_err());
         let rounded = DataType::Decimal(30, 2);
-        assert!(adjusted_decimal_product(
-            [&adjustment, &multiplier],
-            [None, None],
-            &rounded,
-            &dense,
-            None
-        )
-        .is_none());
+        assert!(
+            adjusted_decimal_product(
+                [&adjustment, &multiplier],
+                [None, None],
+                &rounded,
+                &dense,
+                None
+            )
+            .is_none()
+        );
         let inner = eval_expr(&adjustment, &dense).unwrap();
         let expected = FuncRegistry::get()
             .eval_binary(BinaryOp::Mul, &inner, &dense.columns[1], None, &rounded)
@@ -1085,10 +1088,10 @@ mod case_tests {
         assert!(result.is_null(2));
     }
 
-    use goose_ir::col;
-    use goose_ir::lit;
     use goose_ir::Field;
     use goose_ir::Schema;
+    use goose_ir::col;
+    use goose_ir::lit;
 
     use super::*;
     #[test]
@@ -1136,10 +1139,12 @@ mod case_tests {
             BinaryOp::IntDiv,
             col("missing"),
         )));
-        assert!(eval_expr(&invalid, &batch)
-            .unwrap_err()
-            .message
-            .contains("missing"));
+        assert!(
+            eval_expr(&invalid, &batch)
+                .unwrap_err()
+                .message
+                .contains("missing")
+        );
     }
 
     #[test]

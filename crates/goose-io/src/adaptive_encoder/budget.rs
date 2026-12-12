@@ -102,7 +102,16 @@ impl ParquetMemory {
                     return Ok(offset);
                 }
                 if rows == 1 {
-                    let detail = IoError::new(error.code, format!("{} (Parquet writer {} completed groups, {} bytes retained, next row {} bytes)", error.message, groups, self.base(groups, output), work));
+                    let detail = IoError::new(
+                        error.code,
+                        format!(
+                            "{} (Parquet writer {} completed groups, {} bytes retained, next row {} bytes)",
+                            error.message,
+                            groups,
+                            self.base(groups, output),
+                            work
+                        ),
+                    );
                     return Err(error.raise(detail));
                 }
                 rows = rows.div_ceil(2);

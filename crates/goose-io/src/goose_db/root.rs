@@ -21,14 +21,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use exn::Result;
 
-use super::catalog::compress_catalog_payload;
-use super::catalog::read_catalog;
-use super::catalog::CatalogChain;
-use super::catalog::CatalogRead;
-use super::catalog::CatalogView;
-use super::catalog::CATALOG_CODEC_LZ4;
-use super::catalog::CATALOG_CODEC_NONE;
-use super::io_error;
 use super::DATA_START;
 use super::MAGIC;
 use super::MAX_CATALOG_BYTES;
@@ -38,18 +30,26 @@ use super::ROOT_SLOTS;
 use super::SUPPORTED_INCOMPAT_FEATURES;
 use super::SUPPORTED_RO_COMPAT_FEATURES;
 use super::VERSION;
+use super::catalog::CATALOG_CODEC_LZ4;
+use super::catalog::CATALOG_CODEC_NONE;
+use super::catalog::CatalogChain;
+use super::catalog::CatalogRead;
+use super::catalog::CatalogView;
+use super::catalog::compress_catalog_payload;
+use super::catalog::read_catalog;
+use super::io_error;
+use crate::IoError;
+use crate::PreadFile;
 use crate::credentials::StorageCredentials;
 use crate::is_remote_uri;
 use crate::local_path_from_location;
+use crate::object_store::ByteRange;
+use crate::object_store::CoalesceOptions;
+use crate::object_store::ObjectStore;
 use crate::object_store::admitted_file_len;
 use crate::object_store::admitted_metadata_range;
 use crate::object_store::admitted_try_read_suffix;
 use crate::object_store::run_io;
-use crate::object_store::ByteRange;
-use crate::object_store::CoalesceOptions;
-use crate::object_store::ObjectStore;
-use crate::IoError;
-use crate::PreadFile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Root {
@@ -158,8 +158,13 @@ impl Root {
                 "Unsupported Goose incompatible feature flags 0x{unknown_incompat:016x}"
             ));
         }
-        let [generation, committed_len, catalog_offset, compressed_len, uncompressed_len] =
-            std::array::from_fn(|i| u64_at(field + i * size_of::<u64>()));
+        let [
+            generation,
+            committed_len,
+            catalog_offset,
+            compressed_len,
+            uncompressed_len,
+        ] = std::array::from_fn(|i| u64_at(field + i * size_of::<u64>()));
         let root = Self {
             version,
             catalog_codec,
@@ -252,10 +257,10 @@ pub(super) fn read_local_root(file: &PreadFile, len: u64) -> Result<CatalogRead,
 
 fn read_local_catalog(file: &PreadFile, len: u64, slots: &[u8]) -> Result<CatalogRead, IoError> {
     read_committed_catalog(len, RootDecode::Invalid, |offset, len| {
-        if offset < slots.len() as u64 {
-            if let Some(bytes) = slots.get(offset as usize..offset as usize + len) {
-                return Ok(Bytes::copy_from_slice(bytes));
-            }
+        if offset < slots.len() as u64
+            && let Some(bytes) = slots.get(offset as usize..offset as usize + len)
+        {
+            return Ok(Bytes::copy_from_slice(bytes));
         }
         let mut bytes = vec![0; len];
         file.read_exact_at(offset, &mut bytes)?;
@@ -308,15 +313,13 @@ pub(super) fn remote_root_from_tail(
         exn::bail!(IoError::data_corruption("Short Goose object tail"));
     }
     read_committed_catalog(len, root_from_tail(&tail, len), |offset, size| {
-        if let Some(relative) = offset.checked_sub(start) {
-            if let Ok(relative) = usize::try_from(relative) {
-                if relative
-                    .checked_add(size)
-                    .is_some_and(|end| end <= tail.len())
-                {
-                    return Ok(tail.slice(relative..relative + size));
-                }
-            }
+        if let Some(relative) = offset.checked_sub(start)
+            && let Ok(relative) = usize::try_from(relative)
+            && relative
+                .checked_add(size)
+                .is_some_and(|end| end <= tail.len())
+        {
+            return Ok(tail.slice(relative..relative + size));
         }
         admitted_metadata_range(store, key, offset, size)
     })

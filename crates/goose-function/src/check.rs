@@ -36,8 +36,8 @@ use goose_ir::UntypedExpr;
 use goose_ir::WindowExpr;
 use stacksafe::stacksafe;
 
-use crate::common_type::common_type;
 use crate::common_type::TypeInput;
+use crate::common_type::common_type;
 use crate::error::FunctionError;
 use crate::registry::FuncRegistry;
 
@@ -632,20 +632,20 @@ pub fn coerce_to(expr: Expr, target: &DataType) -> Expr {
 // The decimal accumulator sums exactly before the final division. Precision 20
 // holds every signed and unsigned integer accepted by AVG.
 fn widen_integer_average(args: &mut [Expr]) {
-    if let [arg] = args {
-        if arg.get_type().is_integer() {
-            *arg = coerce_to(arg.clone(), &DataType::Decimal(20, 0));
-        }
+    if let [arg] = args
+        && arg.get_type().is_integer()
+    {
+        *arg = coerce_to(arg.clone(), &DataType::Decimal(20, 0));
     }
 }
 
 // Signed integers (Int8..Int64) and UInt8..UInt32 sum into i128 without overflow
 // for up to u64::MAX rows, so only UInt64 needs Decimal(20, 0) widening in HashAgg.
 fn widen_u64_average(args: &mut [Expr]) {
-    if let [arg] = args {
-        if arg.get_type() == DataType::UInt64 {
-            *arg = coerce_to(arg.clone(), &DataType::Decimal(20, 0));
-        }
+    if let [arg] = args
+        && arg.get_type() == DataType::UInt64
+    {
+        *arg = coerce_to(arg.clone(), &DataType::Decimal(20, 0));
     }
 }
 
@@ -972,25 +972,27 @@ fn check_binary(
         }
         // Comparing two Decimal/Int expressions: if casting to super_type would overflow precision
         // or wrap a Decimal column unnecessarily, only cast non-Decimal int to Decimal(10/19,0).
-        if matches!(lt, DataType::Decimal(..)) && rt.is_integer() {
-            if let Some((p, s)) = goose_ir::decimal::parts(&rt) {
-                return Ok(Expr::BinaryExpr {
-                    left: Box::new(l),
-                    op,
-                    right: Box::new(coerce_to(r, &DataType::Decimal(p, s))),
-                    data_type: DataType::Boolean,
-                });
-            }
+        if matches!(lt, DataType::Decimal(..))
+            && rt.is_integer()
+            && let Some((p, s)) = goose_ir::decimal::parts(&rt)
+        {
+            return Ok(Expr::BinaryExpr {
+                left: Box::new(l),
+                op,
+                right: Box::new(coerce_to(r, &DataType::Decimal(p, s))),
+                data_type: DataType::Boolean,
+            });
         }
-        if matches!(rt, DataType::Decimal(..)) && lt.is_integer() {
-            if let Some((p, s)) = goose_ir::decimal::parts(&lt) {
-                return Ok(Expr::BinaryExpr {
-                    left: Box::new(coerce_to(l, &DataType::Decimal(p, s))),
-                    op,
-                    right: Box::new(r),
-                    data_type: DataType::Boolean,
-                });
-            }
+        if matches!(rt, DataType::Decimal(..))
+            && lt.is_integer()
+            && let Some((p, s)) = goose_ir::decimal::parts(&lt)
+        {
+            return Ok(Expr::BinaryExpr {
+                left: Box::new(coerce_to(l, &DataType::Decimal(p, s))),
+                op,
+                right: Box::new(r),
+                data_type: DataType::Boolean,
+            });
         }
         return Ok(Expr::BinaryExpr {
             left: Box::new(l),
@@ -1202,7 +1204,7 @@ fn check_scalar_function(
                     ArgumentType::Double => DataType::Float64,
                     _ if arg.get_type() == DataType::Null => continue,
                     ArgumentType::TextUnlessBinary if arg.get_type() == DataType::Binary => {
-                        continue
+                        continue;
                     }
                     ArgumentType::TextUnlessBinary | ArgumentType::NullableText => DataType::Utf8,
                     ArgumentType::NullableBigInt => DataType::Int64,

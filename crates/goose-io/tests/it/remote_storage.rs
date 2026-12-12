@@ -23,8 +23,8 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::Vector;
-use serde_json::json;
 use serde_json::Value;
+use serde_json::json;
 
 use crate::common::TestDir;
 
@@ -59,9 +59,9 @@ async fn operator_loopback_secret_survives_confined_custom_scan_and_worker_decod
     use goose_io::secrets::SecretSpec;
     use goose_vector::WorkerStorageProvider;
 
+    use crate::format_spi::bcol::BcolDriver;
     use crate::format_spi::bcol::dataset;
     use crate::format_spi::bcol::encode_file;
-    use crate::format_spi::bcol::BcolDriver;
 
     let (schema, batches) = dataset(1, 2);
     let data = encode_file(&schema, &batches).unwrap();
@@ -145,12 +145,12 @@ async fn remote_sink_commit_sweeps_only_uncommitted_run_objects() {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
 
-    use goose_io::sink::commit_sink;
-    use goose_io::sink::staging_dir_for_location;
     use goose_io::sink::DriverSinkWriter;
     use goose_io::sink::SinkConfig;
     use goose_io::sink::SinkFormat;
     use goose_io::sink::SinkWriteMode;
+    use goose_io::sink::commit_sink;
+    use goose_io::sink::staging_dir_for_location;
     use goose_vector::SinkRuntime;
 
     let state = Arc::new(MockS3Server::new(HashMap::new()));
@@ -222,12 +222,14 @@ async fn remote_sink_commit_sweeps_only_uncommitted_run_objects() {
             writer.finish().unwrap_err().code,
             goose_ir::ErrorCode::Cancelled
         );
-        assert!(!state
-            .objects
-            .read()
-            .unwrap()
-            .keys()
-            .any(|key| key.starts_with("cancelled/")));
+        assert!(
+            !state
+                .objects
+                .read()
+                .unwrap()
+                .keys()
+                .any(|key| key.starts_with("cancelled/"))
+        );
     })
     .await
     .unwrap();
@@ -237,12 +239,12 @@ async fn remote_sink_commit_sweeps_only_uncommitted_run_objects() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
-    use goose_io::sink::cleanup_aborted_remote_sink;
-    use goose_io::sink::commit_sink;
-    use goose_io::sink::staging_dir_for_location;
     use goose_io::sink::DriverSinkWriter;
     use goose_io::sink::SinkConfig;
     use goose_io::sink::SinkFormat;
+    use goose_io::sink::cleanup_aborted_remote_sink;
+    use goose_io::sink::commit_sink;
+    use goose_io::sink::staging_dir_for_location;
 
     let state = Arc::new(MockS3Server::new(HashMap::new()));
     let (addr, shutdown, handle) = mock_s3::start(
@@ -298,29 +300,35 @@ async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
             };
             let abandoned = stage(&format!("aborted-{ext}"));
             assert_eq!(state.objects.read().unwrap()[&key], b"prior object");
-            assert!(abandoned.staged_files[0]
-                .remote_uri
-                .as_ref()
-                .unwrap()
-                .contains(".goose-staged-"));
+            assert!(
+                abandoned.staged_files[0]
+                    .remote_uri
+                    .as_ref()
+                    .unwrap()
+                    .contains(".goose-staged-")
+            );
             cleanup_aborted_remote_sink(&config, &format!("aborted-{ext}"));
             assert_eq!(state.objects.read().unwrap()[&key], b"prior object");
-            assert!(!state
-                .objects
-                .read()
-                .unwrap()
-                .keys()
-                .any(|key| key.contains(".goose-staged-")));
+            assert!(
+                !state
+                    .objects
+                    .read()
+                    .unwrap()
+                    .keys()
+                    .any(|key| key.contains(".goose-staged-"))
+            );
             let outcome = stage(&format!("commit-{ext}"));
             let summary = commit_sink(&config, &schema, vec![outcome]).unwrap();
             assert_eq!(summary.rows_written, 1);
             assert_ne!(state.objects.read().unwrap()[&key], b"prior object");
-            assert!(!state
-                .objects
-                .read()
-                .unwrap()
-                .keys()
-                .any(|key| key.contains(".goose-staged-")));
+            assert!(
+                !state
+                    .objects
+                    .read()
+                    .unwrap()
+                    .keys()
+                    .any(|key| key.contains(".goose-staged-"))
+            );
 
             let dir = format!("s3://{BUCKET}/lake/dataset-{ext}");
             let old = format!("lake/dataset-{ext}/old.{ext}");
@@ -349,10 +357,10 @@ async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn iceberg_readers_and_writer_resolve_highest_metadata_with_stale_hint() {
-    use goose_io::iceberg::metadata::find_latest_metadata_file_with_version;
-    use goose_io::iceberg::metadata::find_latest_metadata_location_in_store;
     use goose_io::IcebergTableWriter;
     use goose_io::OpenDalObjectStore;
+    use goose_io::iceberg::metadata::find_latest_metadata_file_with_version;
+    use goose_io::iceberg::metadata::find_latest_metadata_location_in_store;
     let dir = TestDir::new("goose-iceberg-discovery");
     let root = dir.path().to_str().unwrap();
     let local_creds = StorageCredentials::default();
@@ -558,12 +566,11 @@ async fn read_http_headers(
         if line == b"\r\n" {
             return Ok((head, content_length));
         }
-        if let Ok(line) = std::str::from_utf8(line) {
-            if let Some((name, value)) = line.split_once(':') {
-                if name.eq_ignore_ascii_case("content-length") {
-                    content_length = value.trim().parse().unwrap();
-                }
-            }
+        if let Ok(line) = std::str::from_utf8(line)
+            && let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().unwrap();
         }
     }
 }
@@ -669,12 +676,12 @@ async fn assert_remote_publish_retention(check: PublishCheck) {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
 
-    use goose_io::iceberg::writer::IcebergStagedFile;
-    use goose_io::sink::cleanup_aborted_remote_sink;
-    use goose_io::sink::SinkConfig;
-    use goose_io::sink::SinkFormat;
     use goose_io::IcebergTableWriter;
     use goose_io::SinkWriteMode;
+    use goose_io::iceberg::writer::IcebergStagedFile;
+    use goose_io::sink::SinkConfig;
+    use goose_io::sink::SinkFormat;
+    use goose_io::sink::cleanup_aborted_remote_sink;
 
     let state = Arc::new(MockS3Server::new(HashMap::new()));
     let (upstream, shutdown, server) = mock_s3::start(Arc::clone(&state), BUCKET, None).await;
@@ -804,10 +811,12 @@ async fn assert_remote_publish_retention(check: PublishCheck) {
                 "abort cleanup deleted the published worker file"
             );
         } else {
-            assert!(objects
-                .keys()
-                .any(|name| name.starts_with("lost-response/data/")
-                    && name.ends_with("/rows.parquet")));
+            assert!(
+                objects
+                    .keys()
+                    .any(|name| name.starts_with("lost-response/data/")
+                        && name.ends_with("/rows.parquet"))
+            );
         }
         assert!(
             objects
@@ -827,14 +836,14 @@ async fn assert_remote_publish_retention(check: PublishCheck) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn builtin_s3_prefix_precedes_custom_magic_and_opaque_object_can_probe() {
-    use goose_io::open_any_location_with_registry;
     use goose_io::FormatRegistry;
     use goose_io::ParquetTableSource;
+    use goose_io::open_any_location_with_registry;
 
-    use crate::format_spi::bcol::dataset;
-    use crate::format_spi::bcol::encode_file;
     use crate::format_spi::bcol::BcolDriver;
     use crate::format_spi::bcol::BcolSource;
+    use crate::format_spi::bcol::dataset;
+    use crate::format_spi::bcol::encode_file;
 
     let dir = TestDir::new("spi-s3-prefix");
     let parquet = dir.join("part.parquet");
@@ -889,13 +898,13 @@ async fn builtin_s3_prefix_precedes_custom_magic_and_opaque_object_can_probe() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commit_custom_single_file_rejects_unowned_s3_staging_uri_without_deleting_it() {
-    use goose_io::sink::StagedDataFile;
     use goose_io::FormatRegistry;
     use goose_io::SinkConfig;
     use goose_io::SinkWriteMode;
+    use goose_io::sink::StagedDataFile;
 
-    use crate::format_spi::bcol::dataset;
     use crate::format_spi::bcol::BcolDriver;
+    use crate::format_spi::bcol::dataset;
 
     let sibling_key = "warehouse/orders/part-0.bcol";
     let state = Arc::new(MockS3Server::new(HashMap::from([(

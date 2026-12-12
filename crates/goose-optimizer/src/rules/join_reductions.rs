@@ -16,11 +16,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::col_ref;
-use goose_ir::combine_conjunction;
-use goose_ir::lit;
-use goose_ir::split_conjunction;
-use goose_ir::transform_plan_up;
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnKey;
@@ -30,6 +25,11 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
+use goose_ir::lit;
+use goose_ir::split_conjunction;
+use goose_ir::transform_plan_up;
 
 use super::bindings::column_key;
 use super::bindings::unalias;
@@ -52,10 +52,10 @@ impl OptimizerRule for JoinReductions {
         let mut cte_plans = HashMap::new();
         collect_cte_defs(&plan, &mut cte_plans);
         let res = transform_plan_up(plan, &mut |p| {
-            if let LogicalPlan::Filter { input, predicate } = &p {
-                if let Some(q) = reduce(input, predicate) {
-                    return Ok(Transformed::yes(q));
-                }
+            if let LogicalPlan::Filter { input, predicate } = &p
+                && let Some(q) = reduce(input, predicate)
+            {
+                return Ok(Transformed::yes(q));
             }
             if let Some(q) = pull_scalar_cross_above_aggregate(&p, &cte_plans) {
                 return Ok(Transformed::yes(q));
@@ -373,10 +373,10 @@ fn reduce(join: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
 
     use super::*;
     #[test]

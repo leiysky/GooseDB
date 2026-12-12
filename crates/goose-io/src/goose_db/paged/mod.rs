@@ -34,18 +34,18 @@ use bytes::Bytes;
 use exn::Result;
 use goose_ir::DataType;
 
+pub(super) use self::bitpack::V2PageDecompressor;
+pub(super) use self::bitpack::V2StripeDecomp;
 pub(super) use self::bitpack::bit_width_u64;
 pub(super) use self::bitpack::pack_u64_lanes;
 pub(super) use self::bitpack::unpack_u64_lanes;
-pub(super) use self::bitpack::V2PageDecompressor;
-pub(super) use self::bitpack::V2StripeDecomp;
+pub(super) use self::decode::PageDecodeScratch;
 pub(super) use self::decode::decode_sub_block_raw;
 pub(super) use self::decode::decode_v2_page;
 pub(super) use self::decode::decode_v2_page_selected;
 pub(super) use self::decode::decode_v2_sub_blocks;
 pub(super) use self::decode::eval_v2_page_predicates;
 pub(super) use self::decode::precompute_dict_pred_mask;
-pub(super) use self::decode::PageDecodeScratch;
 pub(super) use self::decode_bytes::decode_dict_vector;
 pub(super) use self::decode_bytes::decode_v2_plain_bytes_owned;
 pub(super) use self::encode::write_paged_column;
@@ -61,10 +61,10 @@ pub(super) use self::pfor::decode_pfor_i64_slice;
 pub(super) use self::pruning::page_pruned_by_predicates;
 #[cfg(test)]
 pub(super) use self::zstd_dict::write_zstd_dict_utf8_column;
+use super::DATA_START;
 use super::catalog_generated::goose::format as fb;
 use super::stripe;
 use super::stripe::BlockSpan;
-use super::DATA_START;
 use crate::IoError;
 
 pub(super) const V2_PAGE_ROWS: usize = 4_096;

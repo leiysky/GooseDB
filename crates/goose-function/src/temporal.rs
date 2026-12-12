@@ -14,12 +14,11 @@
 
 //! Active-lane-aware calendar and timestamp scalar functions.
 
-use goose_ir::civil_from_days;
-use goose_ir::types::days_from_civil_wide;
-use goose_ir::types::TemporalUnit;
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
-use goose_vector::eval_extract_year as vec_eval_extract_year;
+use goose_ir::civil_from_days;
+use goose_ir::types::TemporalUnit;
+use goose_ir::types::days_from_civil_wide;
 use goose_vector::ConcreteType;
 use goose_vector::ConcreteVector;
 use goose_vector::Date32;
@@ -35,6 +34,7 @@ use goose_vector::TimestampMicros;
 use goose_vector::TimestampMicrosType;
 use goose_vector::Utf8Type;
 use goose_vector::Vector;
+use goose_vector::eval_extract_year as vec_eval_extract_year;
 
 use crate::cast::eval_cast;
 use crate::error::FunctionError;
@@ -354,7 +354,13 @@ pub(crate) fn eval_bucket(
         if row.iter().any(ScalarValue::is_null) {
             return Ok(ScalarValue::Null(out.clone()));
         }
-        let [ScalarValue::Utf8(unit), ScalarValue::Int64(count), value, rest @ ..] = row else {
+        let [
+            ScalarValue::Utf8(unit),
+            ScalarValue::Int64(count),
+            value,
+            rest @ ..,
+        ] = row
+        else {
             exn::bail!(FunctionError::type_mismatch("Invalid bucket width"));
         };
         if *count <= 0 {
@@ -871,13 +877,15 @@ mod tests {
         .unwrap();
         assert!(out.is_null(0) && out.is_null(1));
         assert_eq!(out.get_scalar(2), ScalarValue::Date32(1));
-        assert!(eval_date_add(
-            &[&text("day", 3), &counts, &days],
-            None,
-            &DataType::Date32,
-            3
-        )
-        .is_err());
+        assert!(
+            eval_date_add(
+                &[&text("day", 3), &counts, &days],
+                None,
+                &DataType::Date32,
+                3
+            )
+            .is_err()
+        );
     }
 
     #[test]

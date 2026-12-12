@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 use asyncband::semaphore::OwnedSemaphorePermit;
@@ -198,10 +198,8 @@ impl CachingObjectStore {
                     Err(err) => Self::count_cache_error(&bypasses, "put", &err),
                 }
             }
-            if accepted {
-                if let Err(err) = cache.drain().await {
-                    Self::count_cache_error(&bypasses, "drain", &err);
-                }
+            if accepted && let Err(err) = cache.drain().await {
+                Self::count_cache_error(&bypasses, "drain", &err);
             }
         }));
     }

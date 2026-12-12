@@ -21,13 +21,11 @@
 
 use std::collections::HashSet;
 
+use goose_function::FuncRegistry;
+use goose_function::FunctionError;
 use goose_function::expr_is_infallible;
 use goose_function::scalar_is_total;
 use goose_function::type_check_expr;
-use goose_function::FuncRegistry;
-use goose_function::FunctionError;
-use goose_ir::col;
-use goose_ir::days_from_civil;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -37,6 +35,8 @@ use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
+use goose_ir::col;
+use goose_ir::days_from_civil;
 use goose_vector::Vector;
 
 type Eval = exn::Result<Vector, FunctionError>;

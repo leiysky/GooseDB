@@ -22,7 +22,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_io::credentials::StorageCredentials;
 use goose_io::GooseColumnWriteOptions;
 use goose_io::GooseDb;
 use goose_io::GooseFileWriter;
@@ -30,11 +29,7 @@ use goose_io::GooseTableSource;
 use goose_io::GooseWriteOptions;
 use goose_io::IoError;
 use goose_io::TableSource;
-use goose_ir::binary;
-use goose_ir::col;
-use goose_ir::is_not_null;
-use goose_ir::is_null;
-use goose_ir::lit;
+use goose_io::credentials::StorageCredentials;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -42,6 +37,11 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::binary;
+use goose_ir::col;
+use goose_ir::is_not_null;
+use goose_ir::is_null;
+use goose_ir::lit;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -624,9 +624,11 @@ mod shapes {
         assert!(read_rows(&source, None, &[]).unwrap().is_empty());
         assert!(read_rows(&source, Some(&[]), &[]).unwrap().is_empty());
         let filter = binary(col("i64"), BinaryOp::Gt, lit(ScalarValue::Int64(0)));
-        assert!(read_rows(&source, Some(&[4]), &[filter])
-            .unwrap()
-            .is_empty());
+        assert!(
+            read_rows(&source, Some(&[4]), &[filter])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1392,13 +1394,15 @@ mod durability {
         let blocker = dir.file("plain-file");
         fs::write(&blocker, b"not a directory").unwrap();
         assert!(GooseFileWriter::create(blocker.join("t.goose")).is_err());
-        assert!(GooseDb::append_batches(
-            blocker.join("t.goose"),
-            TABLE,
-            &schema,
-            std::slice::from_ref(&data)
-        )
-        .is_err());
+        assert!(
+            GooseDb::append_batches(
+                blocker.join("t.goose"),
+                TABLE,
+                &schema,
+                std::slice::from_ref(&data)
+            )
+            .is_err()
+        );
         // Publishing over a directory fails and leaves the directory and no staging file behind.
         let target_dir = dir.file("occupied.goose");
         fs::create_dir(&target_dir).unwrap();
@@ -1442,10 +1446,12 @@ mod durability {
         table.write_batch(&ints(&[2]).1).unwrap();
         table.finish().unwrap();
         assert!(writer.finish().is_err());
-        assert!(fs::symlink_metadata(&link)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(fs::read(&real).unwrap(), before);
         assert!(dir.leftover_staging_files().is_empty());
     }

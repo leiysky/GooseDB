@@ -24,11 +24,11 @@
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 
-use goose_ir::split_conjunction;
-use goose_ir::transform_expr_up_infallible;
 use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::Transformed;
+use goose_ir::split_conjunction;
+use goose_ir::transform_expr_up_infallible;
 use goose_vector::IoMorsel;
 use goose_vector::TableSource;
 
@@ -158,14 +158,14 @@ fn evenly_spaced(ranges: &[IoMorsel], count: usize) -> impl Iterator<Item = &IoM
 mod tests {
     use std::sync::Arc;
 
-    use goose_ir::binary;
-    use goose_ir::col_typed;
-    use goose_ir::lit;
     use goose_ir::BinaryOp;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
+    use goose_ir::binary;
+    use goose_ir::col_typed;
+    use goose_ir::lit;
     use goose_vector::MemoryTableSource;
     use goose_vector::RowVector;
     use goose_vector::Vector;

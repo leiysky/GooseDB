@@ -25,12 +25,12 @@ use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::Vector;
 
-use super::build_validity_from_flags;
-use super::finish_signed_sum;
 use super::AggSlot;
 use super::AggSpec;
 use super::HashAggMode;
 use super::TypedAccCol;
+use super::build_validity_from_flags;
+use super::finish_signed_sum;
 use crate::error::ExecError;
 
 fn map_aligned_buffer<S: Copy, D: Copy + Default + Send + Sync + 'static>(
@@ -56,15 +56,14 @@ impl TypedAccCol {
         match self {
             Self::Count(counts) => {
                 let slice = &counts[start..end];
-                if mode == HashAggMode::Partial {
-                    if let Some(&first) = slice.first() {
-                        if slice[1..].iter().all(|&c| c == first) {
-                            return Ok(vec![Arc::new(Vector::new_constant(
-                                ScalarValue::Int64(first as i64),
-                                slice.len(),
-                            ))]);
-                        }
-                    }
+                if mode == HashAggMode::Partial
+                    && let Some(&first) = slice.first()
+                    && slice[1..].iter().all(|&c| c == first)
+                {
+                    return Ok(vec![Arc::new(Vector::new_constant(
+                        ScalarValue::Int64(first as i64),
+                        slice.len(),
+                    ))]);
                 }
                 Ok(vec![Arc::new(Vector::Flat(FlatVector::Int64 {
                     values: map_aligned_buffer(slice, |c| c as i64),

@@ -155,7 +155,9 @@ impl SessionContext {
                 if used > limit {
                     exn::bail!(goose_io::IoError::new(
                         goose_ir::ErrorCode::MemoryLimitExceeded,
-                        format!("Memory tables retain {used} bytes, exceeding memory_limit_bytes {limit}")
+                        format!(
+                            "Memory tables retain {used} bytes, exceeding memory_limit_bytes {limit}"
+                        )
                     ));
                 }
             }
@@ -165,17 +167,17 @@ impl SessionContext {
 
     /// Separates an in-memory sink from its executable input.
     pub fn split_temp_sink(mut plan: LogicalPlan) -> (LogicalPlan, Option<SinkSpec>) {
-        if let LogicalPlan::Sink { input, spec } = &mut plan {
-            if spec.format == SinkFormat::Memory {
-                let input = std::mem::replace(
-                    input.as_mut(),
-                    LogicalPlan::EmptyRelation {
-                        produce_one_row: false,
-                        schema: Schema::empty(),
-                    },
-                );
-                return (input, Some(spec.clone()));
-            }
+        if let LogicalPlan::Sink { input, spec } = &mut plan
+            && spec.format == SinkFormat::Memory
+        {
+            let input = std::mem::replace(
+                input.as_mut(),
+                LogicalPlan::EmptyRelation {
+                    produce_one_row: false,
+                    schema: Schema::empty(),
+                },
+            );
+            return (input, Some(spec.clone()));
         }
         (plan, None)
     }

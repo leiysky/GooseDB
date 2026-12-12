@@ -13,11 +13,14 @@
 // limitations under the License.
 
 //! C11 database and session handles. All exported operations contain Rust unwinds.
+//!
+//! This module owns the unmangled `goose_*` functions declared in `include/goose.h`.
+//! The release check verifies their names and links both library forms to a C11 caller.
 use std::cell::RefCell;
-use std::ffi::c_char;
-use std::ffi::c_int;
 use std::ffi::CStr;
 use std::ffi::CString;
+use std::ffi::c_char;
+use std::ffi::c_int;
 use std::ptr;
 use std::sync::Arc;
 
@@ -190,14 +193,14 @@ fn run(
     status
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn goose_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
 }
 
 /// # Safety
 /// Strings, options, and the optional error output must satisfy the layout in goose.h.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_db_open(
     uri_or_path: *const c_char,
     opts: *const GooseDbOptions,
@@ -222,7 +225,7 @@ pub unsafe extern "C" fn goose_db_open(
 
 /// # Safety
 /// db must be null or an open handle being closed exactly once, outside concurrent calls.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_db_close(db: *mut GooseDatabase) {
     if !db.is_null() {
         catch_ffi_panic(
@@ -237,7 +240,7 @@ pub unsafe extern "C" fn goose_db_close(db: *mut GooseDatabase) {
 
 /// # Safety
 /// db must be null or a live handle. Options and output must satisfy goose.h.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_open(
     db: *mut GooseDatabase,
     opts: *const GooseSessionOptions,
@@ -269,7 +272,7 @@ pub unsafe extern "C" fn goose_session_open(
 
 /// # Safety
 /// session must be null or an owned handle being closed once, outside concurrent calls.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_close(session: *mut GooseSession) {
     if !session.is_null() {
         catch_ffi_panic(
@@ -284,7 +287,7 @@ pub unsafe extern "C" fn goose_session_close(session: *mut GooseSession) {
 
 /// # Safety
 /// session must be null or valid. dsl must be null or a NUL-terminated UTF-8 string.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_apply_workspace(
     session: *mut GooseSession,
     dsl: *const c_char,
@@ -302,7 +305,7 @@ pub unsafe extern "C" fn goose_session_apply_workspace(
 
 /// # Safety
 /// The caller transfers an initialized Arrow C Stream and borrows a valid handle and name.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_import_arrow_stream(
     session: *mut GooseSession,
     table_name: *const c_char,
@@ -331,7 +334,7 @@ pub unsafe extern "C" fn goose_session_import_arrow_stream(
 /// # Safety
 /// All non-null pointers must conform to goose.h and the Arrow C Data Interface.
 /// The caller owns the parameter descriptors. out_stream is a writable output slot.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_query_arrow_stream(
     session: *mut GooseSession,
     sql: *const c_char,
@@ -384,7 +387,7 @@ pub unsafe extern "C" fn goose_session_query_arrow_stream(
 
 /// # Safety
 /// session must be null or a live handle. May run concurrently with query execution.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_cancel(session: *mut GooseSession) -> c_int {
     catch_ffi_panic(
         || {
@@ -402,7 +405,7 @@ pub unsafe extern "C" fn goose_session_cancel(session: *mut GooseSession) -> c_i
 /// # Safety
 /// session must be null or live. out must point to an initialized GooseProgress
 /// with struct_size set to sizeof(GooseProgress) or larger.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_progress(
     session: *const GooseSession,
     out: *mut GooseProgress,
@@ -446,7 +449,7 @@ pub unsafe extern "C" fn goose_session_progress(
 
 /// # Safety
 /// session must be null or a live handle. The returned text is thread-local.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_last_error(session: *const GooseSession) -> *const c_char {
     catch_ffi_panic(
         || {
@@ -462,7 +465,7 @@ pub unsafe extern "C" fn goose_session_last_error(session: *const GooseSession) 
 
 /// # Safety
 /// session must be null or a live handle. The returned JSON string is thread-local.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_last_error_json(
     session: *const GooseSession,
 ) -> *const c_char {
@@ -607,10 +610,12 @@ mod tests {
                 ),
                 -1
             );
-            assert!(CStr::from_ptr(goose_session_last_error(handle))
-                .to_str()
-                .unwrap()
-                .contains("schema discovery panic"));
+            assert!(
+                CStr::from_ptr(goose_session_last_error(handle))
+                    .to_str()
+                    .unwrap()
+                    .contains("schema discovery panic")
+            );
             assert!(output.is_released());
             assert_eq!((*handle).session.progress().phase, "failed");
             assert_eq!(
@@ -849,9 +854,11 @@ mod tests {
             );
             assert!(stream.is_released());
             assert_eq!(read.load(Ordering::Relaxed), 1);
-            assert!(CStr::from_ptr(goose_session_last_error(session))
-                .to_string_lossy()
-                .contains("memory_limit_bytes"));
+            assert!(
+                CStr::from_ptr(goose_session_last_error(session))
+                    .to_string_lossy()
+                    .contains("memory_limit_bytes")
+            );
             goose_session_close(session);
             goose_db_close(db);
         }
@@ -1168,12 +1175,12 @@ mod tests {
 
         let mut exported = Vec::new();
         for line in ffi_src.lines() {
-            if let Some(rest) = line.split("extern \"C\" fn ").nth(1) {
-                if let Some(sym) = rest.split('(').next() {
-                    let sym = sym.trim();
-                    if sym.starts_with("goose_") {
-                        exported.push(sym);
-                    }
+            if let Some(rest) = line.split("extern \"C\" fn ").nth(1)
+                && let Some(sym) = rest.split('(').next()
+            {
+                let sym = sym.trim();
+                if sym.starts_with("goose_") {
+                    exported.push(sym);
                 }
             }
         }

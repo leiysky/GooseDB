@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::types::TemporalUnit;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::UnaryOp;
 use goose_ir::UntypedExpr;
+use goose_ir::types::TemporalUnit;
 
 use super::BindScope;
 use super::SelectAliases;
@@ -239,10 +239,10 @@ impl SqlBinder<'_> {
         let expr = self.lower_expr(&iv.value, scope, aliases)?;
         if let Some(unit) = &iv.leading_field {
             let unit = unit.to_string();
-            if let ExprKind::Value(v) = &iv.value.kind {
-                if let ast::Value::Number(value) = &v.value {
-                    return Ok(Width::new(part(value, &unit)?));
-                }
+            if let ExprKind::Value(v) = &iv.value.kind
+                && let ast::Value::Number(value) = &v.value
+            {
+                return Ok(Width::new(part(value, &unit)?));
             }
             let width = match expr {
                 UntypedExpr::Literal(ScalarValue::Utf8(ref s)) => part(s, &unit)?,

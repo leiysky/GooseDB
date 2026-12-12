@@ -21,9 +21,9 @@ use goose_vector::LocalScanPrefetcher;
 use goose_vector::MorselBatchCursor;
 use goose_vector::RowVector;
 
-use super::goose_file::stream_goose_morsel_with_driver;
-use super::goose_file::IcebergGooseMorsel;
 use super::IcebergAdaptedMorsel;
+use super::goose_file::IcebergGooseMorsel;
+use super::goose_file::stream_goose_morsel_with_driver;
 use crate::error::IoError;
 use crate::goose_db::open_goose_morsel_cursor_with_driver;
 use crate::goose_db::prefetch_goose_morsel;

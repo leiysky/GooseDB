@@ -15,12 +15,12 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use crate::VectorError;
 use crate::bitmap::Bitmap;
 use crate::bitmap::MutableBitmap;
 use crate::buffer::AlignedBuffer;
 use crate::buffer::MutableBuffer;
 use crate::vector::FlatVector;
-use crate::VectorError;
 
 /// Out-of-line string backing buffer for [`FlatVector::Utf8`].
 ///

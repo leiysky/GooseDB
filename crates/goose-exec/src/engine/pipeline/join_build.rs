@@ -27,34 +27,34 @@ use goose_vector::SpillFileReader;
 use goose_vector::TableSource;
 use parking_lot::Mutex;
 
+use super::PipelineSinkKind;
 use super::join_filters::collect_join_advisory_filters;
 use super::join_filters::try_build_elided_exact_rf;
 use super::run_pipeline_with_filters;
 use super::stage::run_decomposed_pipeline;
-use super::PipelineSinkKind;
+use crate::ProfileOperatorKind as Kind;
+use crate::ProfileRuntimeFilterMeta as RfMeta;
+use crate::engine::ExecutionContext;
 use crate::engine::execute_node;
-use crate::engine::filter_lineage;
-use crate::engine::steps::coerce_join_key;
 use crate::engine::steps::GlobalSinkResult;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
-use crate::engine::ExecutionContext;
+use crate::engine::steps::coerce_join_key;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::SharedSlabs;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
-use crate::operators::hash_join::spill::can_grace_spill;
+use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::spill::GraceBuildCollector;
 use crate::operators::hash_join::spill::GraceBuildOutcome;
 use crate::operators::hash_join::spill::GracePartitionWriters;
 use crate::operators::hash_join::spill::GraceSource;
 use crate::operators::hash_join::spill::SpillKeyRange;
-use crate::operators::hash_join::HashJoinTable;
+use crate::operators::hash_join::spill::can_grace_spill;
 use crate::planner::PhysicalPlan;
+use crate::planner::filter_lineage;
 use crate::pool::MorselThreadPool;
-use crate::ProfileOperatorKind as Kind;
-use crate::ProfileRuntimeFilterMeta as RfMeta;
 
 pub(super) enum BuiltJoin {
     Full {
@@ -261,17 +261,16 @@ pub(super) fn build_one_join(
                 *join_type == JoinType::Inner,
                 &mut charge,
                 || ctx.check_cancelled(),
-            )? {
-                if source.supports_exact_runtime_filter(&rf) {
-                    join_metrics.add_rows_in(rows as u64);
-                    join_metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
-                    return Ok(BuiltJoin::ElidedExactRf {
-                        charge,
-                        rf: rf.with_producer_join_id(join_metrics.join_id),
-                        metrics: Arc::clone(&join_metrics),
-                        right_profile,
-                    });
-                }
+            )? && source.supports_exact_runtime_filter(&rf)
+            {
+                join_metrics.add_rows_in(rows as u64);
+                join_metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
+                return Ok(BuiltJoin::ElidedExactRf {
+                    charge,
+                    rf: rf.with_producer_join_id(join_metrics.join_id),
+                    metrics: Arc::clone(&join_metrics),
+                    right_profile,
+                });
             }
         }
         Ok(BuiltJoin::GraceSpilled(GraceSpilledJoin {
@@ -340,8 +339,8 @@ pub(super) fn build_one_join(
             (batches.into_batches()?, result.profile, None, None)
         };
 
-    if can_elide {
-        if let Some(elided) = try_build_elided_exact_rf(
+    if can_elide
+        && let Some(elided) = try_build_elided_exact_rf(
             scan_table_source,
             scan_proj_schema,
             keys,
@@ -352,9 +351,9 @@ pub(super) fn build_one_join(
             &join_metrics,
             &right_prof,
             ctx,
-        )? {
-            return Ok(elided);
-        }
+        )?
+    {
+        return Ok(elided);
     }
 
     let build_rows: usize = build_batches.iter().map(RowVector::active_rows).sum();
@@ -436,14 +435,13 @@ pub(super) fn build_one_join(
     };
     // Free redundant build key vectors immediately whenever no adjacent join's
     // `preceding_build_key` pass will later build a runtime filter from `table.keys`.
-    if release_redundant_keys {
-        if let Ok(probe_types) = probe_keys
+    if release_redundant_keys
+        && let Ok(probe_types) = probe_keys
             .iter()
             .map(|e| e.data_type(&left_schema))
             .collect::<Result<Vec<_>, _>>()
-        {
-            ht.release_redundant_keys(&probe_types);
-        }
+    {
+        ht.release_redundant_keys(&probe_types);
     }
     Ok(BuiltJoin::Full {
         table: Arc::new(ht),
@@ -633,20 +631,20 @@ pub(super) fn execute_grace_join_step(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
-    use goose_ir::count_star;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
+    use goose_ir::col;
+    use goose_ir::count_star;
     use goose_vector::SpillRuntime;
     use goose_vector::Vector;
 
     use super::*;
     use crate::engine::grouping::sink::AggregateSink;
     use crate::memory_pool::MemoryPool;
-    use crate::operators::hash_agg::spill::AggSpillCoordinator;
     use crate::operators::hash_agg::HashAggExec;
     use crate::operators::hash_agg::HashAggMode;
+    use crate::operators::hash_agg::spill::AggSpillCoordinator;
 
     #[test]
     fn aggregate_sink_flush_releases_partition_staging() {

@@ -25,10 +25,10 @@ use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::hash_join::lookup::equal_value;
 use super::hash_join::lookup::KeyScratch;
 use super::hash_join::lookup::Lookup;
 use super::hash_join::lookup::Probe;
+use super::hash_join::lookup::equal_value;
 use super::hash_join::take_with_null_sentinel;
 use crate::error::ExecError;
 use crate::expr_eval::eval_expr;
@@ -247,7 +247,7 @@ impl<'a> SubqueryJoin<'a> {
             _ => {
                 return Err(exn::Exn::new(ExecError::internal(
                     "Expected mark or scalar join",
-                )))
+                )));
             }
         };
         let build = pool
@@ -492,8 +492,6 @@ pub(crate) fn execute(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col_ref;
-    use goose_ir::lit;
     use goose_ir::DataType;
     use goose_ir::ErrorCode;
     use goose_ir::Field;
@@ -501,6 +499,8 @@ mod tests {
     use goose_ir::ScalarValue::Int64;
     use goose_ir::ScalarValue::Null;
     use goose_ir::ScalarValue::Utf8;
+    use goose_ir::col_ref;
+    use goose_ir::lit;
 
     use super::*;
 

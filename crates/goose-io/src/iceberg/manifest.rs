@@ -16,12 +16,12 @@ use std::collections::HashMap;
 use std::io::BufReader;
 use std::path::Path;
 
-use apache_avro::types::Value as AvroValue;
 use apache_avro::Codec;
 use apache_avro::DeflateSettings;
 use apache_avro::Reader as AvroReader;
 use apache_avro::Schema as AvroSchema;
 use apache_avro::Writer as AvroWriter;
+use apache_avro::types::Value as AvroValue;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 
@@ -206,32 +206,32 @@ fn partition_field_avro_type_json(
     if tr == "day" {
         return r#"{"type": "int", "logicalType": "date"}"#.to_string();
     }
-    if let Some(f) = ice_schema.fields.iter().find(|f| f.id == pf.source_id) {
-        if let Some(pt) = f.primitive_type() {
-            if let Ok(DataType::Decimal(p, s)) =
-                crate::iceberg::metadata::iceberg_type_to_ir(&f.field_type)
-            {
-                let bytes = decimal_fixed_size(p);
-                return serde_json::json!({"type":"fixed","name":format!("decimal_{}",pf.field_id),"size":bytes,"logicalType":"decimal","precision":p,"scale":s}).to_string();
-            }
-            return match pt.to_ascii_lowercase().as_str() {
-                "boolean" => r#""boolean""#,
-                "int" => r#""int""#,
-                "date" => r#"{"type": "int", "logicalType": "date"}"#,
-                "long" => r#""long""#,
-                "timestamp" => {
-                    r#"{"type": "long", "logicalType": "timestamp-micros", "adjust-to-utc": false}"#
-                }
-                "timestamptz" => {
-                    r#"{"type": "long", "logicalType": "timestamp-micros", "adjust-to-utc": true}"#
-                }
-                "float" => r#""float""#,
-                "double" => r#""double""#,
-                "binary" => r#""bytes""#,
-                _ => r#""string""#,
-            }
-            .to_string();
+    if let Some(f) = ice_schema.fields.iter().find(|f| f.id == pf.source_id)
+        && let Some(pt) = f.primitive_type()
+    {
+        if let Ok(DataType::Decimal(p, s)) =
+            crate::iceberg::metadata::iceberg_type_to_ir(&f.field_type)
+        {
+            let bytes = decimal_fixed_size(p);
+            return serde_json::json!({"type":"fixed","name":format!("decimal_{}",pf.field_id),"size":bytes,"logicalType":"decimal","precision":p,"scale":s}).to_string();
         }
+        return match pt.to_ascii_lowercase().as_str() {
+            "boolean" => r#""boolean""#,
+            "int" => r#""int""#,
+            "date" => r#"{"type": "int", "logicalType": "date"}"#,
+            "long" => r#""long""#,
+            "timestamp" => {
+                r#"{"type": "long", "logicalType": "timestamp-micros", "adjust-to-utc": false}"#
+            }
+            "timestamptz" => {
+                r#"{"type": "long", "logicalType": "timestamp-micros", "adjust-to-utc": true}"#
+            }
+            "float" => r#""float""#,
+            "double" => r#""double""#,
+            "binary" => r#""bytes""#,
+            _ => r#""string""#,
+        }
+        .to_string();
     }
     r#""string""#.to_string()
 }
@@ -765,15 +765,15 @@ fn resolve_file_row_ids(
             )));
         }
         if content == 0 && entry.data_file.content == 0 {
-            if entry.first_row_id.is_none() {
-                if let Some(start) = cursor {
-                    entry.first_row_id = Some(start);
-                    cursor = Some(
-                        start
-                            .checked_add(entry.data_file.record_count)
-                            .ok_or_else(|| IoError::data_corruption("Iceberg row ID overflow"))?,
-                    );
-                }
+            if entry.first_row_id.is_none()
+                && let Some(start) = cursor
+            {
+                entry.first_row_id = Some(start);
+                cursor = Some(
+                    start
+                        .checked_add(entry.data_file.record_count)
+                        .ok_or_else(|| IoError::data_corruption("Iceberg row ID overflow"))?,
+                );
             }
         } else {
             entry.first_row_id = None;
@@ -933,14 +933,12 @@ fn parse_manifest_file_reader<R: std::io::Read>(
         let fields: Vec<crate::iceberg::metadata::PartitionField> =
             serde_json::from_slice(spec).map_err(|e| IoError::data_corruption(e.to_string()))?;
         for field in fields {
-            if field.transform == "identity" || field.transform.starts_with("truncate[") {
-                if let Some(source) = schema.fields.iter().find(|s| s.id == field.source_id) {
-                    if let Ok(DataType::Decimal(p, s)) =
-                        crate::iceberg::metadata::iceberg_type_to_ir(&source.field_type)
-                    {
-                        decimal_partitions.insert(field.name, (p, s));
-                    }
-                }
+            if (field.transform == "identity" || field.transform.starts_with("truncate["))
+                && let Some(source) = schema.fields.iter().find(|s| s.id == field.source_id)
+                && let Ok(DataType::Decimal(p, s)) =
+                    crate::iceberg::metadata::iceberg_type_to_ir(&source.field_type)
+            {
+                decimal_partitions.insert(field.name, (p, s));
             }
         }
     }
@@ -972,32 +970,31 @@ fn parse_manifest_file_reader<R: std::io::Read>(
         let first_row_id = get_i64(&df_map, "first_row_id").or(legacy_first_row_id);
 
         let mut partition = HashMap::new();
-        if let Some(p_val) = df_map.get("partition") {
-            if let AvroValue::Record(p_fields) = unwrap_union(p_val) {
-                for (k, v) in p_fields {
-                    let v = unwrap_union(v);
-                    let value = match v {
-                        AvroValue::Decimal(d) => {
-                            let (p, s) = decimal_partitions.get(k).ok_or_else(|| {
-                                IoError::data_corruption("Missing decimal partition type")
-                            })?;
-                            let bytes = Vec::<u8>::try_from(d)
-                                .map_err(|e| IoError::data_corruption(e.to_string()))?;
-                            Some(
-                                goose_ir::decimal::checked(
-                                    goose_ir::decimal::from_be_bytes(&bytes)
-                                        .map_err(IoError::from)?,
-                                    *p,
-                                    *s,
-                                )
-                                .map_err(IoError::from)?,
+        if let Some(p_val) = df_map.get("partition")
+            && let AvroValue::Record(p_fields) = unwrap_union(p_val)
+        {
+            for (k, v) in p_fields {
+                let v = unwrap_union(v);
+                let value = match v {
+                    AvroValue::Decimal(d) => {
+                        let (p, s) = decimal_partitions.get(k).ok_or_else(|| {
+                            IoError::data_corruption("Missing decimal partition type")
+                        })?;
+                        let bytes = Vec::<u8>::try_from(d)
+                            .map_err(|e| IoError::data_corruption(e.to_string()))?;
+                        Some(
+                            goose_ir::decimal::checked(
+                                goose_ir::decimal::from_be_bytes(&bytes).map_err(IoError::from)?,
+                                *p,
+                                *s,
                             )
-                        }
-                        other => avro_to_scalar(other),
-                    };
-                    if value.is_some() || matches!(v, AvroValue::Null) {
-                        partition.insert(k.clone(), value);
+                            .map_err(IoError::from)?,
+                        )
                     }
+                    other => avro_to_scalar(other),
+                };
+                if value.is_some() || matches!(v, AvroValue::Null) {
+                    partition.insert(k.clone(), value);
                 }
             }
         }

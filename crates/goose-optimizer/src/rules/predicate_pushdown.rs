@@ -15,11 +15,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::col_ref;
-use goose_ir::combine_conjunction;
-use goose_ir::properties::LogicalProperties;
-use goose_ir::split_conjunction;
-use goose_ir::transform_expr_up;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnKey;
 use goose_ir::Expr;
@@ -27,6 +22,11 @@ use goose_ir::IrError;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Transformed;
+use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
+use goose_ir::properties::LogicalProperties;
+use goose_ir::split_conjunction;
+use goose_ir::transform_expr_up;
 
 mod offset;
 
@@ -159,12 +159,10 @@ fn push_node(
                     right,
                     ..
                 } = &node
-                {
-                    if let Some(folded) = fold_equalities(left, right, &schema)
+                    && let Some(folded) = fold_equalities(left, right, &schema)
                         .or_else(|| goose_ir::stats::merge_closed_ranges(left, right, &schema))
-                    {
-                        return Ok(Transformed::yes(folded));
-                    }
+                {
+                    return Ok(Transformed::yes(folded));
                 }
                 factor_common_conjuncts(node)
             })?;
@@ -577,22 +575,18 @@ fn push_filter_through(
                     if matches!(
                         *join_type,
                         JoinType::Inner | JoinType::Cross | JoinType::Left
-                    ) {
-                        if let Some(p) =
-                            side_predicate(&c, &columns.left, &columns.right, Some(schema))
-                        {
-                            pushed_any |= push_implied(left, p)?;
-                        }
+                    ) && let Some(p) =
+                        side_predicate(&c, &columns.left, &columns.right, Some(schema))
+                    {
+                        pushed_any |= push_implied(left, p)?;
                     }
                     if matches!(
                         *join_type,
                         JoinType::Inner | JoinType::Cross | JoinType::Right
-                    ) {
-                        if let Some(p) =
-                            side_predicate(&c, &columns.right, &columns.left, Some(schema))
-                        {
-                            pushed_any |= push_implied(right, p)?;
-                        }
+                    ) && let Some(p) =
+                        side_predicate(&c, &columns.right, &columns.left, Some(schema))
+                    {
+                        pushed_any |= push_implied(right, p)?;
                     }
                     keep_above.push(c);
                     continue;
@@ -832,16 +826,16 @@ pub(super) fn factor_common_conjuncts(mut expr: Expr) -> Result<Transformed<Expr
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::binary;
-    use goose_ir::col;
-    use goose_ir::col_typed;
-    use goose_ir::lit;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::Schema;
     use goose_ir::TableScanSpec;
     use goose_ir::WindowExpr;
     use goose_ir::WindowFunc;
+    use goose_ir::binary;
+    use goose_ir::col;
+    use goose_ir::col_typed;
+    use goose_ir::lit;
 
     use super::*;
 

@@ -20,11 +20,11 @@ use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::IoMorsel;
 
-use super::filter_lineage::column_index;
 use super::pipeline::PipelineSinkKind;
 use super::steps::PipelineSource;
 use super::steps::StreamStep;
 use crate::operators::hash_agg::HashAggMode;
+use crate::planner::filter_lineage::column_index;
 
 #[derive(Clone, Default)]
 struct Uses {
@@ -178,21 +178,20 @@ pub(super) fn apply(
             }
         };
     if fused {
-        use goose_ir::tree::transform_expr_down_infallible;
         use goose_ir::tree::Transformed;
+        use goose_ir::tree::transform_expr_down_infallible;
         if siblings {
             name.push_str(&format!(" [projected {} Variant leaves]", leaves.len()));
         }
         let mut rewrite = |expr: &mut Expr| {
             *expr = transform_expr_down_infallible(expr.take(), &mut |e| {
-                if let Some((root @ Expr::Column { .. }, path, text)) = e.exact_variant_path() {
-                    if let Some(i) = column_index(root, output_schema) {
-                        if let Some(n) = leaves.iter().position(|l| {
-                            l.output == i && l.text == text && l.path.as_ref() == path.as_slice()
-                        }) {
-                            return Transformed::yes(goose_ir::col_ref(schema.field(slots[n])));
-                        }
-                    }
+                if let Some((root @ Expr::Column { .. }, path, text)) = e.exact_variant_path()
+                    && let Some(i) = column_index(root, output_schema)
+                    && let Some(n) = leaves.iter().position(|l| {
+                        l.output == i && l.text == text && l.path.as_ref() == path.as_slice()
+                    })
+                {
+                    return Transformed::yes(goose_ir::col_ref(schema.field(slots[n])));
                 }
                 Transformed::no(e)
             })
@@ -208,12 +207,11 @@ pub(super) fn apply(
                 _ => {}
             }
         }
-        if !projected {
-            if let PipelineSinkKind::HashAgg(agg, _)
+        if !projected
+            && let PipelineSinkKind::HashAgg(agg, _)
             | PipelineSinkKind::HashAggStreamingPartial(agg, _) = sink
-            {
-                Arc::make_mut(agg).rewrite_inputs(rewrite);
-            }
+        {
+            Arc::make_mut(agg).rewrite_inputs(rewrite);
         }
         *output_schema = Arc::new(schema);
     }
@@ -241,10 +239,10 @@ pub(super) fn apply(
     match morsels {
         goose_vector::ScanMorsels::Fixed(morsels) => {
             for morsel in morsels {
-                if let IoMorsel::Custom(split) = morsel {
-                    if let Some(owned) = Arc::get_mut(split) {
-                        owned.project_variant_paths(&fields);
-                    }
+                if let IoMorsel::Custom(split) = morsel
+                    && let Some(owned) = Arc::get_mut(split)
+                {
+                    owned.project_variant_paths(&fields);
                 }
             }
         }

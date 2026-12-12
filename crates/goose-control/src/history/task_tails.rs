@@ -17,16 +17,16 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::io::{self};
 
+use goose_exec::ExecutionProfile;
+use goose_exec::ExecutionProfileNode;
+use goose_exec::ProfileOperatorKind as Kind;
 use goose_exec::metrics::tails::Attempt;
 use goose_exec::metrics::tails::Distribution;
 use goose_exec::metrics::tails::TaskStage;
 use goose_exec::metrics::tails::TaskTails;
-use goose_exec::ExecutionProfile;
-use goose_exec::ExecutionProfileNode;
-use goose_exec::ProfileOperatorKind as Kind;
 use serde::Serialize;
-use serde_json::json;
 use serde_json::Value;
+use serde_json::json;
 
 use super::ProfileNodeDto;
 use super::ShuffleProfileDto;
@@ -281,12 +281,12 @@ pub(super) fn limit_tree(root: &mut ProfileNodeDto) {
 
 #[cfg(test)]
 mod tests {
-    use goose_exec::metrics::shuffle::ShuffleEdge;
-    use goose_exec::metrics::shuffle::ShuffleMetric;
-    use goose_exec::metrics::shuffle::ShuffleProfile;
     use goose_exec::ExecutionProfile;
     use goose_exec::ExecutionProfileNode;
     use goose_exec::ProfileOperatorKind;
+    use goose_exec::metrics::shuffle::ShuffleEdge;
+    use goose_exec::metrics::shuffle::ShuffleMetric;
+    use goose_exec::metrics::shuffle::ShuffleProfile;
 
     use super::*;
     #[test]
@@ -360,10 +360,12 @@ mod tests {
             assert!(size(stage) + peers + 4 <= STAGE_BYTES);
         }
         assert_eq!(shuffle.edges.len(), 192);
-        assert!(shuffle
-            .edges
-            .iter()
-            .all(|e| e.counters.len() == counts.len()));
+        assert!(
+            shuffle
+                .edges
+                .iter()
+                .all(|e| e.counters.len() == counts.len())
+        );
     }
 
     #[test]

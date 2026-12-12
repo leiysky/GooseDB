@@ -21,29 +21,29 @@ use goose_ir::JoinType;
 use goose_ir::SortExpr;
 use goose_vector::RuntimeFilter;
 
+use super::join_build::BuiltJoin;
+use super::join_build::GraceProbeInput;
 use super::join_build::attach_built_join;
 use super::join_build::build_one_join;
 use super::join_build::execute_grace_join_step;
 use super::join_build::full_join_step;
-use super::join_build::BuiltJoin;
-use super::join_build::GraceProbeInput;
 use super::join_filters::detect_disjunctive_left_semi_filter;
 use super::join_filters::sibling_filters;
 use super::plan_is_simple_single_stage;
 use super::scheduling::run_driver_tasks;
 use super::source::build_pipeline_source;
 use super::stage::seal_pipeline_output;
-use crate::engine::filter_lineage;
-use crate::engine::plan_base_rows;
+use crate::engine::ExecutionContext;
 use crate::engine::semi;
-use crate::engine::steps::coerce_join_key;
-use crate::engine::steps::try_push_simple_step;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
-use crate::engine::ExecutionContext;
+use crate::engine::steps::coerce_join_key;
+use crate::engine::steps::try_push_simple_step;
 use crate::error::ExecError;
 use crate::operators::hash_join::RF_MAX_SELECTIVITY;
 use crate::planner::PhysicalPlan;
+use crate::planner::cardinality::plan_base_rows;
+use crate::planner::filter_lineage;
 
 pub(in crate::engine) fn decompose_pipeline<'plan>(
     plan: &'plan PhysicalPlan,
@@ -66,40 +66,39 @@ pub(super) fn decompose_for_sink<'plan>(
     loop {
         // A reversed semi join materializes its own probe side. Keep incoming
         // scan filters on the ordinary pipeline, including mandatory elisions.
-        if runtime_filters.is_empty() && !crossed_mark {
-            if let PhysicalPlan::HashJoin {
+        if runtime_filters.is_empty()
+            && !crossed_mark
+            && let PhysicalPlan::HashJoin {
                 build_side: crate::planner::BuildSide::Left(build),
                 join_type,
                 ..
             } = plan
-            {
-                use crate::planner::LeftBuild;
-                let admitted = match build {
-                    LeftBuild::Witness(spec) => crate::engine::witness::admitted(spec, ctx),
-                    LeftBuild::Membership { replay_bytes, .. } => {
-                        ctx.spill_runtime.is_none()
-                            || ctx
-                                .memory_pool
-                                .as_ref()
-                                .is_none_or(|p| *replay_bytes <= p.available_bytes() / 2)
-                    }
-                };
-                if !admitted {
-                    let _event = goose_ir::timeline::phase(
-                        "candidate build fallback: insufficient headroom",
-                    );
+        {
+            use crate::planner::LeftBuild;
+            let admitted = match build {
+                LeftBuild::Witness(spec) => crate::engine::witness::admitted(spec, ctx),
+                LeftBuild::Membership { replay_bytes, .. } => {
+                    ctx.spill_runtime.is_none()
+                        || ctx
+                            .memory_pool
+                            .as_ref()
+                            .is_none_or(|p| *replay_bytes <= p.available_bytes() / 2)
                 }
-                // An enclosing join that may itself publish selective filters while
-                // its build runs below stays on the ordinary grouped pipeline. Plain
-                // unfiltered dimension lookups (e.g. `nation` in TPC-H Q10) or
-                // left outer joins do not emit selective filters onto the probe side
-                // and should not block a grouped-probe membership filter.
-                let nested_grouped = *join_type == JoinType::Inner
-                    && rev_nodes.iter().any(|node| enclosing_join_may_filter(node));
-                if admitted && !nested_grouped {
-                    preserved_build = Some(build);
-                    break;
-                }
+            };
+            if !admitted {
+                let _event =
+                    goose_ir::timeline::phase("candidate build fallback: insufficient headroom");
+            }
+            // An enclosing join that may itself publish selective filters while
+            // its build runs below stays on the ordinary grouped pipeline. Plain
+            // unfiltered dimension lookups (e.g. `nation` in TPC-H Q10) or
+            // left outer joins do not emit selective filters onto the probe side
+            // and should not block a grouped-probe membership filter.
+            let nested_grouped = *join_type == JoinType::Inner
+                && rev_nodes.iter().any(|node| enclosing_join_may_filter(node));
+            if admitted && !nested_grouped {
+                preserved_build = Some(build);
+                break;
             }
         }
         if crate::engine::ordered_range(plan, ctx) {
@@ -151,7 +150,7 @@ pub(super) fn decompose_for_sink<'plan>(
         .iter()
         .any(|node| matches!(node, PhysicalPlan::HashJoin { .. }));
     let grouped = (has_join || !runtime_filters.is_empty())
-        .then(|| filter_lineage::grouped_columns(plan, ctx))
+        .then(|| filter_lineage::grouped_columns(plan, ctx.catalog))
         .flatten();
     let (scan_proj_schema, scan_table_source) = match plan {
         PhysicalPlan::Scan { spec } => (
@@ -186,8 +185,12 @@ pub(super) fn decompose_for_sink<'plan>(
     }
     let keep_keys_for_preceding = |rev_idx: usize| {
         rev_idx > 0
-            && filter_lineage::preceding_build_key(rev_nodes[rev_idx - 1], rev_nodes[rev_idx], ctx)
-                .is_some()
+            && filter_lineage::preceding_build_key(
+                rev_nodes[rev_idx - 1],
+                rev_nodes[rev_idx],
+                ctx.catalog,
+            )
+            .is_some()
     };
     if !small_joins.is_empty() {
         let built = run_driver_tasks(
@@ -251,7 +254,7 @@ pub(super) fn decompose_for_sink<'plan>(
         // join spills, preserving soundness even for volatile or one-shot inputs.
         let next_idx = spec.rev_idx + 1;
         let target = rev_nodes.get(next_idx).and_then(|next| {
-            filter_lineage::preceding_build_key(rev_nodes[spec.rev_idx], next, ctx)
+            filter_lineage::preceding_build_key(rev_nodes[spec.rev_idx], next, ctx.catalog)
         });
         if let Some((field, source)) = target {
             // The early build still receives compatible filters from completed
@@ -294,26 +297,24 @@ pub(super) fn decompose_for_sink<'plan>(
         built_joins[spec.rev_idx] = Some(build(spec, &built_joins, incoming)?);
     }
     for (rev_idx, built) in built_joins.iter_mut().enumerate() {
-        if let Some(BuiltJoin::Full { table, .. }) = built {
-            if let Some(ht) = Arc::get_mut(table) {
-                if let PhysicalPlan::HashJoin {
-                    left, right, on, ..
-                } = rev_nodes[rev_idx]
-                {
-                    let left_schema = left.schema();
-                    let right_schema = right.schema();
-                    if let Ok(probe_types) = on
-                        .iter()
-                        .map(|(l, r)| {
-                            coerce_join_key(l, &left_schema, r, &right_schema)
-                                .0
-                                .data_type(&left_schema)
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                    {
-                        ht.release_redundant_keys(&probe_types);
-                    }
-                }
+        if let Some(BuiltJoin::Full { table, .. }) = built
+            && let Some(ht) = Arc::get_mut(table)
+            && let PhysicalPlan::HashJoin {
+                left, right, on, ..
+            } = rev_nodes[rev_idx]
+        {
+            let left_schema = left.schema();
+            let right_schema = right.schema();
+            if let Ok(probe_types) = on
+                .iter()
+                .map(|(l, r)| {
+                    coerce_join_key(l, &left_schema, r, &right_schema)
+                        .0
+                        .data_type(&left_schema)
+                })
+                .collect::<Result<Vec<_>, _>>()
+            {
+                ht.release_redundant_keys(&probe_types);
             }
         }
     }

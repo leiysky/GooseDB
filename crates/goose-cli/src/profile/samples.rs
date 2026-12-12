@@ -23,8 +23,8 @@ use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
 
-use serde_json::json;
 use serde_json::Value;
+use serde_json::json;
 
 fn invalid(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)

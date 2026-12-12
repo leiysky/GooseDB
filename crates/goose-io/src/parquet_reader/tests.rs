@@ -15,13 +15,13 @@
 use goose_ir::BinaryOp;
 use goose_ir::ScalarValue;
 
+use super::filter::FilterStage;
 use super::filter::defer_sparse_stage;
 use super::filter::estimate_cmp_rg_selectivity;
 use super::filter::estimate_rf_rg_selectivity;
 use super::filter::is_unprojected_advisory_stage;
 use super::filter::reorder_stages_with_feedback;
 use super::filter::scan_runtime_filters;
-use super::filter::FilterStage;
 use crate::parquet_decoder::EarlyPredicate;
 use crate::runtime_filter::RuntimeFilter;
 use crate::stats::ColumnStats;
@@ -126,16 +126,18 @@ fn byte_domain_accounts_for_mixed_lengths_across_row_groups() {
         ByteDomain::default().add(&empty, 10, 2).unwrap().ndv(),
         Some(3)
     );
-    assert!(ByteDomain::default()
-        .add(
-            &ColumnStats {
-                null_count: None,
-                ..empty
-            },
-            10,
-            2
-        )
-        .is_none());
+    assert!(
+        ByteDomain::default()
+            .add(
+                &ColumnStats {
+                    null_count: None,
+                    ..empty
+                },
+                10,
+                2
+            )
+            .is_none()
+    );
 }
 
 #[test]
@@ -526,11 +528,11 @@ fn online_feedback_reorders_filter_stages_and_disables_ineffective_advisory_rf()
 fn hive_schema_union_widens_before_filtering_hidden_columns() {
     use std::sync::Arc;
 
-    use goose_ir::col;
-    use goose_ir::lit;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::Schema;
+    use goose_ir::col;
+    use goose_ir::lit;
     use goose_vector::RowVector;
     use goose_vector::Vector;
 
@@ -833,8 +835,8 @@ fn on_disk_bloom_bails_out_on_unproductive_column_and_keeps_productive_column() 
     use parquet::file::properties::WriterProperties;
 
     use super::bloom;
-    use crate::parquet_decoder::EarlyPredicate;
     use crate::TableSource;
+    use crate::parquet_decoder::EarlyPredicate;
 
     const GROUPS: usize = 32;
     let path = std::env::temp_dir().join(format!("{}.parquet", crate::new_run_id()));
@@ -1034,10 +1036,12 @@ fn bounded_sparse_domains_reject_only_complete_signed_intervals() {
         Some(ScalarValue::Date32(2))
     )));
     assert!(filter.sorted_integer_keys(&DataType::Date32).is_none());
-    assert!(filter
-        .with_logical_type(DataType::Date32)
-        .sorted_integer_keys(&DataType::Int64)
-        .is_none());
+    assert!(
+        filter
+            .with_logical_type(DataType::Date32)
+            .sorted_integer_keys(&DataType::Int64)
+            .is_none()
+    );
 }
 
 #[test]
@@ -2209,11 +2213,11 @@ fn remote_opens_skip_size_probes_and_read_every_row() {
     use parquet::file::writer::SerializedFileWriter;
     use parquet::schema::parser::parse_message_type;
 
+    use crate::ObjectStore;
+    use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
     use crate::object_store::request_log::Request;
     use crate::object_store::request_log::RequestLogStore;
-    use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
     use crate::table_source::TableSource;
-    use crate::ObjectStore;
 
     const ROWS: i64 = 20_000;
     let object = |footer_padding: usize| -> bytes::Bytes {
@@ -2352,23 +2356,23 @@ mod object_store_scan {
     use arrow_schema::DataType as ArrowType;
     use arrow_schema::Field as ArrowField;
     use arrow_schema::Schema as ArrowSchema;
-    use goose_ir::col;
-    use goose_ir::lit;
     use goose_ir::BinaryOp;
     use goose_ir::Expr;
     use goose_ir::ScalarValue;
+    use goose_ir::col;
+    use goose_ir::lit;
     use parquet::arrow::ArrowWriter;
     use parquet::file::properties::WriterProperties;
 
-    use super::super::page_index::ADAPTIVE_BAILOUT_PROBES;
     use super::super::ParquetTableSource;
+    use super::super::page_index::ADAPTIVE_BAILOUT_PROBES;
+    use crate::ObjectStore;
+    use crate::ObjectStoreScanOptions;
     use crate::object_store::request_log::Request;
     use crate::object_store::request_log::RequestLogStore;
     use crate::parquet_decoder::EarlyPredicate;
     use crate::table_source::AdaptiveFilterFeedback;
     use crate::table_source::TableSource;
-    use crate::ObjectStore;
-    use crate::ObjectStoreScanOptions;
 
     fn write_groups(
         fields: Vec<ArrowField>,
@@ -2726,13 +2730,9 @@ mod object_store_scan {
                         (0..ROWS).map(|row| (rg * ROWS + row) as i64),
                     )),
                     Arc::new(StringArray::from_iter_values((0..ROWS).map(|_| "X"))),
-                    Arc::new(StringArray::from_iter_values((0..ROWS).map(|row| {
-                        if matches(row) {
-                            "Y"
-                        } else {
-                            "Z"
-                        }
-                    }))),
+                    Arc::new(StringArray::from_iter_values(
+                        (0..ROWS).map(|row| if matches(row) { "Y" } else { "Z" }),
+                    )),
                 ]
             })
             .collect();

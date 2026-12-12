@@ -25,9 +25,6 @@ mod window;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::col_ref;
-use goose_ir::col_with_id;
-use goose_ir::transform_expr_up;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnKey;
 use goose_ir::CteDef;
@@ -37,6 +34,9 @@ use goose_ir::IrError;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::col_ref;
+use goose_ir::col_with_id;
+use goose_ir::transform_expr_up;
 
 use super::bindings::substitute_by_key;
 use crate::OptimizerRule;

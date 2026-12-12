@@ -38,19 +38,17 @@ mod table;
 
 use std::sync::Arc;
 
-pub(crate) use adaptive::run_partition_merge_tasks;
 pub use adaptive::DriverAggState;
+pub(crate) use adaptive::run_partition_merge_tasks;
 use adaptive::*;
+pub use exec::HashAggExec;
+pub(crate) use exec::Ingest;
 #[cfg(test)]
 use exec::compute_local_spill_threshold;
 #[cfg(test)]
 use exec::est_agg_entry_bytes;
 #[cfg(test)]
 use exec::should_use_radix_scatter;
-pub use exec::HashAggExec;
-pub(crate) use exec::Ingest;
-use goose_ir::types::canonical_f32_bits;
-use goose_ir::types::canonical_f64_bits;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -58,6 +56,8 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::types::canonical_f32_bits;
+use goose_ir::types::canonical_f64_bits;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
@@ -82,7 +82,56 @@ use crate::metrics::OperatorMetrics;
 
 /// Processes a fully merged batch on its partition's finalization thread. Returning
 /// a batch retains it in partition order; returning None consumes it completely.
-pub(crate) type FinalGroupSink<'a> = &'a (dyn Fn(
+pub(crate) type FinalGroupSink<'a> = &'a (
+        dyn Fn(
     goose_vector::RowVector,
 ) -> exn::Result<Option<goose_vector::RowVector>, crate::ExecError>
-         + Sync);
+            + Sync
+    );
+
+/// Decodes a dictionary-encoded group key column (`UInt8`/`UInt16`/`UInt32` codes or NULL
+/// constant) back into a `Vector::Dictionary` backed by `labels`.
+pub(crate) fn decode_dict_column(
+    column: &Vector,
+    labels: &Arc<Vector>,
+) -> exn::Result<Arc<Vector>, crate::ExecError> {
+    if matches!(column, Vector::Constant(c) if c.value.is_null()) {
+        return Ok(Arc::new(Vector::new_constant(
+            ScalarValue::Null(DataType::Utf8),
+            column.len(),
+        )));
+    }
+    let (values, nulls) = widen_dict_indices(column)?;
+    Ok(Arc::new(Vector::Dictionary(
+        goose_vector::DictionaryVector {
+            indices: values,
+            values: Arc::clone(labels),
+            nulls,
+        },
+    )))
+}
+
+fn widen_dict_indices(
+    column: &Vector,
+) -> exn::Result<(goose_vector::AlignedBuffer<u32>, Option<Bitmap>), crate::ExecError> {
+    match column.to_flat() {
+        FlatVector::UInt8 { values, nulls } => {
+            let mut out = MutableBuffer::<u32>::with_capacity(values.len());
+            for &v in values.as_slice() {
+                out.push(u32::from(v));
+            }
+            Ok((out.freeze(), nulls))
+        }
+        FlatVector::UInt16 { values, nulls } => {
+            let mut out = MutableBuffer::<u32>::with_capacity(values.len());
+            for &v in values.as_slice() {
+                out.push(u32::from(v));
+            }
+            Ok((out.freeze(), nulls))
+        }
+        FlatVector::UInt32 { values, nulls } => Ok((values, nulls)),
+        _ => Err(exn::Exn::new(crate::ExecError::internal(
+            "invalid dictionary group ID type",
+        ))),
+    }
+}

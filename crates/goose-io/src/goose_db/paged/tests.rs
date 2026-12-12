@@ -25,22 +25,22 @@ use goose_vector::Vector;
 use super::bitpack::compress_page;
 use super::bitpack::encode_null_header;
 use super::decode::decode_byte_stream_split;
-use super::encode::write_u64_column;
 use super::encode::IntLikeKind;
+use super::encode::write_u64_column;
 use super::encode_bytes::encode_utf8_plain_body;
 use super::*;
 use crate::adaptive_encoder::EncoderProfile;
-use crate::goose_db::codec::CodecChoice;
-use crate::goose_db::codec::ColumnCodec;
-use crate::goose_db::codec::DEFAULT_ZSTD_LEVEL;
-use crate::goose_db::encoding::EncodingChoice;
 use crate::goose_db::GooseColumnWriteOptions;
 use crate::goose_db::GooseDb;
 use crate::goose_db::GooseFileWriter;
 use crate::goose_db::GooseWriteOptions;
 use crate::goose_db::StorageCredentials;
-use crate::parquet_decoder::eval_early_predicates;
+use crate::goose_db::codec::CodecChoice;
+use crate::goose_db::codec::ColumnCodec;
+use crate::goose_db::codec::DEFAULT_ZSTD_LEVEL;
+use crate::goose_db::encoding::EncodingChoice;
 use crate::parquet_decoder::EarlyPredicate;
+use crate::parquet_decoder::eval_early_predicates;
 
 /// Decodes every page of a written column, through both the full and selective decoders.
 fn decode_column(
@@ -891,9 +891,11 @@ fn pfor_page_predicates_match_decoded_evaluation() {
     ]);
     let mut scratch = PageDecodeScratch::new();
     let pages = column_pages(&bytes, &meta);
-    assert!(pages
-        .iter()
-        .all(|(entry, _)| entry.encoding == PageEncoding::PforFastLanes1024));
+    assert!(
+        pages
+            .iter()
+            .all(|(entry, _)| entry.encoding == PageEncoding::PforFastLanes1024)
+    );
     for (entry, raw) in &pages {
         let page = decode_v2_page(raw, entry, &field, false, None, None, &mut scratch).unwrap();
         let rows = entry.num_rows as usize;

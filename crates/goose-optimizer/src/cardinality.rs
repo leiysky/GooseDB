@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub use goose_ir::stats::CardinalityEstimate;
 pub use goose_ir::stats::cardinality::estimate_cardinality;
 pub(crate) use goose_ir::stats::cardinality::estimate_cardinality_with_ctes;
 pub(crate) use goose_ir::stats::cardinality::key_ndv_expr_with_ctes;
 pub use goose_ir::stats::estimate_predicate_selectivity;
 pub(crate) use goose_ir::stats::extra_key_selectivity;
-pub use goose_ir::stats::CardinalityEstimate;
 
 #[cfg(test)]
 mod tests {
@@ -52,8 +52,8 @@ mod tests {
     use crate::test_utils::MockStats;
     #[test]
     fn groups_from_a_join_are_bounded_by_the_source_domain_and_padding() {
-        use goose_ir::col_ref;
         use goose_ir::TableStatistics;
+        use goose_ir::col_ref;
 
         use crate::test_utils::join;
         use crate::test_utils::scan;
@@ -122,10 +122,10 @@ mod tests {
 
     #[test]
     fn group_certificates_follow_scan_occurrences_and_exclude_unnest_elements() {
-        use goose_ir::col_ref;
-        use goose_ir::lit;
         use goose_ir::DataType;
         use goose_ir::Field;
+        use goose_ir::col_ref;
+        use goose_ir::lit;
 
         use crate::test_utils::join;
         use crate::test_utils::scan;
@@ -192,12 +192,12 @@ mod tests {
 
     #[test]
     fn bounded_stats_apply_to_stacked_scan_filters_and_projected_cte_columns() {
-        use goose_ir::col_ref;
-        use goose_ir::lit;
         use goose_ir::CteDef;
         use goose_ir::DataType;
         use goose_ir::Field;
         use goose_ir::ScalarValue;
+        use goose_ir::col_ref;
+        use goose_ir::lit;
         let stats = MockStats {
             column: Some((
                 "origin",
@@ -331,10 +331,10 @@ mod tests {
 
     #[test]
     fn column_origin_stops_at_a_filter_on_its_key() {
-        use goose_ir::col_ref;
-        use goose_ir::lit;
         use goose_ir::DataType;
         use goose_ir::Field;
+        use goose_ir::col_ref;
+        use goose_ir::lit;
 
         let key = Field::new("k", DataType::Int64, false).with_id(goose_ir::next_column_id());
         let other = Field::new("v", DataType::Int64, false).with_id(goose_ir::next_column_id());
@@ -369,10 +369,10 @@ mod tests {
 
     #[test]
     fn distinct_aggregate_and_join_resolve_cte_key_domains() {
-        use goose_ir::col_ref;
         use goose_ir::CteDef;
         use goose_ir::DataType;
         use goose_ir::Field;
+        use goose_ir::col_ref;
 
         let left_key = Field::new("k", DataType::Int64, false).with_id(goose_ir::next_column_id());
         let right_key = Field::new("k", DataType::Int64, false).with_id(goose_ir::next_column_id());
@@ -443,9 +443,9 @@ mod tests {
 
     #[test]
     fn leaf_estimates_follow_external_cte_definitions_and_nested_aliases() {
-        use goose_ir::col_ref;
         use goose_ir::DataType;
         use goose_ir::Field;
+        use goose_ir::col_ref;
 
         let raw = Field::new("k", DataType::Int64, false).with_id(goose_ir::next_column_id());
         let output =
@@ -502,10 +502,10 @@ mod tests {
     }
     #[test]
     fn foreign_key_overlap_requires_filtered_key_and_bounds_the_fact() {
-        use goose_ir::col;
         use goose_ir::DataType;
         use goose_ir::Field;
         use goose_ir::TableScanSpec;
+        use goose_ir::col;
         let stats = MockStats::default().with_ndvs([
             ("fact", "k", 100),
             ("unique", "k", 10_000),
@@ -536,20 +536,22 @@ mod tests {
             Some(4_000.)
         );
         assert!(foreign_key_estimate(fact, (&n, &key, dim), 400., &stats).is_none());
-        assert!(foreign_key_estimate(
-            fact,
-            (
-                &d,
-                &key,
-                CardinalityEstimate {
-                    est_rows: 10_000.,
-                    ..dim
-                }
-            ),
-            400_000.,
-            &stats
-        )
-        .is_none());
+        assert!(
+            foreign_key_estimate(
+                fact,
+                (
+                    &d,
+                    &key,
+                    CardinalityEstimate {
+                        est_rows: 10_000.,
+                        ..dim
+                    }
+                ),
+                400_000.,
+                &stats
+            )
+            .is_none()
+        );
     }
 
     #[test]

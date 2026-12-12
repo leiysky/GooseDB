@@ -15,8 +15,8 @@
 use std::fmt;
 
 use exn::Exn;
-use goose_control::error::ErrorDetailDto;
 use goose_control::ControlError;
+use goose_control::error::ErrorDetailDto;
 use goose_exec::DistributedError;
 use goose_io::IoError;
 use goose_ir::ErrorCode;
@@ -110,38 +110,38 @@ impl CliError {
             });
         let mut result = Self::new(err.code, err.message.clone())
             .with_detail(ErrorDetailDto::from_report(&report));
-        if let Some(reason) = &err.sql_error {
-            if let Some(location) = goose_control::error::SqlLocation::from_sql(reason) {
-                let message = reason.diagnostic.map_or_else(
-                    || reason.message.clone(),
-                    |d| format!("[{}] {}", d.id(), reason.message),
-                );
-                result.sql = Some(Box::new(crate::diagnostic::SqlDiagnostic {
-                    message,
-                    location,
-                }));
-            }
+        if let Some(reason) = &err.sql_error
+            && let Some(location) = goose_control::error::SqlLocation::from_sql(reason)
+        {
+            let message = reason.diagnostic.map_or_else(
+                || reason.message.clone(),
+                |d| format!("[{}] {}", d.id(), reason.message),
+            );
+            result.sql = Some(Box::new(crate::diagnostic::SqlDiagnostic {
+                message,
+                location,
+            }));
         }
         err.raise(result)
     }
 
     pub fn with_remote_location(mut self, body: &serde_json::Value) -> Self {
-        if let Some(site) = body.get("sql_location") {
-            if let Ok(location) = serde::Deserialize::deserialize(site) {
-                self.sql = Some(Box::new(crate::diagnostic::SqlDiagnostic {
-                    message: crate::diagnostic::remote_title(&self.message).to_owned(),
-                    location,
-                }));
-            }
+        if let Some(site) = body.get("sql_location")
+            && let Ok(location) = serde::Deserialize::deserialize(site)
+        {
+            self.sql = Some(Box::new(crate::diagnostic::SqlDiagnostic {
+                message: crate::diagnostic::remote_title(&self.message).to_owned(),
+                location,
+            }));
         }
         self
     }
 
     pub fn with_remote_detail(mut self, body: &serde_json::Value) -> Self {
-        if let Some(raw) = body.get("error_detail") {
-            if let Ok(detail) = serde::Deserialize::deserialize(raw) {
-                self.detail = Some(Box::new(detail));
-            }
+        if let Some(raw) = body.get("error_detail")
+            && let Ok(detail) = serde::Deserialize::deserialize(raw)
+        {
+            self.detail = Some(Box::new(detail));
         }
         self
     }

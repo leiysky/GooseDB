@@ -36,11 +36,11 @@ use goose_vector::Vector;
 
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
+use crate::glob_hive::ExpandedFile;
+use crate::glob_hive::HivePartitionSpec;
 use crate::glob_hive::discover_hive_partitions;
 use crate::glob_hive::expand_locations_with_roots;
 use crate::glob_hive::is_text_data_extension;
-use crate::glob_hive::ExpandedFile;
-use crate::glob_hive::HivePartitionSpec;
 use crate::local_io::AdmittedFile;
 use crate::object_store::ObjectStore;
 use crate::object_store::ObjectStoreChunkReader;
@@ -50,10 +50,10 @@ use crate::table_source::CustomMorsel;
 use crate::table_source::IoMorsel;
 use crate::table_source::ScanPlanStats;
 use crate::table_source::TableSource;
-use crate::text_stream::read_prefix;
+use crate::text_stream::MAX_TEXT_RECORD_BYTES;
 use crate::text_stream::TextCompression;
 use crate::text_stream::TextRecords;
-use crate::text_stream::MAX_TEXT_RECORD_BYTES;
+use crate::text_stream::read_prefix;
 
 mod column;
 mod csv;
@@ -65,16 +65,16 @@ mod sample;
 #[cfg(test)]
 mod tests;
 
+use csv::CsvCursor;
+use csv::CsvRecord;
 use csv::compute_quote_safe_csv_stripes_streaming;
 use csv::csv_columns;
 use csv::map_csv_headers;
 use csv::normalize_csv_names;
 use csv::sniff_delimiter;
-use csv::CsvCursor;
-use csv::CsvRecord;
+use infer::SampleField;
 use infer::infer_schema_from_sample;
 use infer::sample_schema;
-use infer::SampleField;
 use jsonl::read_jsonl_aligned_stripe;
 
 /// Default byte-range stripe size for parallel CSV/TSV/JSONL scans (16 MiB).
@@ -97,10 +97,19 @@ fn is_stdin_path(path: &Path) -> bool {
         [std::path::Component::RootDir, Normal(dev), Normal(stdin)] => {
             dev == &"dev" && stdin == &"stdin"
         }
-        [std::path::Component::RootDir, Normal(dev), Normal(fd), Normal(number)] => {
-            dev == &"dev" && fd == &"fd" && number == &"0"
-        }
-        [std::path::Component::RootDir, Normal(proc), Normal(process), Normal(fd), Normal(number)] => {
+        [
+            std::path::Component::RootDir,
+            Normal(dev),
+            Normal(fd),
+            Normal(number),
+        ] => dev == &"dev" && fd == &"fd" && number == &"0",
+        [
+            std::path::Component::RootDir,
+            Normal(proc),
+            Normal(process),
+            Normal(fd),
+            Normal(number),
+        ] => {
             proc == &"proc"
                 && fd == &"fd"
                 && number == &"0"
@@ -1188,7 +1197,6 @@ impl TableSource for TextTableSource {
     }
 
     fn encode_stage_source(&self, filters: &[Expr]) -> exn::Result<Option<Vec<u8>>, IoError> {
-        use crate::stage_scan::encode_io_stage_scan;
         use crate::stage_scan::IoStageScanPayload;
         use crate::stage_scan::TextStageFile;
         use crate::stage_scan::TextStageScan;
@@ -1196,6 +1204,7 @@ impl TableSource for TextTableSource {
         use crate::stage_scan::WireScalar;
         use crate::stage_scan::WireSchema;
         use crate::stage_scan::WireTextFormat;
+        use crate::stage_scan::encode_io_stage_scan;
 
         if !self.supports_distributed_scan() {
             return Ok(None);
@@ -1499,10 +1508,10 @@ impl TableSource for TextTableSource {
                 count: tm.file_col_count,
             });
             let mut fields = CsvRecord::default();
-            if let Some(prefix) = &tm.csv_prefix {
-                if !output.csv_records(prefix, &mut fields, &mut columns)? {
-                    return Ok(());
-                }
+            if let Some(prefix) = &tm.csv_prefix
+                && !output.csv_records(prefix, &mut fields, &mut columns)?
+            {
+                return Ok(());
             }
             if !output.csv_records(raw, &mut fields, &mut columns)? {
                 return Ok(());
@@ -1677,22 +1686,22 @@ impl<'a> TextOutput<'a> {
     ) -> exn::Result<bool, IoError> {
         let options = &self.morsel.options;
         let delimiter = options.delimiter_for(self.morsel.format);
-        if let Some(columns) = columns.as_ref() {
-            if delimiter.is_ascii() && !data.contains(&options.quote) {
-                if let Ok(text) = std::str::from_utf8(data) {
-                    return csv::plain_records(text, delimiter, |start, ends, bytes| {
-                        self.csv_row(
-                            ends.len(),
-                            |i| {
-                                let from = if i == 0 { start } else { ends[i - 1] + 1 };
-                                Ok((&text[from..ends[i]], false))
-                            },
-                            columns,
-                            bytes,
-                        )
-                    });
-                }
-            }
+        if let Some(columns) = columns.as_ref()
+            && delimiter.is_ascii()
+            && !data.contains(&options.quote)
+            && let Ok(text) = std::str::from_utf8(data)
+        {
+            return csv::plain_records(text, delimiter, |start, ends, bytes| {
+                self.csv_row(
+                    ends.len(),
+                    |i| {
+                        let from = if i == 0 { start } else { ends[i - 1] + 1 };
+                        Ok((&text[from..ends[i]], false))
+                    },
+                    columns,
+                    bytes,
+                )
+            });
         }
         let mut cursor = CsvCursor::new(data, delimiter, options);
         cursor.pos = 0; // Framing has already removed the initial file BOM.

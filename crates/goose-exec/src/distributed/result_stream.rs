@@ -15,27 +15,27 @@
 use std::io;
 use std::net::Shutdown;
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
-use goose_vector::decode_row_vector_chunk;
-use goose_vector::row_vector_chunk_decode_reservation;
 use goose_vector::GooseFrame;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVectorChunkEncoder;
+use goose_vector::decode_row_vector_chunk;
+use goose_vector::row_vector_chunk_decode_reservation;
 use parking_lot::Mutex;
 
+use super::DistributedError;
 use super::protocol::ChunkPayload;
 use super::protocol::WireMessage;
 use super::transport::read_frame_bounded;
 use super::transport::write_frame;
-use super::DistributedError;
-use crate::engine::RootOutput;
 use crate::ExecError;
 use crate::MemoryPool;
 use crate::MemoryReservation;
+use crate::engine::RootOutput;
 
 const TARGET_BYTES: usize = 1 << 20;
 
@@ -162,7 +162,7 @@ fn wait_credit(
                         | io::ErrorKind::Interrupted
                 ) =>
             {
-                continue
+                continue;
             }
             Err(e) => exn::bail!(DistributedError::transport(e.to_string())),
         }
@@ -245,11 +245,13 @@ mod tests {
             .unwrap();
             let error = sink(batch).unwrap_err();
             assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
-            assert!(write_frame(
-                &mut terminal,
-                &WireMessage::error(error.code, error.message.clone())
-            )
-            .is_err());
+            assert!(
+                write_frame(
+                    &mut terminal,
+                    &WireMessage::error(error.code, error.message.clone())
+                )
+                .is_err()
+            );
         });
         assert!(matches!(
             read_frame_bounded(&mut consumer, 1 << 20, Duration::from_secs(3)).unwrap(),

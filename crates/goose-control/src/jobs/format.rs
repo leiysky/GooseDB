@@ -49,10 +49,10 @@ impl Format {
                 let mime = parts.next()?.trim().to_ascii_lowercase();
                 let mut quality = 1.;
                 for p in parts {
-                    if let Some((k, v)) = p.trim().split_once('=') {
-                        if k.eq_ignore_ascii_case("q") {
-                            quality = v.parse::<f32>().ok()?;
-                        }
+                    if let Some((k, v)) = p.trim().split_once('=')
+                        && k.eq_ignore_ascii_case("q")
+                    {
+                        quality = v.parse::<f32>().ok()?;
                     }
                 }
                 (0.0..=1.)

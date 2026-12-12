@@ -17,13 +17,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fastant::Instant;
+use goose_bench::BenchError;
 use goose_bench::next_arg;
 use goose_bench::parse_next_arg;
-use goose_bench::BenchError;
 use goose_dataframe::SessionContext;
 use goose_dataframe::SqlOutput;
 use goose_exec::ExecutionConfig;
-use goose_io::discover_parquet_files;
 use goose_io::CoalesceOptions;
 use goose_io::IcebergTableSource;
 use goose_io::ObjectStore;
@@ -36,9 +35,10 @@ use goose_io::SimulatedObjectStoreConfig;
 use goose_io::SinkCommitSummary;
 use goose_io::StreamingParquetWriter;
 use goose_io::TableSource;
+use goose_io::discover_parquet_files;
+use goose_ir::ScalarValue;
 use goose_ir::col;
 use goose_ir::lit;
-use goose_ir::ScalarValue;
 use goose_vector::RowVector;
 use serde::Serialize;
 
@@ -84,7 +84,7 @@ struct PosixRusage {
     _rest: [i64; 13],
 }
 
-extern "C" {
+unsafe extern "C" {
     fn getrusage(who: i32, usage: *mut PosixRusage) -> i32;
 }
 
@@ -790,13 +790,15 @@ fn extract_count_and_sum(rows: &[Vec<ScalarValue>]) -> exn::Result<(i64, i64), B
     let cnt = match rows[0][0] {
         ScalarValue::Int64(v) => v,
         ref other => {
-            return Err(BenchError::internal(format!("Expected Int64 count, got {other:?}")).into())
+            return Err(
+                BenchError::internal(format!("Expected Int64 count, got {other:?}")).into(),
+            );
         }
     };
     let rev = match rows[0][1] {
         ScalarValue::Int64(v) => v,
         ref other => {
-            return Err(BenchError::internal(format!("Expected Int64 sum, got {other:?}")).into())
+            return Err(BenchError::internal(format!("Expected Int64 sum, got {other:?}")).into());
         }
     };
     Ok((cnt, rev))
@@ -1218,12 +1220,12 @@ fn main() -> exn::Result<(), BenchError> {
     println!("================================================================================");
 
     if let Some(json_path) = &args.json_out {
-        if let Some(parent) = json_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    BenchError::internal(format!("Failed to create dir {}: {e}", parent.display()))
-                })?;
-            }
+        if let Some(parent) = json_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                BenchError::internal(format!("Failed to create dir {}: {e}", parent.display()))
+            })?;
         }
         let report = FullEtlBenchReport {
             sf: args.sf,

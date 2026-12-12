@@ -24,24 +24,25 @@ use goose_vector::Bitmap;
 #[cfg(test)]
 use goose_vector::StringView;
 
-#[cfg(test)]
-use super::bitpack::compress_page;
-#[cfg(test)]
-use super::bitpack::encode_null_header;
-use super::encode::page_len;
-#[cfg(test)]
-use super::encode::write_block_span;
-use super::encode::PageSink;
-#[cfg(test)]
-use super::encode::PagedColumnWriteResult;
-#[cfg(test)]
-use super::encode_bytes::encode_utf8_plain_body;
-use super::index::PageEntry;
-use super::index::PageMinMax;
 use super::PageCodec;
 use super::PageEncoding;
 #[cfg(test)]
 use super::PagedColumnMeta;
+#[cfg(test)]
+use super::bitpack::compress_page;
+#[cfg(test)]
+use super::bitpack::encode_null_header;
+use super::encode::PageSink;
+#[cfg(test)]
+use super::encode::PagedColumnWriteResult;
+use super::encode::page_len;
+#[cfg(test)]
+use super::encode::write_block_span;
+#[cfg(test)]
+use super::encode_bytes::encode_utf8_plain_body;
+use super::index::PageEntry;
+use super::index::PageMinMax;
+use crate::IoError;
 #[cfg(test)]
 use crate::goose_db::catalog_generated::goose::format as fb;
 #[cfg(test)]
@@ -49,7 +50,6 @@ use crate::goose_db::codec::DEFAULT_ZSTD_LEVEL;
 #[cfg(test)]
 use crate::goose_db::encoding::fixed_bytes;
 use crate::goose_db::io_error;
-use crate::IoError;
 
 /// Smallest capacity of a trained column dictionary. It is stored once per column chunk as the
 /// `zstd_dict` sidecar, so it stays small next to the pages it primes.

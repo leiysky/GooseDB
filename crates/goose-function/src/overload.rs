@@ -69,10 +69,10 @@ pub(super) fn resolve<'a>(
         .copied()
         .filter(|params| best.is_some() && cost(params) == best);
     let first = candidates.next();
-    if let Some(winner) = first {
-        if candidates.next().is_none() {
-            return Ok(winner);
-        }
+    if let Some(winner) = first
+        && candidates.next().is_none()
+    {
+        return Ok(winner);
     }
 
     // Build candidate descriptions on the error path only.
@@ -91,7 +91,12 @@ pub(super) fn resolve<'a>(
         .join(", ");
     let call = format!("{name}({})", types(args));
     let (code, message) = if first.is_some() {
-        (TypeDiagnostic::AmbiguousSignature, format!("Ambiguous function call {call}. Candidates: {choices}. Use an explicit CAST to select a signature."))
+        (
+            TypeDiagnostic::AmbiguousSignature,
+            format!(
+                "Ambiguous function call {call}. Candidates: {choices}. Use an explicit CAST to select a signature."
+            ),
+        )
     } else {
         (
             TypeDiagnostic::NoMatchingSignature,
@@ -105,10 +110,10 @@ pub(super) fn resolve<'a>(
 
 #[cfg(test)]
 mod tests {
+    use DataType::Int8;
     use DataType::Int16;
     use DataType::Int32;
     use DataType::Int64;
-    use DataType::Int8;
     use DataType::UInt64;
 
     use super::*;

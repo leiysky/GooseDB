@@ -18,20 +18,6 @@ mod partitioned;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_ir::col_ref;
-use goose_ir::combine_conjunction;
-use goose_ir::map_plan_children;
-use goose_ir::split_conjunction;
-use goose_ir::stats::cardinality::estimate_with_evidence;
-use goose_ir::stats::cardinality::foreign_key_overlap;
-use goose_ir::stats::cardinality::key_domain;
-use goose_ir::stats::cardinality::key_range;
-use goose_ir::stats::cardinality::price_join_uncertainty;
-use goose_ir::stats::cardinality::uncertain_join;
-use goose_ir::stats::cardinality::JoinEstimate;
-use goose_ir::stats::Estimate;
-use goose_ir::stats::Provenance;
-use goose_ir::stats::RowEstimate;
 use goose_ir::ColumnKey;
 use goose_ir::Expr;
 use goose_ir::JoinType;
@@ -39,12 +25,26 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::Transformed;
+use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
+use goose_ir::map_plan_children;
+use goose_ir::split_conjunction;
+use goose_ir::stats::Estimate;
+use goose_ir::stats::Provenance;
+use goose_ir::stats::RowEstimate;
+use goose_ir::stats::cardinality::JoinEstimate;
+use goose_ir::stats::cardinality::estimate_with_evidence;
+use goose_ir::stats::cardinality::foreign_key_overlap;
+use goose_ir::stats::cardinality::key_domain;
+use goose_ir::stats::cardinality::key_range;
+use goose_ir::stats::cardinality::price_join_uncertainty;
+use goose_ir::stats::cardinality::uncertain_join;
 
 use super::bindings::column_key;
 use super::bindings::substitute_by_key;
 use super::bindings::unalias;
-use crate::cardinality::CardinalityEstimate;
 use crate::OptimizerRule;
+use crate::cardinality::CardinalityEstimate;
 
 /// Enumerates connected inner-join trees and restores the original output schema.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -288,12 +288,12 @@ fn is_connected(num_leaves: usize, edges: &[EquiEdge]) -> bool {
             } else {
                 None
             };
-            if let Some(v) = next {
-                if !visited[v] {
-                    visited[v] = true;
-                    seen += 1;
-                    stack.push(v);
-                }
+            if let Some(v) = next
+                && !visited[v]
+            {
+                visited[v] = true;
+                seen += 1;
+                stack.push(v);
             }
         }
     }
@@ -1331,7 +1331,7 @@ fn scan_leaf(mut input: &LogicalPlan) -> Option<(&str, &str)> {
                 input = child;
             }
             LogicalPlan::TableScan(s) => {
-                return Some((name.unwrap_or(&s.table_name), &s.table_name))
+                return Some((name.unwrap_or(&s.table_name), &s.table_name));
             }
             _ => return None,
         }
@@ -1668,9 +1668,9 @@ mod tests {
     fn binary_joins_choose_the_smaller_build_without_join_output_statistics() {
         use goose_ir::stats::TableStatistics;
 
+        use crate::test_utils::MockStats;
         use crate::test_utils::inner_join;
         use crate::test_utils::scan;
-        use crate::test_utils::MockStats;
 
         struct InputsOnly(MockStats);
         impl StatisticsProvider for InputsOnly {
@@ -1703,9 +1703,9 @@ mod tests {
 
     #[test]
     fn missing_key_multiplicity_plans() {
+        use crate::test_utils::MockStats;
         use crate::test_utils::inner_join;
         use crate::test_utils::scan;
-        use crate::test_utils::MockStats;
         let rows = [
             ("people", 1500000),
             ("purchases", 15000000),
@@ -1761,9 +1761,9 @@ mod tests {
 
     #[test]
     fn binary_unmeasured_join_reports_point_risk_and_an_independent_bound() {
+        use crate::test_utils::MockStats;
         use crate::test_utils::inner_join;
         use crate::test_utils::scan;
-        use crate::test_utils::MockStats;
         let stats = MockStats::rows([("people", 25), ("vendors", 100)]);
         let plan = inner_join(
             scan("people", &["p_zone"]),
@@ -1897,14 +1897,14 @@ mod tests {
 
     #[test]
     fn reorders_three_way_join_through_trivial_using_projects_with_fk_ndv() {
+        use goose_ir::DataType;
         use goose_ir::col_ref;
         use goose_ir::lit;
-        use goose_ir::DataType;
 
+        use crate::test_utils::MockStats;
         use crate::test_utils::bound_field;
         use crate::test_utils::bound_scan;
         use crate::test_utils::inner_join;
-        use crate::test_utils::MockStats;
 
         let stats = MockStats::rows([("fact", 1_000_000), ("dim_a", 50_000), ("dim_b", 50_000)])
             .with_ndvs([
@@ -1961,14 +1961,14 @@ mod tests {
 
     #[test]
     fn cyclic_mn_join_keeps_cycle_closing_dimension_before_large_fact() {
+        use goose_ir::DataType;
         use goose_ir::col_ref;
         use goose_ir::lit;
-        use goose_ir::DataType;
 
+        use crate::test_utils::MockStats;
         use crate::test_utils::bound_field;
         use crate::test_utils::bound_scan;
         use crate::test_utils::inner_join;
-        use crate::test_utils::MockStats;
 
         // Models a cyclic 4-way join:
         //   inv(399M) --(item_sk, M:N)--> sales(144M) --(sold_date_sk)--> d1(filtered 365/73k)
@@ -2048,13 +2048,13 @@ mod tests {
 
     #[test]
     fn reorders_inner_joins_across_intermediate_residual_filter() {
-        use goose_ir::lit;
         use goose_ir::DataType;
+        use goose_ir::lit;
 
+        use crate::test_utils::MockStats;
         use crate::test_utils::bound_field;
         use crate::test_utils::bound_scan;
         use crate::test_utils::inner_join;
-        use crate::test_utils::MockStats;
 
         let stats = MockStats::rows([
             ("store_sales", 14_400_000),
@@ -2201,13 +2201,13 @@ mod tests {
 
     #[test]
     fn fallible_intermediate_filter_blocks_reordering_across_join() {
-        use goose_ir::lit;
         use goose_ir::DataType;
+        use goose_ir::lit;
 
+        use crate::test_utils::MockStats;
         use crate::test_utils::bound_field;
         use crate::test_utils::bound_scan;
         use crate::test_utils::inner_join;
-        use crate::test_utils::MockStats;
 
         let stats = MockStats::rows([
             ("store_sales", 14_400_000),
@@ -2256,13 +2256,13 @@ mod tests {
 
     #[test]
     fn reorders_through_stacked_project_and_filter_preserving_output_schema() {
-        use goose_ir::lit;
         use goose_ir::DataType;
+        use goose_ir::lit;
 
+        use crate::test_utils::MockStats;
         use crate::test_utils::bound_field;
         use crate::test_utils::bound_scan;
         use crate::test_utils::inner_join;
-        use crate::test_utils::MockStats;
 
         let stats = MockStats::rows([
             ("store_sales", 10_000_000),

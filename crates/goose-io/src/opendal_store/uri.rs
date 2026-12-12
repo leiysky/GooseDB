@@ -83,14 +83,14 @@ pub fn is_local_location(location: &str) -> bool {
 /// Redacts query parameters, fragments, and HTTP(S) userinfo from a URI so presigned tokens or
 /// embedded credentials are never leaked in logs, `Debug` output, or error messages.
 pub fn redact_uri(uri: &str) -> String {
-    if strip_any_scheme(uri, &["http://", "https://"]).is_some() {
-        if let Ok(mut parsed) = Url::parse(uri) {
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            parsed.set_query(None);
-            parsed.set_fragment(None);
-            return parsed.into();
-        }
+    if strip_any_scheme(uri, &["http://", "https://"]).is_some()
+        && let Ok(mut parsed) = Url::parse(uri)
+    {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.into();
     }
     let no_frag = uri.split('#').next().unwrap_or(uri);
     let no_query = no_frag.split('?').next().unwrap_or(no_frag);
@@ -101,13 +101,12 @@ pub fn redact_uri(uri: &str) -> String {
             Some(slash) => (&rest[..slash], &rest[slash..]),
             None => (rest, ""),
         };
-        if let Some((userinfo, host)) = authority.split_once('@') {
-            if userinfo.contains(':')
+        if let Some((userinfo, host)) = authority.split_once('@')
+            && (userinfo.contains(':')
                 || scheme.eq_ignore_ascii_case("http://")
-                || scheme.eq_ignore_ascii_case("https://")
-            {
-                return format!("{scheme}{host}{path}");
-            }
+                || scheme.eq_ignore_ascii_case("https://"))
+        {
+            return format!("{scheme}{host}{path}");
         }
     }
     no_query.to_owned()

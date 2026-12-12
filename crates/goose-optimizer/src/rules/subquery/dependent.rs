@@ -13,14 +13,6 @@
 // limitations under the License.
 
 //! Eliminate a logical dependent join by evaluating its right input over distinct bindings.
-use goose_ir::binary;
-use goose_ir::col_ref;
-use goose_ir::combine_conjunction;
-use goose_ir::is_null;
-use goose_ir::lit;
-use goose_ir::next_column_id;
-use goose_ir::transform_expr_up;
-use goose_ir::transform_plan_exprs;
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
 use goose_ir::Expr;
@@ -30,11 +22,19 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::binary;
+use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
+use goose_ir::is_null;
+use goose_ir::lit;
+use goose_ir::next_column_id;
+use goose_ir::transform_expr_up;
+use goose_ir::transform_plan_exprs;
 
-use super::conditional;
-use super::has_parent_reference;
 use super::Pulled;
 use super::Rewrite;
+use super::conditional;
+use super::has_parent_reference;
 use crate::rules::bindings::unalias;
 
 pub(super) struct DependentJoin {
@@ -95,12 +95,10 @@ impl DependentJoin {
             default_groups,
             ..
         } = plan
+            && (group_exprs.iter().chain(aggr_exprs).any(super::has_outer)
+                || (!default_groups.is_empty() && has_parent_reference(plan)))
         {
-            if group_exprs.iter().chain(aggr_exprs).any(super::has_outer)
-                || (!default_groups.is_empty() && has_parent_reference(plan))
-            {
-                return true;
-            }
+            return true;
         }
         if matches!(plan, LogicalPlan::Sort {exprs,..} | LogicalPlan::TopN {exprs,..} if exprs.iter().any(|key| super::has_outer(&key.expr)))
         {
@@ -264,15 +262,15 @@ impl DependentJoin {
                 **input = self.push(input.take(), rewrite)?;
             }
             LogicalPlan::Limit { input, skip, fetch } => {
-                if let LogicalPlan::Project { input: child, .. } = input.as_mut() {
-                    if matches!(**child, LogicalPlan::Sort { .. }) {
-                        **child = LogicalPlan::Limit {
-                            input: Box::new(child.take()),
-                            skip: *skip,
-                            fetch: *fetch,
-                        };
-                        return self.push(input.take(), rewrite);
-                    }
+                if let LogicalPlan::Project { input: child, .. } = input.as_mut()
+                    && matches!(**child, LogicalPlan::Sort { .. })
+                {
+                    **child = LogicalPlan::Limit {
+                        input: Box::new(child.take()),
+                        skip: *skip,
+                        fetch: *fetch,
+                    };
+                    return self.push(input.take(), rewrite);
                 }
                 let (source, order) = if let LogicalPlan::Sort { input, exprs } = input.as_mut() {
                     for key in exprs.iter_mut() {
@@ -473,7 +471,7 @@ impl DependentJoin {
             _ => {
                 return Err(IrError::invalid_sql(
                     "Unsupported operator in dependent join",
-                ))
+                ));
             }
         }
         Ok(plan)
@@ -595,9 +593,9 @@ impl DependentJoin {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::split_conjunction;
     use goose_ir::ColumnId;
     use goose_ir::DataType;
+    use goose_ir::split_conjunction;
 
     use super::*;
     use crate::test_utils::join;

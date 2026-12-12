@@ -15,14 +15,9 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use goose_bench::BenchError;
 use goose_bench::next_arg;
 use goose_bench::parse_next_arg;
-use goose_bench::suite::compare_reports_with_options;
-use goose_bench::suite::load_baseline;
-use goose_bench::suite::print_comparison_table;
-use goose_bench::suite::print_report_table;
-use goose_bench::suite::run_benchmark;
-use goose_bench::suite::save_baseline;
 use goose_bench::suite::BenchConfig;
 use goose_bench::suite::DEFAULT_BENCH_ROWS;
 use goose_bench::suite::DEFAULT_BENCH_SEED;
@@ -31,7 +26,12 @@ use goose_bench::suite::DEFAULT_MAX_REGRESSION_PCT;
 use goose_bench::suite::DEFAULT_ROW_GROUP_SIZE;
 use goose_bench::suite::DEFAULT_WARMUP;
 use goose_bench::suite::QUICK_BENCH_ROWS;
-use goose_bench::BenchError;
+use goose_bench::suite::compare_reports_with_options;
+use goose_bench::suite::load_baseline;
+use goose_bench::suite::print_comparison_table;
+use goose_bench::suite::print_report_table;
+use goose_bench::suite::run_benchmark;
+use goose_bench::suite::save_baseline;
 
 fn print_usage() {
     println!(

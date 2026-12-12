@@ -19,9 +19,9 @@ use std::io::BufRead;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use goose_vector::QueryDeadline;
@@ -31,6 +31,13 @@ use parquet::errors::Result as ParquetResult;
 use parquet::file::reader::ChunkReader;
 use parquet::file::reader::Length;
 
+use crate::ByteRange;
+use crate::CacheHint;
+use crate::CoalesceOptions;
+use crate::IoError;
+use crate::LocationPolicy;
+use crate::ObjectReadMetadata;
+use crate::ObjectStore;
 use crate::credentials::StorageCredentials;
 use crate::object_store::before_deadline;
 use crate::object_store::io_deadline;
@@ -40,13 +47,6 @@ use crate::object_store::validate_range_batch;
 use crate::object_store::validate_range_len;
 use crate::object_store::verify_pinned_ranges;
 use crate::secrets::SecretRegistry;
-use crate::ByteRange;
-use crate::CacheHint;
-use crate::CoalesceOptions;
-use crate::IoError;
-use crate::LocationPolicy;
-use crate::ObjectReadMetadata;
-use crate::ObjectStore;
 
 /// Range coalescing, stream refill sizing, and the optional full-object read limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -693,11 +693,11 @@ mod tests {
     use parquet::file::reader::SerializedFileReader;
 
     use super::*;
-    use crate::caching::close_process_cache;
-    use crate::caching::install_process_cache;
     use crate::BoxFuture;
     use crate::CacheSettings;
     use crate::CachingObjectStore;
+    use crate::caching::close_process_cache;
+    use crate::caching::install_process_cache;
 
     struct ProbeStore {
         data: Bytes,
@@ -1336,11 +1336,13 @@ mod tests {
         let debug = format!("{reader:?}");
         assert!(debug.contains("https://example.test/path"));
         assert!(!debug.contains("fixture-"));
-        assert!(CachedObjectReader::open(
-            "https://example.test/object?signature=fixture",
-            StorageCredentials::default()
-        )
-        .is_ok());
+        assert!(
+            CachedObjectReader::open(
+                "https://example.test/object?signature=fixture",
+                StorageCredentials::default()
+            )
+            .is_ok()
+        );
     }
 
     #[test]

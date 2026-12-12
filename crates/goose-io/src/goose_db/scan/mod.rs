@@ -23,11 +23,11 @@ mod table_source;
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::sync::OnceLock;
 
 use bytes::Bytes;
 use exn::Result;
@@ -60,12 +60,12 @@ use super::schema;
 use super::stripe::ColumnChunkMeta;
 use super::stripe::READ_BATCH_ROWS;
 use super::write::GooseWriteOptions;
+use crate::IoError;
 use crate::credentials::StorageCredentials;
 use crate::parquet_decoder::EarlyPredicate;
 use crate::prefetch::ObjectStoreScanOptions;
 use crate::prefetch::PrefetchMorselTicket;
 use crate::stats::can_prune_with_filters;
-use crate::IoError;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct GooseStageScan {
@@ -209,12 +209,10 @@ fn extract_ordered_i128_bounds(
                     set_min = Some(set_min.map_or(n, |cur| cur.min(n)));
                     set_max = Some(set_max.map_or(n, |cur| cur.max(n)));
                 }
-                if all_ok {
-                    if let (Some(l), Some(h)) = (set_min, set_max) {
-                        lo = Some(lo.map_or(l, |cur| cur.max(l)));
-                        hi = Some(hi.map_or(h, |cur| cur.min(h)));
-                        any = true;
-                    }
+                if all_ok && let (Some(l), Some(h)) = (set_min, set_max) {
+                    lo = Some(lo.map_or(l, |cur| cur.max(l)));
+                    hi = Some(hi.map_or(h, |cur| cur.min(h)));
+                    any = true;
                 }
             }
             _ => {}

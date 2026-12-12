@@ -26,9 +26,6 @@ use goose_vector::TableSource;
 use goose_vector::Vector;
 
 use super::join_build::BuiltJoin;
-use crate::engine::filter_lineage;
-use crate::engine::plan_base_rows;
-use crate::engine::plan_has_filter_or_reduction;
 use crate::engine::ExecutionContext;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
@@ -39,6 +36,9 @@ use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::RF_DEFAULT_SELECTIVITY;
 use crate::operators::hash_join::RF_MAX_SELECTIVITY;
 use crate::planner::PhysicalPlan;
+use crate::planner::cardinality::plan_base_rows;
+use crate::planner::cardinality::plan_has_filter_or_reduction;
+use crate::planner::filter_lineage;
 
 fn estimate_build_selectivity(
     build_rows: usize,
@@ -197,7 +197,7 @@ pub(super) fn sibling_filters(
         {
             continue;
         }
-        let Some(dest) = filter_lineage::sibling_column(right, slot, ctx) else {
+        let Some(dest) = filter_lineage::sibling_column(right, slot, ctx.catalog) else {
             continue;
         };
         for rf in incoming.iter().filter(|rf| {

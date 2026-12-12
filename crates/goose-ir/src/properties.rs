@@ -741,8 +741,8 @@ pub fn expr_numeric_bound(
     decimal_types: bool,
     col_bound: &impl Fn(usize) -> Option<NumericBound>,
 ) -> Option<NumericBound> {
-    use crate::decimal;
     use crate::BinaryOp;
+    use crate::decimal;
     let to_dec = |b| match b {
         NumericBound::Decimal(m, s) => Some((m, s)),
         NumericBound::Integer(lo, hi) => Some((lo.checked_abs()?.max(hi.checked_abs()?), 0)),
@@ -857,12 +857,12 @@ pub fn sum_bound(input: &DataType, output: &DataType, max_rows: u64) -> Option<N
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::col;
-    use crate::lit;
     use crate::DataType;
     use crate::Field;
     use crate::ScalarValue;
     use crate::TableScanSpec;
+    use crate::col;
+    use crate::lit;
 
     #[test]
     fn bounds_keys_and_null_order_survive_only_proven_operators() {

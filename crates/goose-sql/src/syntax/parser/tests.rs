@@ -128,10 +128,12 @@ fn octal_escapes_reject_values_beyond_one_byte() {
     let SetExpr::Select(select) = query.body.as_ref() else {
         panic!()
     };
-    let [SelectItem::UnnamedExpr(Expr {
-        kind: ExprKind::Value(v),
-        ..
-    })] = select.projection.as_slice()
+    let [
+        SelectItem::UnnamedExpr(Expr {
+            kind: ExprKind::Value(v),
+            ..
+        }),
+    ] = select.projection.as_slice()
     else {
         panic!()
     };

@@ -18,10 +18,6 @@ use std::sync::Arc;
 use goose_exec::*;
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
-use goose_ir::col;
-use goose_ir::count_star;
-use goose_ir::lit;
-use goose_ir::sum;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::JoinType;
@@ -29,16 +25,20 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
+use goose_ir::col;
+use goose_ir::count_star;
+use goose_ir::lit;
+use goose_ir::sum;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use crate::common::make_batch;
 use crate::common::TestDir;
+use crate::common::make_batch;
 
 #[test]
 fn test_exact_rf_semi_join_elision_and_edge_cases() {
-    use goose_io::write_parquet_file;
     use goose_io::ParquetTableSource;
+    use goose_io::write_parquet_file;
 
     let dir = TestDir::new("exact_rf");
 
@@ -221,8 +221,8 @@ fn test_exact_rf_semi_join_elision_and_edge_cases() {
 
 #[test]
 fn test_exact_filter_stripping_and_filter_only_column_pruning() {
-    use goose_io::write_parquet_file;
     use goose_io::ParquetTableSource;
+    use goose_io::write_parquet_file;
     use goose_ir::BinaryOp;
     use goose_ir::Expr;
 
@@ -388,8 +388,8 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
 
 #[test]
 fn test_shadowed_join_column_blocks_incorrect_rf_pushdown_and_elision() {
-    use goose_io::write_parquet_file;
     use goose_io::ParquetTableSource;
+    use goose_io::write_parquet_file;
 
     let dir = TestDir::new("shadowed_rf");
 
@@ -501,9 +501,9 @@ fn custom_morsel_table_source_executes_without_goose_io() {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use goose_ir::Expr;
     use goose_ir::count;
     use goose_ir::sum;
-    use goose_ir::Expr;
     use goose_vector::CustomMorsel;
     use goose_vector::IoError;
     use goose_vector::IoMorsel;
@@ -814,9 +814,9 @@ fn custom_morsel_table_source_executes_without_goose_io() {
 
 #[test]
 fn spilled_membership_checks_late_duplicates_before_eliding_inner_join() {
-    use goose_io::write_parquet_file;
     use goose_io::DiskSpillRuntime;
     use goose_io::ParquetTableSource;
+    use goose_io::write_parquet_file;
 
     let dir = TestDir::new("spilled_membership");
     let probe = Schema::new(vec![Field::new("probe", DataType::Int64, true)]);
@@ -994,8 +994,8 @@ fn ranked_unique_join_payload_is_recovered_for_the_winning_group() {
 
 #[test]
 fn deferred_rank_preserves_qualified_columns_without_ids_with_the_same_name() {
-    use goose_ir::qualified_col;
     use goose_ir::SortExpr;
+    use goose_ir::qualified_col;
     let key = |name| Field::new(name, DataType::Int64, false);
     let metric = |qualifier| key("metric").with_qualifier(qualifier);
     let fs = Schema::new(vec![key("fk"), metric("f")]);

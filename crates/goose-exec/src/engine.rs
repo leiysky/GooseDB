@@ -14,18 +14,14 @@
 
 pub(crate) mod affinity;
 mod asof_join;
-pub(crate) mod filter_lineage;
-pub(crate) use filter_lineage::partial_group_targets;
-pub(crate) use filter_lineage::published_group_key;
 mod grouped_topk;
 mod grouping;
-pub(crate) use grouping::dictionary::decode_column as decode_dict_column;
 mod not_in;
 mod pipeline;
 mod pull;
 mod result_worker;
-pub(crate) use pull::execute_to_output;
 pub use pull::RootOutput;
+pub(crate) use pull::execute_to_output;
 mod semi;
 mod steps;
 mod variant_projection;
@@ -34,8 +30,8 @@ mod witness;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use fastant::Instant;
 use goose_ir::DataType;
@@ -53,26 +49,29 @@ use goose_vector::SinkCommitInfo;
 use goose_vector::SinkRuntime;
 use goose_vector::TableSource;
 use goose_vector::Vector;
+use grouping::GroupingRequest;
 use grouping::bare_column_index;
 use grouping::execute_grouping;
-use grouping::partial::try_streaming_partial;
 use grouping::partial::PartialSink;
-use grouping::GroupingRequest;
+use grouping::partial::try_streaming_partial;
 use parking_lot::Mutex;
+use pipeline::PipelineSinkKind;
 use pipeline::decompose_pipeline;
 use pipeline::run_decomposed_pipeline;
 use pipeline::run_pipeline_with_filters;
 use pipeline::run_streaming_pipeline;
-use pipeline::PipelineSinkKind;
-pub use pull::execute_physical_plan_stream;
 pub use pull::BoundedBatchCollector;
 pub use pull::LocalStreamContext;
 pub use pull::PhysicalPlanStream;
 pub use pull::StreamCancelHandle;
+pub use pull::execute_physical_plan_stream;
 use steps::GlobalSinkResult;
 use steps::PipelineSource;
 use steps::StreamStep;
 
+use crate::ProfileHashAggMode as AggProfile;
+use crate::ProfileOperatorKind as Kind;
+use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::config::ExecutionConfig;
 use crate::distributed::shuffle::StreamingShuffle;
 use crate::error::ExecError;
@@ -84,30 +83,22 @@ use crate::metrics::OperatorMetrics;
 use crate::operators::distinct::SetOperation;
 use crate::operators::distinct::SetResources;
 use crate::operators::exchange::partition_batch;
-use crate::operators::hash_agg::rollup;
 use crate::operators::hash_agg::HashAggMode;
+use crate::operators::hash_agg::rollup;
 use crate::operators::limit::LimitOp;
 use crate::operators::ordering::concat_batches;
+use crate::operators::sort::FinishSortParams;
+use crate::operators::sort::SortOutput;
 use crate::operators::sort::finish_sort_states_for_output;
 use crate::operators::sort::merge_topn_states;
 use crate::operators::sort::split_row_vector;
-use crate::operators::sort::FinishSortParams;
-use crate::operators::sort::SortOutput;
 use crate::operators::subquery_join;
 use crate::operators::window;
-pub(crate) use crate::planner::cardinality::estimated_filter_rows;
-pub(crate) use crate::planner::cardinality::estimated_scan_rows;
-pub(crate) use crate::planner::cardinality::filter_rows;
-pub(crate) use crate::planner::cardinality::plan_base_rows;
-pub(crate) use crate::planner::cardinality::plan_has_filter_or_reduction;
 use crate::planner::PhysicalPlan;
-use crate::spill_buffer::charge_batch;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::ReplayableBatches;
 use crate::spill_buffer::SpillableBatchBuffer;
-use crate::ProfileHashAggMode as AggProfile;
-use crate::ProfileOperatorKind as Kind;
-use crate::ProfileRuntimeFilterMeta as RfMeta;
+use crate::spill_buffer::charge_batch;
 
 pub type ExchangeOverride = Arc<dyn Fn(&PhysicalPlan) -> Option<Vec<RowVector>> + Send + Sync>;
 
@@ -1782,7 +1773,7 @@ fn execute_node_stream(
             schema,
         } => execute_set_operation(plan, inputs, *op, *all, schema, ctx),
         PhysicalPlan::Union { inputs, schema } => {
-            filter_lineage::union(inputs, schema, &[], ctx, sink_summary)
+            pipeline::execute_filtered_union(inputs, schema, &[], ctx, sink_summary)
         }
         PhysicalPlan::Exchange {
             input,

@@ -20,9 +20,9 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::encode_row_vector_chunk;
 use goose_vector::IoError;
 use goose_vector::Vector;
+use goose_vector::encode_row_vector_chunk;
 
 use super::*;
 
@@ -206,16 +206,20 @@ fn failed_spill_keeps_acknowledged_records_and_restores_evicted_hot_charge() {
     let first = encode_row_vector_chunk(&[batch(1)]);
     let second = encode_row_vector_chunk(&[batch(2)]);
     for initial_limit in [1, 1 << 20] {
-        assert!(inbox
-            .push_wire(1, 7, 0, first.clone(), initial_limit)
-            .unwrap());
+        assert!(
+            inbox
+                .push_wire(1, 7, 0, first.clone(), initial_limit)
+                .unwrap()
+        );
         let charged = pool.reserved_bytes();
         fail.store(true, Ordering::Release);
-        assert!(inbox
-            .push_wire(1, 7, 0, second.clone(), 1)
-            .unwrap_err()
-            .message
-            .contains("injected write failure"));
+        assert!(
+            inbox
+                .push_wire(1, 7, 0, second.clone(), 1)
+                .unwrap_err()
+                .message
+                .contains("injected write failure")
+        );
         assert_eq!(pool.reserved_bytes(), charged);
         assert!(inbox.push_wire(1, 7, 0, second.clone(), 1).unwrap());
         assert_eq!(
@@ -282,9 +286,11 @@ fn hot_wire_keeps_its_inbox_charge_while_cold_decode_charges_the_stage_once() {
         let worker = MemoryPool::new(1 << 20);
         let inbox = Arc::new(WorkerInbox::with_pool(worker.clone()));
         inbox.open_with_spill(1, Some(disk.clone()));
-        assert!(inbox
-            .push_wire(1, 3, 0, input, if cold { 1 } else { 1 << 20 })
-            .unwrap());
+        assert!(
+            inbox
+                .push_wire(1, 3, 0, input, if cold { 1 } else { 1 << 20 })
+                .unwrap()
+        );
 
         let stream = inbox.open_stream(1, 3, None, false, stage.clone()).unwrap();
         let isolated = goose_ir::GlobalContext::isolated().build();

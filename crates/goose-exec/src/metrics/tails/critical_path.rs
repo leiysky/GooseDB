@@ -17,8 +17,8 @@
 use std::collections::BTreeMap;
 
 use super::Attempt;
-use super::TaskTails;
 use super::MAX_STAGES;
+use super::TaskTails;
 
 const PHASES: [&str; 6] = [
     "upstream_wait",

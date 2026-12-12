@@ -14,10 +14,6 @@
 
 use std::collections::HashSet;
 
-use goose_ir::col_with_id;
-use goose_ir::next_column_id;
-use goose_ir::scalar_fn;
-use goose_ir::split_conjunction;
 use goose_ir::AsofJoinType;
 use goose_ir::AsofMatchOp;
 use goose_ir::BinaryOp;
@@ -30,14 +26,18 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
 use goose_ir::Schema;
+use goose_ir::col_with_id;
+use goose_ir::next_column_id;
+use goose_ir::scalar_fn;
+use goose_ir::split_conjunction;
 
+use super::SqlBinder;
 use super::query::reject_unnest;
 use super::query::require_boolean;
-use super::scope::ident_parts;
 use super::scope::BindScope;
 use super::scope::ResolveError;
 use super::scope::ScopeCol;
-use super::SqlBinder;
+use super::scope::ident_parts;
 use crate::error::SqlError;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
@@ -114,7 +114,7 @@ impl SqlBinder<'_> {
                 other => {
                     return Err(exn::Exn::new(SqlError::invalid_sql(format!(
                         "Unsupported join operator: {other:?}"
-                    ))))
+                    ))));
                 }
             };
 
@@ -394,11 +394,13 @@ impl SqlBinder<'_> {
                         .resolve(None, *col_name)
                         .map_err(ResolveError::into_sql_error)?;
                     if !seen.insert(lc.id) {
-                        exn::bail!(SqlError::invalid_sql(format!(
-                            "Column '{}' appears more than once in USING",
-                            col_name.value
-                        ))
-                        .with_span(obj_name.0.first().and_then(|id| id.span)));
+                        exn::bail!(
+                            SqlError::invalid_sql(format!(
+                                "Column '{}' appears more than once in USING",
+                                col_name.value
+                            ))
+                            .with_span(obj_name.0.first().and_then(|id| id.span))
+                        );
                     }
                     let rc = right_scope
                         .resolve(None, *col_name)
@@ -427,7 +429,7 @@ impl SqlBinder<'_> {
             other => {
                 return Err(exn::Exn::new(SqlError::invalid_sql(format!(
                     "Unsupported join constraint: {other:?}"
-                ))))
+                ))));
             }
         }
 

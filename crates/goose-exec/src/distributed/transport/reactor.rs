@@ -112,18 +112,18 @@ mod unix {
     use std::os::fd::AsRawFd;
     use std::os::fd::RawFd;
     use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
-    use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
 
     use fastant::Instant;
     use parking_lot::Mutex;
 
+    use super::KEEP_ALIVE_IDLE_TIMEOUT;
     use super::QueuedConn;
     use super::ReadyQueue;
-    use super::KEEP_ALIVE_IDLE_TIMEOUT;
     use super::SHUTDOWN_POLL_INTERVAL;
 
     #[cfg(any(
@@ -445,18 +445,18 @@ mod unix {
 mod fallback {
     use std::io;
     use std::net::TcpListener;
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
-    use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
 
     use fastant::Instant;
     use parking_lot::Mutex;
 
+    use super::KEEP_ALIVE_IDLE_TIMEOUT;
     use super::QueuedConn;
     use super::ReadyQueue;
-    use super::KEEP_ALIVE_IDLE_TIMEOUT;
 
     pub(in crate::distributed::transport) struct IdleReturn {
         inbox: Mutex<Vec<QueuedConn>>,
@@ -589,22 +589,22 @@ mod fallback {
 }
 
 #[cfg(not(unix))]
-pub(super) use fallback::run_reactor;
-#[cfg(not(unix))]
 pub(super) use fallback::IdleReturn;
-#[cfg(unix)]
-pub(super) use unix::run_reactor;
+#[cfg(not(unix))]
+pub(super) use fallback::run_reactor;
 #[cfg(unix)]
 pub(super) use unix::IdleReturn;
+#[cfg(unix)]
+pub(super) use unix::run_reactor;
 
 #[cfg(all(test, unix))]
 mod tests {
     use std::net::TcpListener;
     use std::net::TcpStream;
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
-    use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
 

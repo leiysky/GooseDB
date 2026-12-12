@@ -16,12 +16,12 @@
 mod bcol;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
+use bcol::BcolDriver;
 use bcol::dataset;
 use bcol::encode_file;
-use bcol::BcolDriver;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
@@ -211,11 +211,9 @@ fn dataframe_custom_writer_round_trip_and_write_policy() {
     let location = allowed.path().join("result.bcol");
     let denied_path = denied.path().join("blocked.bcol");
     let (schema, batches) = dataset(3, 32);
-    let mut ctx =
-        SessionContext::new().with_location_policy(LocationPolicy::confined(vec![allowed
-            .path()
-            .canonicalize()
-            .unwrap()]));
+    let mut ctx = SessionContext::new().with_location_policy(LocationPolicy::confined(vec![
+        allowed.path().canonicalize().unwrap(),
+    ]));
     ctx.register_format_driver(Arc::new(BcolDriver::default()))
         .unwrap();
     ctx.register_memory("input", schema, batches);
@@ -261,13 +259,15 @@ fn dataframe_custom_writer_round_trip_and_write_policy() {
         .copy_to("bcol", &empty, BTreeMap::new())
         .unwrap();
     assert_eq!(summary.rows_written, 0);
-    assert!(rows(
-        ctx.scan_format("bcol", empty.to_str().unwrap())
-            .unwrap()
-            .collect()
-            .unwrap()
-    )
-    .is_empty());
+    assert!(
+        rows(
+            ctx.scan_format("bcol", empty.to_str().unwrap())
+                .unwrap()
+                .collect()
+                .unwrap()
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -586,8 +586,8 @@ fn file_uri_custom_sinks_preserve_directory_modes() {
 
 #[test]
 fn custom_write_unwind_removes_staging_and_preserves_target() {
-    use std::panic::catch_unwind;
     use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
 
     let dir = TestDir::new("spi-sink-unwind");
     let path = dir.path().join("protected.bcol");
@@ -747,7 +747,10 @@ fn custom_ddl_guards_external_if_not_exists_adhoc_explain_and_option_bounds() {
         "EXPLAIN SELECT id FROM read_bcol('{}')",
         existing.display()
     ));
-    query(format!("COPY (SELECT id FROM (VALUES (1), (2), (3)) AS v(id)) TO '{}' (FORMAT bcol, OVERWRITE true)", existing.display()));
+    query(format!(
+        "COPY (SELECT id FROM (VALUES (1), (2), (3)) AS v(id)) TO '{}' (FORMAT bcol, OVERWRITE true)",
+        existing.display()
+    ));
     assert_eq!(
         rows(query(format!(
             "SELECT id FROM read_bcol('{}') ORDER BY id",

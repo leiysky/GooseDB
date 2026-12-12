@@ -20,10 +20,10 @@ use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::Vector;
 
-use super::f64_gt_sql;
-use super::f64_lt_sql;
 use super::AggSpec;
 use super::TypedAccCol;
+use super::f64_gt_sql;
+use super::f64_lt_sql;
 
 #[inline(always)]
 fn for_each_global<S: Copy>(
@@ -503,7 +503,9 @@ impl TypedAccCol {
                 },
                 FlatVector::Float64 { values, nulls },
             ) => {
-                grouped_extremum!(vals, has_val, is_min, values, nulls, f64, f64_lt_sql, f64_gt_sql)
+                grouped_extremum!(
+                    vals, has_val, is_min, values, nulls, f64, f64_lt_sql, f64_gt_sql
+                )
             }
             (
                 Self::ExtremumF64 {
@@ -513,7 +515,9 @@ impl TypedAccCol {
                 },
                 FlatVector::Float32 { values, nulls },
             ) => {
-                grouped_extremum!(vals, has_val, is_min, values, nulls, f64, f64_lt_sql, f64_gt_sql)
+                grouped_extremum!(
+                    vals, has_val, is_min, values, nulls, f64, f64_lt_sql, f64_gt_sql
+                )
             }
             (col, _) => {
                 if active_rows.is_empty() {

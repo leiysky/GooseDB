@@ -56,7 +56,7 @@ pub(super) fn build(
         for (i, name) in keys {
             let (l, r) = &on[*i];
             let dt = r.data_type(&right.schema()).map_err(ExecError::from)?;
-            let slot = filter_lineage::column_index(l, &left_schema);
+            let slot = crate::planner::filter_lineage::column_index(l, &left_schema);
             let budget = membership_budget(ctx.memory_pool.as_ref(), filter_charge.bytes());
             if let Some(slot) = slot.filter(|&slot| {
                 left_schema.field(slot).data_type == dt
@@ -453,9 +453,11 @@ mod tests {
             assert_eq!(rf.is_exact(), exact);
             assert_eq!(rf.eval_on_vector(&column, None).active_count(), keys.len());
             remaining -= rf.allocated_bytes();
-            assert!(integer_filter(&stream, 0, "k", &dt, 0, &mut charge, &ctx)
-                .unwrap()
-                .is_none());
+            assert!(
+                integer_filter(&stream, 0, "k", &dt, 0, &mut charge, &ctx)
+                    .unwrap()
+                    .is_none()
+            );
         }
         assert_eq!(remaining, 0);
         assert_eq!(charge.bytes(), 520);

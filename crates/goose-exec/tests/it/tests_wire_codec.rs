@@ -15,19 +15,19 @@
 use std::sync::Arc;
 
 use goose_io::ensure_wire_chunk_compression;
-use goose_ir::variant::parse_json;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::decode_row_vector_chunk;
-use goose_vector::encode_row_vector_chunk;
-use goose_vector::encode_row_vector_chunk_compressed;
+use goose_ir::variant::parse_json;
+use goose_vector::COMPRESSED_CHUNK_FLAG;
 use goose_vector::DictionaryVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
-use goose_vector::COMPRESSED_CHUNK_FLAG;
+use goose_vector::decode_row_vector_chunk;
+use goose_vector::encode_row_vector_chunk;
+use goose_vector::encode_row_vector_chunk_compressed;
 
 use crate::common::make_batch;
 

@@ -23,8 +23,8 @@ use crate::error::CliError;
 pub(crate) async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::signal;
         use tokio::signal::unix::SignalKind;
+        use tokio::signal::unix::signal;
         let mut sigterm = signal(SignalKind::terminate()).ok();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
@@ -245,9 +245,9 @@ pub(crate) async fn open_cache(
     c: &goose_io::caching::CacheSettings,
     scope: &str,
 ) -> exn::Result<(), CliError> {
-    use goose_io::caching::install_process_cache;
     use goose_io::caching::CachingObjectStore;
     use goose_io::caching::LocalFileStore;
+    use goose_io::caching::install_process_cache;
     if c.cache_memory_bytes == 0 {
         return Ok(());
     }

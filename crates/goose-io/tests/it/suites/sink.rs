@@ -15,18 +15,18 @@
 use std::sync::Arc;
 
 use goose_io::*;
-use goose_ir::col;
-use goose_ir::lit;
-use goose_ir::parse_date32;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::col;
+use goose_ir::lit;
+use goose_ir::parse_date32;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use crate::common::sample_batch;
 use crate::common::TestDir;
+use crate::common::sample_batch;
 
 #[test]
 fn test_sink_file_rolling_hive_partitions_append_and_error_cleanup() {
@@ -110,9 +110,11 @@ fn test_sink_file_rolling_hive_partitions_append_and_error_cleanup() {
     // Verify Hive subdirs exist including __HIVE_DEFAULT_PARTITION__
     assert!(hive_target.join("d_year=1993").is_dir());
     assert!(hive_target.join("d_year=1994").is_dir());
-    assert!(hive_target
-        .join("d_year=__HIVE_DEFAULT_PARTITION__")
-        .is_dir());
+    assert!(
+        hive_target
+            .join("d_year=__HIVE_DEFAULT_PARTITION__")
+            .is_dir()
+    );
 
     // Discover and query via ParquetTableSource (verifying partition pruning!)
     let files = discover_parquet_files(&hive_target).unwrap();

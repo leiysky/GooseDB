@@ -21,8 +21,8 @@ use goose_io::workspace::WorkspaceSpec;
 use reqwest::Client;
 use reqwest::Method;
 use reqwest::Url;
-use serde_json::json;
 use serde_json::Value;
+use serde_json::json;
 
 use crate::config::CoordinatorTarget;
 use crate::error::CliError;
@@ -201,7 +201,7 @@ impl Remote {
                 Ok(None) => break,
                 Err(_) if !status.is_success() => break,
                 Err(error) => {
-                    return Err(CliError::transport(error.without_url().to_string()).into())
+                    return Err(CliError::transport(error.without_url().to_string()).into());
                 }
             }
         }
@@ -324,23 +324,21 @@ impl Remote {
                 .trim_end_matches(';')
                 .trim_end()
                 .strip_prefix(".settings")
+                && matches!(key.trim(), "" | "stage_execution_mode")
+                && !current.settings.contains_key("stage_execution_mode")
             {
-                if matches!(key.trim(), "" | "stage_execution_mode")
-                    && !current.settings.contains_key("stage_execution_mode")
-                {
-                    let validated = self
-                        .call(
-                            Method::POST,
-                            "/api/v1/jobs/validate-workspace",
-                            Some(&json!(&current)),
-                        )
-                        .await?;
-                    let mode = validated["default_stage_execution_mode"]
-                        .as_str()
-                        .unwrap_or("(unspecified)");
-                    writeln!(out, "stage_execution_mode = {mode} (coordinator)")
-                        .map_err(crate::repl::output_error)?;
-                }
+                let validated = self
+                    .call(
+                        Method::POST,
+                        "/api/v1/jobs/validate-workspace",
+                        Some(&json!(&current)),
+                    )
+                    .await?;
+                let mode = validated["default_stage_execution_mode"]
+                    .as_str()
+                    .unwrap_or("(unspecified)");
+                writeln!(out, "stage_execution_mode = {mode} (coordinator)")
+                    .map_err(crate::repl::output_error)?;
             }
             if let Some(spec) = proposed {
                 self.call(
@@ -636,9 +634,9 @@ fn parse_http_error(status: reqwest::StatusCode, body: &[u8], fallback: Option<&
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
-    use std::sync::Arc;
 
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
@@ -760,10 +758,10 @@ mod workspace_edits {
                     if line == "\r\n" {
                         break;
                     }
-                    if let Some((key, value)) = line.split_once(':') {
-                        if key.eq_ignore_ascii_case("content-length") {
-                            size = Some(value.trim().parse::<usize>().unwrap());
-                        }
+                    if let Some((key, value)) = line.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length")
+                    {
+                        size = Some(value.trim().parse::<usize>().unwrap());
                     }
                 }
                 let mut body = vec![0; size.unwrap()];
@@ -784,7 +782,10 @@ mod workspace_edits {
                     ("200 OK", json!({"job_id":submissions.len()}))
                 };
                 let reply = response.to_string();
-                let wire=format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",reply.len());
+                let wire = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
                 stream.get_mut().write_all(wire.as_bytes()).await.unwrap();
             }
             submissions
@@ -800,15 +801,17 @@ mod workspace_edits {
             repl::ReplSettings::new(crate::cli::OutputFormat::Table, false, false, false);
         let mut out = Vec::new();
         remote.submit("select 1").await.unwrap();
-        assert!(remote
-            .query_timed(
-                "set stage_execution_mode = \"auto\"",
-                &settings,
-                &mut out,
-                None
-            )
-            .await
-            .is_err());
+        assert!(
+            remote
+                .query_timed(
+                    "set stage_execution_mode = \"auto\"",
+                    &settings,
+                    &mut out,
+                    None
+                )
+                .await
+                .is_err()
+        );
         remote
             .query_timed(".settings stage_execution_mode", &settings, &mut out, None)
             .await

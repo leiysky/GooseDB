@@ -22,9 +22,9 @@ use std::time::UNIX_EPOCH;
 use goose_exec::ExecutionProfile;
 use goose_exec::ExecutionProfileNode;
 use goose_exec::MetricsSnapshot;
-use goose_ir::format_date32;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::format_date32;
 use goose_optimizer::RuleTraceEntry;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
@@ -33,8 +33,8 @@ use serde::Serialize;
 use serde_json::Number;
 use serde_json::Value;
 
-use crate::catalog::schema_to_field_dtos;
 use crate::catalog::FieldDto;
+use crate::catalog::schema_to_field_dtos;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoutingMode {
@@ -356,10 +356,10 @@ fn build_profile_tree(
         .iter()
         .map(|child| build_profile_tree(child, stages))
         .collect();
-    if let goose_exec::ProfileOperatorKind::ExchangeSource { exchange_id } = node.kind {
-        if let Some(stage) = stages.remove(&exchange_id) {
-            children.push(build_profile_tree(stage, stages));
-        }
+    if let goose_exec::ProfileOperatorKind::ExchangeSource { exchange_id } = node.kind
+        && let Some(stage) = stages.remove(&exchange_id)
+    {
+        children.push(build_profile_tree(stage, stages));
     }
     ProfileNodeDto {
         query_timing_ns: None,

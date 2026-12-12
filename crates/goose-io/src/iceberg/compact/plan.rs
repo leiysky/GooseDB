@@ -18,13 +18,13 @@ use std::path::PathBuf;
 
 use goose_ir::ScalarValue;
 
-use super::canonical_partition_key;
-use super::partition_specs_map;
 use super::CompactBackend;
 use super::CompactionGroupPlan;
 use super::DataCompactionConfig;
 use super::DataCompactionPlan;
 use super::TrackedManifestEntry;
+use super::canonical_partition_key;
+use super::partition_specs_map;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::iceberg::metadata::iceberg_schema_to_ir;

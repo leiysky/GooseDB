@@ -530,11 +530,7 @@ mod tests {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
-                if i % 97 == 3 {
-                    mask
-                } else {
-                    state & mask
-                }
+                if i % 97 == 3 { mask } else { state & mask }
             })
             .collect()
     }
@@ -601,10 +597,11 @@ mod tests {
         assert!(i128s.iter().zip(&want).all(|(&a, &b)| a == i128::from(b)));
         let mut u16s = vec![0u16; n];
         decode_fastlanes_1024(lanes, 1_000, &mut u16s, |v| v as u16).unwrap();
-        assert!(u16s
-            .iter()
-            .zip(&vals)
-            .all(|(&a, &d)| u64::from(a) == 1_000 + d));
+        assert!(
+            u16s.iter()
+                .zip(&vals)
+                .all(|(&a, &d)| u64::from(a) == 1_000 + d)
+        );
         let mut short = vec![0i64; n - 1];
         assert!(decode_fastlanes_1024(lanes, 0, &mut short, |v| v).is_err());
     }

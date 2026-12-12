@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use exn::Result;
@@ -21,15 +21,23 @@ use goose_ir::ErrorCode;
 use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
 
+use super::GooseMorsel;
+use super::GooseTableSource;
+use super::SharedColMeta;
+use super::prefetch::PAGE_DICT_MASK_SLOT;
 use super::prefetch::check_coalesce_whole_col;
 use super::prefetch::slice_coalesced_paged_col;
 use super::prefetch::verified_page_dict_mask;
 use super::prefetch::wanted_page_dict_mask;
-use super::prefetch::PAGE_DICT_MASK_SLOT;
-use super::GooseMorsel;
-use super::GooseTableSource;
-use super::SharedColMeta;
+use crate::IoError;
 use crate::goose_db::fsst::FsstTable;
+use crate::goose_db::paged::PageCodec;
+use crate::goose_db::paged::PageDecodeScratch;
+use crate::goose_db::paged::PageEncoding;
+use crate::goose_db::paged::PageIndex;
+use crate::goose_db::paged::PagedColumnMeta;
+use crate::goose_db::paged::V2PageDecompressor;
+use crate::goose_db::paged::V2StripeDecomp;
 use crate::goose_db::paged::decode_dict_vector;
 use crate::goose_db::paged::decode_sub_block_raw;
 use crate::goose_db::paged::decode_v2_page;
@@ -39,19 +47,11 @@ use crate::goose_db::paged::decode_v2_sub_blocks;
 use crate::goose_db::paged::eval_v2_page_predicates;
 use crate::goose_db::paged::page_pruned_by_predicates;
 use crate::goose_db::paged::precompute_dict_pred_mask;
-use crate::goose_db::paged::PageCodec;
-use crate::goose_db::paged::PageDecodeScratch;
-use crate::goose_db::paged::PageEncoding;
-use crate::goose_db::paged::PageIndex;
-use crate::goose_db::paged::PagedColumnMeta;
-use crate::goose_db::paged::V2PageDecompressor;
-use crate::goose_db::paged::V2StripeDecomp;
 use crate::goose_db::skip_index::pages_with_selected_codes;
 use crate::goose_db::skip_index::predicates_reject_nulls;
 use crate::goose_db::stripe::BlockSpan;
 use crate::goose_db::stripe::ColumnChunkMeta;
 use crate::goose_db::stripe::READ_BATCH_ROWS;
-use crate::IoError;
 
 impl GooseTableSource {
     pub(super) fn read_v2_stripe_streaming(

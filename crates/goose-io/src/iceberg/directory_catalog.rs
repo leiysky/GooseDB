@@ -17,16 +17,16 @@
 
 mod storage;
 
-use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde::Serialize;
-use storage::canonical;
+use serde::de::DeserializeOwned;
 use storage::CatalogStorage;
 use storage::Object;
+use storage::canonical;
 
 use super::rest_client::TableIdentifier;
-use crate::credentials::StorageCredentials;
 use crate::IoError;
+use crate::credentials::StorageCredentials;
 
 /// An index entry survives renames. A new table at an old name gets a fresh ID.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -130,7 +130,9 @@ impl DirectoryCatalog {
         for child in ["metadata", "data"] {
             let candidate = crate::child_uri(root, child);
             if canonical(&candidate)? != candidate {
-                exn::bail!(IoError::access_denied("Catalog table data and metadata directories must stay under the registered root"));
+                exn::bail!(IoError::access_denied(
+                    "Catalog table data and metadata directories must stay under the registered root"
+                ));
             }
         }
         Ok(())
@@ -384,8 +386,8 @@ impl DirectoryCatalog {
         // Preserve the parent *before* replacing the head. Children racing from
         // the same read pin write the same immutable record.
         let history = history_key(table, &base.commit_id)?;
-        if let Err(e) = self.store.replace(&history, None, encode(base)?) {
-            if self
+        if let Err(e) = self.store.replace(&history, None, encode(base)?)
+            && self
                 .store
                 .get(&history)?
                 .as_ref()
@@ -393,9 +395,8 @@ impl DirectoryCatalog {
                 .transpose()?
                 .as_ref()
                 != Some(base)
-            {
-                return Err(e);
-            }
+        {
+            return Err(e);
         }
         match self
             .store

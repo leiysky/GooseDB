@@ -20,9 +20,9 @@
 //! `ExecError::memory_limit_exceeded` (`ErrorCode::MemoryLimitExceeded`), and dropping the guard
 //! releases all reserved bytes deterministically — even on error or panic unwind.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use goose_ir::hash::TableMap;
 use goose_vector::RowVector;
@@ -327,11 +327,11 @@ impl MemoryPool {
             for (&key, &bytes) in slabs {
                 let shard = &self.slabs[slab_shard_idx(key)];
                 let guard = shard.entries.read();
-                if let Some((refs, _)) = guard.get(&key) {
-                    if try_inc_nonzero(refs) {
-                        acquired.push(key);
-                        continue;
-                    }
+                if let Some((refs, _)) = guard.get(&key)
+                    && try_inc_nonzero(refs)
+                {
+                    acquired.push(key);
+                    continue;
                 }
                 missing.push((key, bytes));
             }
@@ -350,11 +350,11 @@ impl MemoryPool {
             }
             let guard = self.slabs[s].entries.read();
             for &(key, bytes) in slice {
-                if let Some((refs, _)) = guard.get(&key) {
-                    if try_inc_nonzero(refs) {
-                        acquired.push(key);
-                        continue;
-                    }
+                if let Some((refs, _)) = guard.get(&key)
+                    && try_inc_nonzero(refs)
+                {
+                    acquired.push(key);
+                    continue;
                 }
                 missing.push((key, bytes));
             }
@@ -508,10 +508,10 @@ impl MemoryReservation {
             }
             let guard = pool.slabs[s].entries.read();
             for &key in slice {
-                if let Some((refs, bytes)) = guard.get(&key) {
-                    if refs.load(Ordering::Acquire) == 1 {
-                        total = total.saturating_add(*bytes);
-                    }
+                if let Some((refs, bytes)) = guard.get(&key)
+                    && refs.load(Ordering::Acquire) == 1
+                {
+                    total = total.saturating_add(*bytes);
                 }
             }
         }

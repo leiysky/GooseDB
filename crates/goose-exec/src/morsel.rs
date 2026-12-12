@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use crossbeam_deque::Injector;
 use crossbeam_deque::Steal;

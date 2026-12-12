@@ -1018,10 +1018,10 @@ impl CanonicalNum {
     fn from_decimal(v: i128, s: i8) -> Self {
         let (nv, ns) = crate::decimal::normalize(v, s);
         if ns <= 0 {
-            if let Some(p10) = 10i128.checked_pow((-ns) as u32) {
-                if let Some(exact) = nv.checked_mul(p10) {
-                    return Self::Int(exact);
-                }
+            if let Some(p10) = 10i128.checked_pow((-ns) as u32)
+                && let Some(exact) = nv.checked_mul(p10)
+            {
+                return Self::Int(exact);
             }
             return Self::Float((nv as f64) * 10f64.powi(-i32::from(ns)));
         }
@@ -1150,11 +1150,7 @@ fn cmp_decimal_f64(v: i128, s: i8, f: f64) -> Ordering {
     }
     // Compare absolute values `|v| / 10^s` vs `|f|`, then flip if both negative.
     let abs_ord = cmp_pos_decimal_f64(v.unsigned_abs(), s as u32, f.abs());
-    if v_neg {
-        abs_ord.reverse()
-    } else {
-        abs_ord
-    }
+    if v_neg { abs_ord.reverse() } else { abs_ord }
 }
 
 fn cmp_pos_decimal_f64(abs_v: u128, scale: u32, abs_f: f64) -> Ordering {
@@ -1254,8 +1250,8 @@ mod tests {
     use super::VariantBuilder;
     use super::VariantRef;
     use super::VariantValue;
-    use crate::variant::parse_json;
     use crate::ErrorCode;
+    use crate::variant::parse_json;
 
     #[test]
     fn validation_budget_counts_nodes_and_text_bytes() {

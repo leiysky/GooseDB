@@ -21,15 +21,15 @@ use std::sync::Arc;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::RoutingMode;
-use goose_io::credentials::StorageCredentials;
 use goose_io::AdaptiveEncoderConfig;
 use goose_io::AdaptiveParquetWriter;
+use goose_io::credentials::StorageCredentials;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use serde_json::json;
 use serde_json::Value;
+use serde_json::json;
 
 use crate::common;
 use crate::common::mock_s3::MockS3Server;
@@ -195,13 +195,17 @@ async fn builtin_sample_queries_run_on_workers_without_table_registration() {
         assert_eq!(result.rows, run_sql(&local, sql).await.rows);
     }
     let catalog = distributed.catalog_view();
-    assert!(!catalog
-        .tables
-        .iter()
-        .any(|table| table.name.starts_with("sample.")));
-    assert!(distributed
-        .execute_sql("OPTIMIZE TABLE sample.tpch.lineitem", None)
-        .is_err());
+    assert!(
+        !catalog
+            .tables
+            .iter()
+            .any(|table| table.name.starts_with("sample."))
+    );
+    assert!(
+        distributed
+            .execute_sql("OPTIMIZE TABLE sample.tpch.lineitem", None)
+            .is_err()
+    );
     for mut worker in workers {
         worker.stop();
     }
@@ -412,7 +416,9 @@ async fn zero_catalog_distributed_uri_and_table_functions_e2e() {
     assert_eq!(resp.routing_mode, RoutingMode::DistributedCluster);
     assert_eq!(resp.rows, vec![vec![json!(3), json!(50)]]);
 
-    let csv = format!("read_csv('s3://{BUCKET}/options/rows.csv', delim=';', header=>false, nullstr=['NA','&=%'], ignore_errors=true)");
+    let csv = format!(
+        "read_csv('s3://{BUCKET}/options/rows.csv', delim=';', header=>false, nullstr=['NA','&=%'], ignore_errors=true)"
+    );
     let sql = format!("SELECT column0, column1 FROM {csv} ORDER BY column0");
     for engine in [&local, &control] {
         let resp = run_sql(engine, &sql).await;
@@ -468,7 +474,9 @@ async fn zero_catalog_distributed_uri_and_table_functions_e2e() {
         assert_eq!(distributed.rows, embedded.rows);
     }
     let uri = format!("s3://{BUCKET}/events/part_1.parquet");
-    let sql = format!("SELECT e.filename, id FROM read_parquet('s3://{BUCKET}/events/*.parquet') e WHERE e.filename = '{uri}' ORDER BY id");
+    let sql = format!(
+        "SELECT e.filename, id FROM read_parquet('s3://{BUCKET}/events/*.parquet') e WHERE e.filename = '{uri}' ORDER BY id"
+    );
     assert_eq!(
         run_sql(&control, &sql).await.rows,
         run_sql(&local, &sql).await.rows
@@ -509,23 +517,52 @@ async fn zero_catalog_distributed_uri_and_table_functions_e2e() {
     let events = format!("read_parquet('s3://{BUCKET}/events/*.parquet')");
     for sql in [
         format!("SUMMARIZE {events}"),
-        format!("SELECT l.id, r.amount FROM {events} l LEFT ASOF JOIN {events} r ON l.id > r.id ORDER BY l.id"),
-        format!("SELECT l.id, r.n FROM {events} l, LATERAL (SELECT COUNT(*) AS n FROM {events} r WHERE r.id=l.id+1) r ORDER BY l.id"),
+        format!(
+            "SELECT l.id, r.amount FROM {events} l LEFT ASOF JOIN {events} r ON l.id > r.id ORDER BY l.id"
+        ),
+        format!(
+            "SELECT l.id, r.n FROM {events} l, LATERAL (SELECT COUNT(*) AS n FROM {events} r WHERE r.id=l.id+1) r ORDER BY l.id"
+        ),
         format!("PIVOT {events} ON (id % 2) IN (0,1) USING SUM(amount)"),
         format!("PIVOT {events} ON (id % 2) USING SUM(amount)"),
         format!("UNPIVOT {events} ON id,amount INTO NAME field VALUE measure"),
     ] {
         let mut distributed = run_sql(&control, &sql).await;
         let mut standalone = run_sql(&local, &sql).await;
-        assert_eq!(distributed.routing_mode, RoutingMode::DistributedCluster, "{sql}");
-        assert!(!distributed.rows.is_empty(), "{sql}");
-        distributed.rows.sort_by_key(|row| serde_json::to_string(row).unwrap());
-        standalone.rows.sort_by_key(|row| serde_json::to_string(row).unwrap());
-        assert!(equal_analytic_value(&serde_json::json!(distributed.rows), &serde_json::json!(standalone.rows)),
-                "{sql}: {:?} vs {:?}", distributed.rows, standalone.rows);
         assert_eq!(
-            distributed.schema.fields.iter().map(|field| &field.name).collect::<Vec<_>>(),
-            standalone.schema.fields.iter().map(|field| &field.name).collect::<Vec<_>>(),
+            distributed.routing_mode,
+            RoutingMode::DistributedCluster,
+            "{sql}"
+        );
+        assert!(!distributed.rows.is_empty(), "{sql}");
+        distributed
+            .rows
+            .sort_by_key(|row| serde_json::to_string(row).unwrap());
+        standalone
+            .rows
+            .sort_by_key(|row| serde_json::to_string(row).unwrap());
+        assert!(
+            equal_analytic_value(
+                &serde_json::json!(distributed.rows),
+                &serde_json::json!(standalone.rows)
+            ),
+            "{sql}: {:?} vs {:?}",
+            distributed.rows,
+            standalone.rows
+        );
+        assert_eq!(
+            distributed
+                .schema
+                .fields
+                .iter()
+                .map(|field| &field.name)
+                .collect::<Vec<_>>(),
+            standalone
+                .schema
+                .fields
+                .iter()
+                .map(|field| &field.name)
+                .collect::<Vec<_>>(),
             "{sql}",
         );
     }

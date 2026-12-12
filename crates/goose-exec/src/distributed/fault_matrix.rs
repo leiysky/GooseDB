@@ -17,10 +17,10 @@
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use exn::Exn;
 use goose_ir::DataType;
@@ -28,14 +28,14 @@ use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::decode_row_vector_chunk;
-use goose_vector::encode_row_vector_chunk;
 use goose_vector::IoError;
 use goose_vector::RowVector;
 use goose_vector::ShuffleSegmentId;
 use goose_vector::ShuffleSegmentWriter;
 use goose_vector::ShuffleStore;
 use goose_vector::Vector;
+use goose_vector::decode_row_vector_chunk;
+use goose_vector::encode_row_vector_chunk;
 use parking_lot::Mutex;
 
 use super::packed::Publisher;
@@ -140,10 +140,10 @@ struct FaultyWriter<'a> {
 impl ShuffleSegmentWriter for FaultyWriter<'_> {
     fn append(&mut self, data: Vec<u8>) -> exn::Result<(), IoError> {
         let nth = self.store.appends.fetch_add(1, Ordering::AcqRel);
-        if let Fault::WriterAppendNth(n, code) = self.store.fault {
-            if nth == n {
-                return Err(self.store.inject(code, "segment append"));
-            }
+        if let Fault::WriterAppendNth(n, code) = self.store.fault
+            && nth == n
+        {
+            return Err(self.store.inject(code, "segment append"));
         }
         self.data.extend_from_slice(&data);
         Ok(())
@@ -255,10 +255,10 @@ impl ShuffleStore for FaultyShuffleStore {
     ) -> exn::Result<Vec<u8>, IoError> {
         if !index {
             let nth = self.data_reads.fetch_add(1, Ordering::AcqRel);
-            if let Fault::DataRangeNth(n, code) = self.fault {
-                if nth == n {
-                    return Err(self.inject(code, "segment range"));
-                }
+            if let Fault::DataRangeNth(n, code) = self.fault
+                && nth == n
+            {
+                return Err(self.inject(code, "segment range"));
             }
         }
         let objects = self.objects.lock();

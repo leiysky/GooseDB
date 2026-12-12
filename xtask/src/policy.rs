@@ -124,13 +124,13 @@ fn dependencies(package: &Package) -> Result<(), String> {
         ]),
         _ => None,
     };
-    if let Some(allowed) = expected {
-        if normal != allowed.iter().copied().collect() {
-            return Err(format!(
-                "{} requires normal direct dependencies {allowed:?}, found {normal:?}",
-                package.name
-            ));
-        }
+    if let Some(allowed) = expected
+        && normal != allowed.iter().copied().collect()
+    {
+        return Err(format!(
+            "{} requires normal direct dependencies {allowed:?}, found {normal:?}",
+            package.name
+        ));
     }
 
     if matches!(
@@ -749,21 +749,25 @@ fn check_file(path: &str, source: &str, test_only: bool) -> Result<(), String> {
             _ if !std_locks && names_std_lock(remaining) => {
                 Some("use parking_lot::{Mutex, RwLock, Condvar} instead of std::sync locks")
             }
-            _ if portable_core && is_arch_specific(remaining) => {
-                Some("core crates must stay architecture-agnostic (no target_arch, std::arch, or inline asm)")
-            }
+            _ if portable_core && is_arch_specific(remaining) => Some(
+                "core crates must stay architecture-agnostic (no target_arch, std::arch, or inline asm)",
+            ),
             [ident, ..]
                 if matches!(
                     ident.text,
                     "block_in_place" | "block_on_io" | "block_on_cleanup_io"
                 ) =>
             {
-                Some("use channel/spawn onto goose-io (run_io / bounded channels) instead of block_in_place or block_on_io")
+                Some(
+                    "use channel/spawn onto goose-io (run_io / bounded channels) instead of block_in_place or block_on_io",
+                )
             }
             [dot, method, open, ..]
                 if library && dot.text == "." && method.text == "block_on" && open.text == "(" =>
             {
-                Some("library crates must not call .block_on(..); submit futures to goose-io via run_io or bounded channels")
+                Some(
+                    "library crates must not call .block_on(..); submit futures to goose-io via run_io or bounded channels",
+                )
             }
             [ident, ..]
                 if NON_BLOCKING_SCAN_CURSORS.contains(&path)
@@ -772,7 +776,9 @@ fn check_file(path: &str, source: &str, test_only: bool) -> Result<(), String> {
                         "run_io" | "run_cleanup_io" | "try_get_chunks" | "get_chunks"
                     ) =>
             {
-                Some("cooperative scan batch cursors must yield MorselPoll::PendingIo instead of blocking on run_io or get_chunks")
+                Some(
+                    "cooperative scan batch cursors must yield MorselPoll::PendingIo instead of blocking on run_io or get_chunks",
+                )
             }
             _ => None,
         };
@@ -843,13 +849,14 @@ fn test_module_paths(path: &str, source: &str) -> Vec<String> {
             let end = after_pair(&tokens, index + 1, "[", "]");
             let attribute = &tokens[index..end];
             test_only |= test_cfg(attribute).is_some_and(|(len, _)| len == attribute.len());
-            if let [_, _, name, equals, value, _] = attribute {
-                if name.text == "path" && equals.text == "=" {
-                    file = value
-                        .text
-                        .strip_prefix('"')
-                        .and_then(|value| value.strip_suffix('"'));
-                }
+            if let [_, _, name, equals, value, _] = attribute
+                && name.text == "path"
+                && equals.text == "="
+            {
+                file = value
+                    .text
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'));
             }
             index = end;
         }
@@ -859,19 +866,20 @@ fn test_module_paths(path: &str, source: &str) -> Vec<String> {
                 index = after_pair(&tokens, index, "(", ")");
             }
         }
-        if let [keyword, name, semicolon, ..] = &tokens[index.min(tokens.len())..] {
-            if test_only && keyword.text == "mod" && semicolon.text == ";" {
-                match file {
-                    Some(file) => {
-                        let directory =
-                            path.rsplit_once('/').map_or("", |(directory, _)| directory);
-                        found.push(format!("{directory}/{file}"));
-                    }
-                    None => {
-                        let directory = module_directory(path);
-                        found.push(format!("{directory}/{}.rs", name.text));
-                        found.push(format!("{directory}/{}/", name.text));
-                    }
+        if let [keyword, name, semicolon, ..] = &tokens[index.min(tokens.len())..]
+            && test_only
+            && keyword.text == "mod"
+            && semicolon.text == ";"
+        {
+            match file {
+                Some(file) => {
+                    let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
+                    found.push(format!("{directory}/{file}"));
+                }
+                None => {
+                    let directory = module_directory(path);
+                    found.push(format!("{directory}/{}.rs", name.text));
+                    found.push(format!("{directory}/{}/", name.text));
                 }
             }
         }
@@ -976,11 +984,13 @@ mod tests {
         assert!(check_source(LIB, source).is_ok());
         let source = "mod fixtures { #![cfg(test)] fn f() { println!(\"ok\"); } }";
         assert!(check_source(LIB, source).is_ok());
-        assert!(check_source(
-            LIB,
-            &format!("{source} fn run() {{ println!(\"wrong\"); }}")
-        )
-        .is_err());
+        assert!(
+            check_source(
+                LIB,
+                &format!("{source} fn run() {{ println!(\"wrong\"); }}")
+            )
+            .is_err()
+        );
     }
 
     #[test]

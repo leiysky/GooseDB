@@ -25,29 +25,29 @@ use goose_vector::ScanMorsels;
 use goose_vector::TableSource;
 use parking_lot::Mutex;
 
+use super::PipelineSinkKind;
+use super::scheduling::SinkDriverState;
 use super::scheduling::run_sink_driver_tasks_quanta;
 use super::scheduling::schedule_sink_drivers;
-use super::scheduling::SinkDriverState;
 use super::sink::build_driver_sink;
-use super::PipelineSinkKind;
-use crate::engine::steps::apply_steps_and_feed;
+use crate::ProfileOperatorKind as Kind;
+use crate::engine::ExchangeBatchStream;
+use crate::engine::ExecutionContext;
 use crate::engine::steps::DriverSink;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
-use crate::engine::ExchangeBatchStream;
-use crate::engine::ExecutionContext;
+use crate::engine::steps::apply_steps_and_feed;
 use crate::error::ExecError;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::MetricsSnapshot;
 use crate::metrics::OperatorMetrics;
-use crate::operators::hash_join::spill::GraceSource;
 use crate::operators::hash_join::JoinProbeScratch;
+use crate::operators::hash_join::spill::GraceSource;
 use crate::planner::PhysicalPlan;
 use crate::pool::DriverBlock;
 use crate::pool::DriverTicket;
 use crate::pool::MorselThreadPool;
 use crate::spill_buffer::BatchStream;
-use crate::ProfileOperatorKind as Kind;
 
 pub(super) enum DriverSourcePlan<'plan> {
     Union(&'plan [PhysicalPlan], Arc<Schema>, Vec<RuntimeFilter>),
