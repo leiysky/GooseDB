@@ -23,6 +23,8 @@ import threading
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,6 +35,7 @@ if os.environ.get("GOOSE_TEST_INSTALLED") != "1":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import pygoose as goose
 from pygoose._cursor import Cursor
+from pygoose.compute import OnDemandCompute
 
 try:
     import pyarrow as pa
@@ -94,6 +97,125 @@ class RemoteHttpTest(unittest.TestCase):
         coordinator = Coordinator(reply)
         self.addCleanup(coordinator.close)
         return coordinator
+
+    def test_compute_provider_separates_new_work_from_reattachment(self):
+        record = {"job_id": 7, "state": "SUCCEEDED", "coordinator_id": "old"}
+        old = self.serve(lambda h, _: send(h, 200, record))
+        new = self.serve(lambda h, _: send(h, 200, dict(record, coordinator_id="new")))
+        calls = []
+
+        class Provider:
+            def acquire(self):
+                calls.append("acquire")
+                return goose.connect(new.url, token="new-reader")
+
+            def attach(self, coordinator_id):
+                calls.append(("attach", coordinator_id))
+                return goose.connect(old.url, token="original-reader")
+
+        with goose.connect(workspace='mount prod remote "pool"', compute={"pool": Provider()}) as db:
+            for bad_id, owner in [(False, "old"), (7, None), (7, "invalid\n")]:
+                with self.assertRaises(ValueError):
+                    db.resume("pool", bad_id, coordinator_id=owner)
+            self.assertEqual(calls, [])
+            original = db.resume("pool", 7, coordinator_id="old")
+            self.assertEqual(original.reference, {"job_id": 7, "coordinator_id": "old"})
+            self.assertEqual(db.submit("SELECT * FROM prod.x").reference["coordinator_id"], "new")
+            with self.assertRaisesRegex(goose.GooseError, "coordinator"):
+                db.resume("pool", 7, coordinator_id="gone")
+        self.assertEqual(calls, [("attach", "old"), "acquire", ("attach", "gone")])
+        self.assertEqual([r[0] for r in old.requests], ["GET", "GET"])
+        self.assertEqual(old.requests[0][2]["Authorization"], "Bearer original-reader")
+        self.assertEqual(old.requests[1][2]["X-Goose-Coordinator-Id"], "gone")
+        self.assertEqual([r[0] for r in new.requests], ["POST"])
+        self.assertEqual(new.requests[0][2]["Authorization"], "Bearer new-reader")
+
+    def test_concurrent_first_queries_share_startup_but_not_session_state(self):
+        api = self.serve(lambda h, _: send(h, 200, {"job_id": 7, "state": "SUCCEEDED"}))
+        events = []
+
+        @contextmanager
+        def start():
+            events.append("start")
+            try:
+                with goose.connect(api.url) as remote:
+                    yield remote
+            finally:
+                events.append("stop")
+
+        ready = threading.Barrier(2, timeout=10)
+        with OnDemandCompute(start) as pool:
+            with goose.connect(workspace='mount prod remote "pool"', compute={"pool": pool}) as db:
+                def read(default):
+                    with db.session() as child:
+                        if default:
+                            child.apply_workspace("use prod")
+                        ready.wait()
+                        child.submit("SELECT * FROM prod.x")
+
+                with ThreadPoolExecutor(2) as executor:
+                    list(executor.map(read, [True, False]))
+            self.assertEqual(events, ["start"])
+        pool.close()
+        self.assertEqual(events, ["start", "stop"])
+        self.assertCountEqual([r[3]["workspace"] for r in api.requests], [{"use": "prod"}, {}])
+        with self.assertRaisesRegex(goose.GooseError, "closed"):
+            pool.acquire()
+
+    def test_failed_compute_start_can_be_retried_by_caller(self):
+        events = []
+
+        @contextmanager
+        def start():
+            events.append("start")
+            try:
+                if len(events) == 1:
+                    raise TimeoutError("cold start")
+                yield object()
+            finally:
+                events.append("cleanup")
+
+        with OnDemandCompute(start) as pool:
+            with goose.connect(workspace='mount prod remote "pool"', compute={"pool": pool}) as db:
+                with self.assertRaisesRegex(TimeoutError, "cold start"):
+                    db.submit("SELECT * FROM prod.x")
+                with self.assertRaisesRegex(TypeError, "RemoteSession"):
+                    db.submit("SELECT * FROM prod.x")
+                self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
+        self.assertEqual(events, ["start", "cleanup", "start", "cleanup"])
+
+    def test_token_source_is_per_request_and_auth_failure_never_replays_a_job(self):
+        def reply(handler, _):
+            if handler.headers.get("Authorization") == "Bearer expired":
+                send(handler, 401, {"error": "expired"})
+            else:
+                send(handler, 200, {"job_id": 7, "state": "RUNNING", "coordinator_id": "east"})
+
+        api = self.serve(reply)
+        credentials = iter(["first", "second", "expired"])
+        remote = goose.connect(api.url, token=lambda: next(credentials))
+        with remote, goose.connect(workspace='mount prod remote "east"', compute={"east": remote}) as db:
+            self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
+            job = db.submit("SELECT * FROM prod.x")
+            job.cancel()
+            with self.assertRaisesRegex(goose.GooseError, "401"):
+                db.submit("SELECT * FROM prod.x")
+            self.assertEqual(job.reference, {"job_id": 7, "coordinator_id": "east"})
+        self.assertEqual([(r[0], r[2].get("Authorization")) for r in api.requests], [
+            ("POST", "Bearer first"), ("DELETE", "Bearer second"), ("POST", "Bearer expired")])
+
+    def test_invalid_token_sources_fail_before_http_without_echoing_secrets(self):
+        api = self.serve(lambda h, _: send(h, 401))
+
+        def failed():
+            raise RuntimeError("secret-from-credential-service")
+
+        for source in (failed, lambda: "", lambda: None, lambda: 123, lambda: "secret\nheader", lambda: "a b"):
+            with goose.connect(api.url, token=source) as db:
+                with self.assertRaisesRegex(goose.GooseError, "coordinator token") as error:
+                    db.submit("SELECT 1")
+                self.assertNotIn("secret", str(error.exception))
+        self.assertEqual(api.requests, [])
 
     def test_provisioning_plan_binds_the_controller_to_one_coordinator(self):
         body = {"coordinator_id": "sg-1", "desired_workers": 0, "min_workers": 0, "max_workers": 4,

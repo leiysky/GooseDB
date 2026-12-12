@@ -21,6 +21,7 @@ import re
 import ssl
 import time
 import uuid
+from typing import Callable
 from urllib.parse import urlsplit
 
 from ._cursor import Cursor
@@ -151,6 +152,13 @@ class Job:
     """A submitted SQL statement. Poll, wait for results, or request cancellation."""
 
 
+def _validate_job_reference(job_id, coordinator_id):
+    if type(job_id) is not int or not 0 < job_id < 1 << 64:
+        raise ValueError("Expected a positive job ID")
+    if not isinstance(coordinator_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]+", coordinator_id):
+        raise ValueError("Expected a coordinator ID")
+
+
 def _job_record(data):
     """Decode a Jobs API record, rejecting bodies that would otherwise fail later as KeyError."""
     try:
@@ -199,7 +207,7 @@ class _ResultBody:
 
 
 class RemoteSession:
-    def __init__(self, uri, *, token=None, workspace=None, tenant_id=None, timeout=30,
+    def __init__(self, uri, *, token: str | Callable[[], str] | None = None, workspace=None, tenant_id=None, timeout=30,
                  tls_ca_file=None, ssl_context=None):
         endpoint = urlsplit(uri)
         if (endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.username is not None
@@ -254,18 +262,29 @@ class RemoteSession:
         return self._api_request(method, "/jobs" + path, _job_record, payload,
                                  arrow=arrow, coordinator=coordinator, timeout=timeout)
 
+    def _authorization(self):
+        # A job can outlive its initial token. Resolve credentials before
+        # each request, without replaying submissions on a 401.
+        try:
+            token = self._token() if callable(self._token) else self._token
+        except Exception:
+            raise GooseError("Could not obtain a coordinator token") from None
+        if not isinstance(token, str) or not re.fullmatch(r"[!-~]+", token):
+            raise GooseError("Expected a non-empty printable ASCII coordinator token without spaces")
+        return "Bearer " + token
+
     def _api_request(self, method, path, decode, payload=None, *, arrow=False, coordinator=None, timeout=None):
         ep = self._endpoint
+        headers = {"Accept": _ARROW if arrow else "application/json"}
+        if self._token is not None:
+            headers["Authorization"] = self._authorization()
         limit = self.timeout if timeout is None else min(timeout, self.timeout) if self.timeout is not None else timeout
         if ep.scheme == "https":
             conn = http.client.HTTPSConnection(ep.hostname, ep.port, timeout=limit, context=self._tls)
         else:
             conn = http.client.HTTPConnection(ep.hostname, ep.port, timeout=limit)
-        headers = {"Accept": _ARROW if arrow else "application/json"}
         if coordinator or self._coordinator:
             headers["X-Goose-Coordinator-Id"] = coordinator or self._coordinator
-        if self._token:
-            headers["Authorization"] = "Bearer " + self._token
         if self.tenant_id:
             headers["X-Goose-Tenant"] = self.tenant_id
         body = None
@@ -326,10 +345,7 @@ class RemoteSession:
         """Read the original job without resubmitting SQL or fetching rows."""
         if self._closed:
             raise GooseError("Remote session is closed")
-        if type(job_id) is not int or not 0 < job_id < 1 << 64:
-            raise ValueError("Expected a positive job ID")
-        if not isinstance(coordinator_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]+", coordinator_id):
-            raise ValueError("Expected a coordinator ID")
+        _validate_job_reference(job_id, coordinator_id)
         record = self._request("GET", f"/{job_id}", coordinator=coordinator_id)
         if record["job_id"] != job_id or record.get("coordinator_id") != coordinator_id:
             raise GooseError("Job reference does not match its coordinator")
@@ -340,6 +356,9 @@ class RemoteSession:
         if self._closed:
             raise GooseError("Remote session is closed")
         sql, params = prepare(sql, params, remote=True)
+        return self._submit_prepared(sql, params, stage_execution_mode, stream=stream, inputs=inputs)
+
+    def _submit_prepared(self, sql, params, stage_execution_mode=None, *, stream, inputs=None):
         payload = {"sql": sql, "wait_ms": 0, "idempotency_key": str(uuid.uuid4())}
         if inputs:
             if not self._coordinator:

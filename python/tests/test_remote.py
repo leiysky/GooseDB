@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -33,6 +34,7 @@ if os.environ.get("GOOSE_TEST_INSTALLED") != "1":
 import pygoose as goose
 from pygoose._ipc import Reader
 from pygoose._remote import _HttpError, _ResultBody
+from pygoose.compute import OnDemandCompute
 
 
 class RemoteStreamTest(unittest.TestCase):
@@ -101,18 +103,23 @@ def _goose_binary():
     return default if default.is_file() else None
 
 
-def _start_coordinator(binary, token, timeout=15, *, workspace=None):
+def _start_coordinator(binary, token=None, timeout=15, *, workspace=None, config=None):
     """Serve an authenticated loopback coordinator; return its endpoint and a stop function."""
     scratch = tempfile.TemporaryDirectory()
-    token_file = Path(scratch.name, "token")
-    token_file.write_text(token, encoding="utf-8")
+    if config is None:
+        token_file = Path(scratch.name, "token")
+        token_file.write_text(token, encoding="utf-8")
+        flags = ["--token-file", str(token_file)]
+    else:
+        config_file = Path(scratch.name, "server.toml")
+        config_file.write_text(config, encoding="utf-8")
+        flags = ["--config", str(config_file)]
     env = {k: v for k, v in os.environ.items() if not k.startswith("GOOSE_")}
-    flags = []
     if workspace:
         path = Path(scratch.name, "Goosefile")
         path.write_text(workspace, encoding="utf-8")
         flags.extend(["-w", str(path)])
-    proc = subprocess.Popen([str(binary), "serve", *flags, "--http", "127.0.0.1:0", "--token-file", str(token_file),
+    proc = subprocess.Popen([str(binary), "serve", *flags, "--http", "127.0.0.1:0",
                              "--threads", "2"], cwd=scratch.name, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     ready = queue.Queue()
@@ -334,6 +341,72 @@ class PlacementTest(unittest.TestCase):
         remote = goose.connect(self.endpoint, token=self.token)
         self.addCleanup(remote.close)
         return goose.connect(workspace='mount prod remote "sg"', compute={"sg": remote})
+
+    def test_on_demand_coordinator_lifecycle_with_read_only_identity(self):
+        config = """
+            [[auth.tokens]]
+            subject = "reader"
+            tenant = "team"
+            token = "reader-first"
+            scopes = ["query:read"]
+            [[auth.tokens]]
+            subject = "reader"
+            tenant = "team"
+            token = "reader-rotated"
+            scopes = ["query:read"]
+            [[auth.tokens]]
+            subject = "colleague"
+            tenant = "team"
+            token = "other-reader"
+            scopes = ["query:read"]
+        """
+        token = "reader-first"
+        events = []
+
+        @contextmanager
+        def start():
+            endpoint, stop = _start_coordinator(self.binary, config=config, workspace='mount prod sample "tpch"')
+            events.append("start")
+            try:
+                with goose.connect(endpoint, token=lambda: token) as remote:
+                    yield remote
+            finally:
+                stop()
+                events.append("stop")
+
+        query = "SELECT count(*) FROM prod.region"
+        workspace = 'mount prod remote "lake"'
+        with OnDemandCompute(start) as pool:
+            with goose.connect(workspace=workspace, compute={"lake": pool}) as db:
+                self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
+                self.assertEqual(json.loads(db.sql("EXPLAIN PLACEMENT " + query).fetchone()[0])["compute"], "lake")
+                with self.assertRaisesRegex(goose.GooseError, "No running coordinator"):
+                    db.resume("lake", 1, coordinator_id="expired")
+                with self.assertRaisesRegex(goose.GooseError, "read-only"):
+                    db.submit("DROP TABLE prod.region")
+                with self.assertRaisesRegex(ValueError, "positional parameter count"):
+                    db.sql("SELECT ? FROM prod.region", [])
+                with self.assertRaisesRegex(ValueError, "Non-finite"):
+                    db.submit("SELECT $v FROM prod.region", {"v": float("nan")})
+                self.assertEqual(events, [])
+                self.assertEqual(db.sql(query).fetchone(), (5,))
+                job = db.submit(query)
+                reference = job.reference
+            self.assertEqual(events, ["start"])
+            token = "reader-rotated"
+            self.assertEqual(job.wait(5).result().fetchall(), [(5,)])
+            with goose.connect(workspace=workspace, compute={"lake": pool}) as db:
+                self.assertEqual(db.resume("lake", **reference).preview().fetchall(), [(5,)])
+                with self.assertRaisesRegex(goose.GooseError, "403"):
+                    pool.acquire().provisioning_plan()
+                token = "other-reader"
+                with self.assertRaisesRegex(goose.GooseError, "404"):
+                    db.resume("lake", **reference)
+                token = "expired-token"
+                with self.assertRaisesRegex(goose.GooseError, "401"):
+                    db.submit(query)
+                self.assertEqual(db.sql("SELECT 2").fetchone(), (2,))
+        self.assertEqual(events, ["start", "stop"])
 
     def test_alternating_queries_and_resuming_without_resubmission(self):
         with self.connect() as db:

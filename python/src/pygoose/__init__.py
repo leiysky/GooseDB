@@ -26,7 +26,7 @@ from contextlib import contextmanager as _contextmanager
 from threading import Condition as _Condition, RLock as _RLock
 
 from . import _ffi
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable as _Callable
 
 from ._cursor import Cursor
 from ._ffi import GooseError
@@ -218,16 +218,11 @@ class Session(_Handle):
                 raise GooseError("Another job is active in this session")
             return self._query(sql, params)
 
-    def _connection(self, name):
-        from ._remote import RemoteSession
-        target = self._compute.get(name)
-        if isinstance(target, RemoteSession):
-            return target.session()
-        if isinstance(target, str):
-            return RemoteSession(target)
-        raise GooseError(f"Configure compute {name!r} with a coordinator URL or RemoteSession")
+    def _connection(self, name, *, coordinator_id=None):
+        from .compute import _connection
+        return _connection(self._compute.get(name), name, coordinator_id=coordinator_id)
 
-    def _route(self, statement):
+    def _submit_remote(self, statement, params, *, stream):
         self._last_remote = None
         if not self._compute:
             return None
@@ -237,15 +232,21 @@ class Session(_Handle):
         placement = _json.loads(self._execute_query(query, None).fetchone()[0])
         if placement["compute"] is None:
             return None
+        # Reject invalid bindings before a cold start can allocate resources.
+        sql, values = _prepare(statement, _referenced_params(statement, params), remote=True)
         remote = self._connection(placement["compute"])
         remote.apply_workspace(placement["workspace"])
         self._last_remote = remote
-        return remote
+        return remote._submit_prepared(sql, values, stream=stream)
 
     def resume(self, compute, job_id, *, coordinator_id):
         """Reopen a materialized job on its original connection and coordinator."""
+        from ._remote import _validate_job_reference
         with self._borrow():
-            return self._connection(compute).resume(job_id, coordinator_id=coordinator_id)
+            # An invalid reference must never reach the provider's cold-start path.
+            _validate_job_reference(job_id, coordinator_id)
+            remote = self._connection(compute, coordinator_id=coordinator_id)
+            return remote.resume(job_id, coordinator_id=coordinator_id)
 
     def _query(self, sql, params=None, *, scope=None) -> QueryResult:
         if self._compute and self._active_job is None:
@@ -257,9 +258,9 @@ class Session(_Handle):
                     for _ in self._query(statement, scope=scope):
                         pass
             sql = statements[-1]
-            remote = self._route(sql)
-            if remote is not None:
-                return remote.sql(sql, _referenced_params(sql, params))
+            job = self._submit_remote(sql, params, stream=True)
+            if job is not None:
+                return job.result()
         sql, params = _prepare(sql, params)
         args = _Parameters(params) if params is not None else None
         if ";" not in sql:
@@ -335,9 +336,9 @@ class Session(_Handle):
                 statements = _statements(sql)
                 if len(statements) != 1:
                     raise ValueError("submit expects one statement with remote catalogs")
-                remote = self._route(statements[0])
-                if remote is not None:
-                    return remote.submit(statements[0], _referenced_params(statements[0], params))
+                remote_job = self._submit_remote(statements[0], params, stream=False)
+                if remote_job is not None:
+                    return remote_job
             job = LocalJob(self)
             self._active_job = job
             try:
@@ -478,7 +479,8 @@ class Database(_Handle):
 
 
 def connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None,
-            allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None, token=None,
+            allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None,
+            token: str | _Callable[[], str] | None = None,
             timeout=30, tls_ca_file=None, ssl_context=None, compute=None) -> Database | RemoteSession:
     if isinstance(uri, str) and uri.startswith(("http://", "https://")):
         if any(v is not None for v in (memory_limit_bytes, num_threads, scratch_dir, tenant_weight, compute)) or read_only or not allow_local_paths:
