@@ -16,7 +16,7 @@ import { defineConfig, type SiteConfig } from 'vitepress'
 import { writeRssFeed } from './rss'
 import { navEn, sidebarEn } from './sidebar/en'
 import { navZh, sidebarZh } from './sidebar/zh'
-import { paletteInitScript } from './theme/palette'
+import { defaultPalette, paletteInitScript, themeColors } from './theme/palette'
 import { SITE, applySummaryDescription, seoHead, sitemapItems, writeLlmsTxt } from './seo'
 
 const DESCRIPTION_EN =
@@ -32,12 +32,13 @@ export default defineConfig({
   description: DESCRIPTION_EN,
   cleanUrls: true,
   lastUpdated: false,
-  appearance: true,
+  appearance: defaultPalette,
   sitemap: {
     hostname: SITE,
     transformItems: (items) => sitemapItems(items, siteConfigRef!),
   },
   head: [
+    ['meta', { name: 'theme-color', content: themeColors[defaultPalette] }],
     ['script', { id: 'goose-docs-palette' }, paletteInitScript],
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
     ['link', { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/favicon-32.png' }],
@@ -45,8 +46,6 @@ export default defineConfig({
     ['link', { rel: 'apple-touch-icon', sizes: '180x180', href: '/apple-touch-icon-180.png' }],
     ['link', { rel: 'alternate', type: 'application/rss+xml', title: 'GooseDB Blog', href: '/feed.xml' }],
     ['link', { rel: 'alternate', type: 'application/rss+xml', title: 'GooseDB 博客', href: '/zh/feed.xml' }],
-    ['meta', { name: 'theme-color', media: '(prefers-color-scheme: light)', content: '#0B6E69' }],
-    ['meta', { name: 'theme-color', media: '(prefers-color-scheme: dark)', content: '#0F1215' }],
     ['meta', { property: 'og:site_name', content: 'GooseDB' }],
     ['meta', { property: 'og:image', content: `${SITE}/og-image-1200x630.png` }],
     ['meta', { property: 'og:image:width', content: '1200' }],
@@ -130,9 +129,12 @@ export default defineConfig({
         },
       },
     },
-    socialLinks: [{ icon: 'github', link: 'https://github.com/leiysky/GooseDB' }],
+    socialLinks: [{ icon: 'github', link: 'https://github.com/GeeseLabs/GooseDB' }],
   },
-  transformPageData(pageData) {
+  transformPageData(pageData, { siteConfig }) {
+    const path = pageData.relativePath
+    const translation = path.startsWith('zh/') ? path.slice(3) : `zh/${path}`
+    pageData.frontmatter.hasTranslation = siteConfig.pages.includes(translation)
     if (/^(zh\/)?blog\//.test(pageData.relativePath)) {
       pageData.frontmatter.sidebar ??= false
       if (/^(zh\/)?blog\/2/.test(pageData.relativePath)) {

@@ -106,26 +106,26 @@ function testRealSampleQ1() {
 
   assert.equal(trace.header.format, 'goose-flow-v0')
   assert.equal(trace.header.synthetic, false)
-  assert.equal(trace.header.commit, '9045d839')
-  assert.equal(trace.header.queryHash, 'c408818053fac6b2')
-  assert.equal(trace.header.sample_ms, 100)
+  assert.equal(trace.header.commit, '27d0f885')
+  assert.equal(trace.header.queryHash, '96d39228818a92b9')
+  assert.equal(trace.header.sample_ms, 20)
   assert.deepEqual(trace.header.workers, ['w0'])
   assert.equal(trace.header.plan.length, 4)
-  assert.equal(trace.timestamps.length, 34)
+  assert.equal(trace.timestamps.length, 94)
   assert.equal(trace.minT, 0)
-  assert.equal(trace.maxT, 3238)
+  assert.equal(trace.maxT, 1868)
   assert.equal(trace.globalGaps.length, 0)
   assert.equal(trace.maxDiskBytes, 0, 'real Q1 has no disk spill')
   assert.equal(trace.maxS3Bytes, 0, 'real Q1 has no S3 reads')
-  assert.equal(trace.maxMemoryBytes, 4227200, 'real Q1 peak memory across frames')
+  assert.equal(trace.maxMemoryBytes, 2657408, 'real Q1 peak memory across frames')
   assert.equal(trace.workerSeries.w0[0].prefetch_bytes, 0)
 
-  // Mid-execution frame at t=1519ms
-  const cursor = resolveTimeCursor(trace, 1519)
+  // Mid-execution frame at t=1516ms
+  const cursor = resolveTimeCursor(trace, 1516)
   assert.equal(cursor.inGlobalGap, false)
   const frame = trace.frames[cursor.frameIndex]
-  assert.equal(frame.t_ms, 1519)
-  assert.ok((frame.operators.n0.bytes_out_per_s ?? 0) > 15e9, 'Q1 SF100 scan exceeds 15 GB/s at t=1519ms')
+  assert.equal(frame.t_ms, 1516)
+  assert.ok((frame.operators.n0.bytes_out_per_s ?? 0) > 15e9, 'Q1 SF100 scan exceeds 15 GB/s at t=1516ms')
   assert.equal(frame.peak_edge_from, 'n0')
   assert.equal(frame.peak_edge_to, 'n1')
   assert.equal(frame.cpu_worker_count, 1)
@@ -877,7 +877,7 @@ function testSmartPacingAndPhases() {
   const q1 = parseFlowJsonl(q1Text)
   const q1Sched = computeSmartPacingSchedule(q1)
   assert.ok(q1Sched.slowMoBands.length >= 1, 'Q1 highlights startup ramp in slow-mo')
-  assert.ok(q1Sched.virtualDurationMs >= 3000 && q1Sched.virtualDurationMs <= 5500, 'Q1 virtual duration stays crisp')
+  assert.ok(q1Sched.virtualDurationMs >= 2200 && q1Sched.virtualDurationMs <= 2500, 'Q1 virtual duration stays crisp')
   assert.ok(detectQueryPhases(q1).length >= 2, 'Q1 auto-detects clickable execution phases')
 }
 
@@ -914,9 +914,22 @@ function testThreadHeatMatrixAndOperatorHeat() {
   assert.equal(formatThreadShortLabel('goose-worker-0'), 'w0')
   assert.equal(formatThreadShortLabel('goose-worker-15'), 'w15')
 
-  // 2. Q1 (no threads[]): returns null cleanly
-  const q1 = parseFlowJsonl(readFileSync(path.join(samplesDir, 'q1.real.jsonl'), 'utf8'))
-  assert.equal(buildThreadHeatMatrix(q1), null, 'Q1 without threads[] returns null heat matrix')
+  // 2. The 20 ms Q1 recording includes a runtime thread and 16 scan workers.
+  const q1Text = readFileSync(path.join(samplesDir, 'q1.real.jsonl'), 'utf8')
+  const q1 = parseFlowJsonl(q1Text)
+  const q1Mat = buildThreadHeatMatrix(q1)
+  assert.ok(q1Mat !== null)
+  assert.equal(q1Mat.mainRowCount, 0)
+  assert.equal(q1Mat.workerThreadCount, 17)
+  assert.equal(q1Mat.colCount, q1.frames.length)
+
+  // Older captures omit per-thread samples.
+  const legacy = q1Text.trim().split('\n').map((line) => {
+    const row = JSON.parse(line)
+    delete row.threads
+    return JSON.stringify(row)
+  }).join('\n')
+  assert.equal(buildThreadHeatMatrix(parseFlowJsonl(legacy)), null, 'no heat matrix without threads[]')
 
   // 3. Q9 (before #251): single-thread stall around 4,400ms
   const q9Before = parseFlowJsonl(readFileSync(path.join(samplesDir, 'q9-before251.real.jsonl'), 'utf8'))

@@ -10,12 +10,21 @@ source: /guide/quickstart
 
 ## 1. 安装或从源码构建
 
-预编译的 `goose` 二进制文件没有外部运行时依赖。如需从源码构建命令行工具或 11 符号 Arrow C/Python 动态库（`goose.h`，需要 Rust 1.98+）：
+安装零第三方依赖的 Python 包（`dependencies = []`，需要 Python 3.10+）即可直接运行内置查询：
 
 ```sh
+pip install pygoose
+python3 -c 'import pygoose; pygoose.sql("CALL tpch(6)").show()'
+```
+
+预编译的 `goose` 二进制文件没有外部运行时依赖。如需从源码构建 `goose` 命令行工具或 Arrow C/Python 动态库（`goose.h`，需要 Rust 1.98+），请先克隆仓库并将 `target/release` 加入 `PATH`：
+
+```sh
+git clone https://github.com/GeeseLabs/GooseDB.git
+cd GooseDB
 cargo build --locked --release -p goose-cli
 cargo build --locked --release -p goose-dataframe
-export PATH="$PWD/target/release:$PATH"
+export PATH="$PWD/target/release:$PATH"   # 写入 shell 配置文件以持久生效
 goose --version
 ```
 

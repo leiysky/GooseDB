@@ -239,6 +239,11 @@ const benchHref = computed(() => withBase(props.lang === 'zh' ? '/zh/benchmarks/
 const reproHref = computed(() =>
   withBase(props.lang === 'zh' ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce'),
 )
+const flowBaseHref = computed(() =>
+  withBase(props.lang === 'zh' ? '/zh/benchmarks/flow' : '/benchmarks/flow'),
+)
+const flowQ9Href = computed(() => `${flowBaseHref.value}?query=q9`)
+const flowQ1Href = computed(() => `${flowBaseHref.value}?query=q1`)
 </script>
 
 <template>
@@ -263,7 +268,7 @@ const reproHref = computed(() =>
           }}
         </p>
       </div>
-      <div class="bench-legend" aria-label="Series legend">
+      <div class="bench-legend" :aria-label="lang === 'zh' ? '数据系列图例' : 'Series legend'">
         <span class="legend-item"><i class="swatch swatch-goose" aria-hidden="true" />GooseDB</span>
         <span class="legend-item"><i class="swatch swatch-duck" aria-hidden="true" />DuckDB {{ dataset.duckdb_version }}</span>
         <span v-if="slowerCount > 0" class="legend-item"><i class="swatch swatch-slower" aria-hidden="true" />{{ lang === 'zh' ? 'GooseDB 较慢' : 'GooseDB slower' }}</span>
@@ -444,7 +449,11 @@ const reproHref = computed(() =>
                 class="bar-hit"
                 tabindex="0"
                 :data-qidx="bar.idx"
-                :aria-label="`${bar.q.id}: GooseDB ${bar.q.goose_s}s, DuckDB ${bar.q.duck_s}s, ratio ${bar.q.ratio.toFixed(2)}x`"
+                :aria-label="
+                  lang === 'zh'
+                    ? `${bar.q.id}：GooseDB ${bar.q.goose_s}秒，DuckDB ${bar.q.duck_s}秒，比值 ${bar.q.ratio.toFixed(2)}倍`
+                    : `${bar.q.id}: GooseDB ${bar.q.goose_s}s, DuckDB ${bar.q.duck_s}s, ratio ${bar.q.ratio.toFixed(2)}x`
+                "
                 @mouseenter="activeId = bar.q.id"
                 @focus="activeId = bar.q.id"
                 @click="activeId = bar.q.id"
@@ -481,6 +490,30 @@ const reproHref = computed(() =>
             </span>
           </template>
         </div>
+      </div>
+    </div>
+
+    <div class="bench-flow-callout">
+      <div class="bench-flow-copy">
+        <span class="bench-flow-kicker font-tech-label">
+          {{ lang === 'zh' ? '执行剖析 · 20 MS 采样' : 'EXECUTION PROFILE · 20 MS TRACE' }}
+        </span>
+        <span class="bench-flow-desc">
+          {{
+            lang === 'zh'
+              ? '交互式算子数据流 DAG 与 16 核线程热力时间轴实测回放'
+              : 'Interactive operator DAG throughput & 16-core thread timeline replay'
+          }}
+        </span>
+      </div>
+      <div class="bench-flow-actions">
+        <a :href="flowQ9Href" class="bench-flow-btn bench-flow-btn-primary">
+          <span class="bench-flow-dot" aria-hidden="true" />
+          {{ lang === 'zh' ? '回放 TPC-H Q9 →' : 'Replay TPC-H Q9 →' }}
+        </a>
+        <a :href="flowQ1Href" class="bench-flow-btn">
+          {{ lang === 'zh' ? '回放 TPC-H Q1 →' : 'Replay TPC-H Q1 →' }}
+        </a>
       </div>
     </div>
 

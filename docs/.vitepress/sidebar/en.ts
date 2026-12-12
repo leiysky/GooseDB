@@ -36,7 +36,7 @@ export const navEn: DefaultTheme.NavItem[] = [
     items: [
       { text: 'Contributing', link: '/contributing/' },
       { text: 'Doc style guide', link: '/contributing/doc-style' },
-      { text: 'Changelog (GitHub)', link: 'https://github.com/leiysky/GooseDB/blob/main/CHANGELOG.md' },
+      { text: 'Changelog (GitHub)', link: 'https://github.com/GeeseLabs/GooseDB/blob/main/CHANGELOG.md' },
     ],
   },
 ]
@@ -150,6 +150,7 @@ export const sidebarEn: DefaultTheme.Sidebar = {
       text: 'Benchmarks',
       items: [
         { text: 'SF100 results (121 queries)', link: '/benchmarks/' },
+        { text: 'Execution flow (Q9 & Q1)', link: '/benchmarks/flow' },
         { text: 'Reproduce', link: '/benchmarks/reproduce' },
       ],
     },

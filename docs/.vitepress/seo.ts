@@ -22,7 +22,7 @@ import { AUTHORS } from '../blog/authors'
 import { normalizeDate, normalizeList } from './blog'
 
 export const SITE = 'https://goosedb.org'
-const REPO = 'https://github.com/leiysky/GooseDB'
+const REPO = 'https://github.com/GeeseLabs/GooseDB'
 const OG_IMAGE = `${SITE}/og-image-1200x630.png`
 
 /** `zh/blog/2026/x.md` -> `/zh/blog/2026/x`, `zh/index.md` -> `/zh/` (cleanUrls). */

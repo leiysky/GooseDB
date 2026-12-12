@@ -1,0 +1,82 @@
+/* GeeseLabs · GooseDB Brand Design System
+ * Dark-mode-first engineering infrastructure theme
+ */
+
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap');
+
+:root,
+html.dark {
+  --bg-primary: #0B0F17;
+  --bg-elevated: #111827;
+  --border-subtle: #1E293B;
+  --text-primary: #F8FAFC;
+  --text-secondary: #94A3B8;
+  --text-muted: #64748B;
+  --beak: #FF5C00;
+  --beak-hover: #FF7224;
+  --beak-muted: rgba(255, 92, 0, 0.14);
+  --grid-line: rgba(100, 116, 139, 0.14);
+
+  --font-heading: 'Space Grotesk', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-body: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --brand-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+}
+
+html:not(.dark) {
+  --bg-primary: #F8FAFC;
+  --bg-elevated: #FFFFFF;
+  --border-subtle: #E2E8F0;
+  --text-primary: #0B0F17;
+  --text-secondary: #475569;
+  --text-muted: #64748B;
+  --beak: #FF5C00;
+  --beak-hover: #E05200;
+  --beak-muted: rgba(255, 92, 0, 0.10);
+  --grid-line: rgba(15, 23, 42, 0.08);
+}
+
+/* 1px Engineering Grid Background */
+.bg-engineering-grid {
+  background-color: var(--bg-primary);
+  background-image:
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+/* Core Typography Utilities */
+.font-display {
+  font-family: var(--font-heading);
+  letter-spacing: -0.03em;
+}
+
+.font-tech-label {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+/* Primary CTA Button */
+.btn-goosedb-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.625rem 1.25rem;
+  background-color: var(--accent);
+  color: var(--accent-ink);
+  font-family: var(--font-heading);
+  font-weight: 600;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  transition: background-color 150ms ease;
+}
+
+.btn-goosedb-primary:hover {
+  background-color: var(--accent-hover);
+}

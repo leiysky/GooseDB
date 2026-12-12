@@ -35,7 +35,7 @@ export const navZh: DefaultTheme.NavItem[] = [
     items: [
       { text: '文档风格规范', link: '/zh/contributing/doc-style' },
       { text: '参与贡献 (EN)', link: '/contributing/' },
-      { text: '变更日志 (GitHub)', link: 'https://github.com/leiysky/GooseDB/blob/main/CHANGELOG.md' },
+      { text: '变更日志 (GitHub)', link: 'https://github.com/GeeseLabs/GooseDB/blob/main/CHANGELOG.md' },
     ],
   },
 ]
@@ -89,6 +89,7 @@ export const sidebarZh: DefaultTheme.Sidebar = {
       text: '基准测试',
       items: [
         { text: 'SF100 完整结果（121 条）', link: '/zh/benchmarks/' },
+        { text: '执行数据流回放（Q9 / Q1）', link: '/zh/benchmarks/flow' },
         { text: '复现指南', link: '/zh/benchmarks/reproduce' },
       ],
     },
