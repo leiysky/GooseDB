@@ -17,11 +17,26 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager, ExitStack
+from contextvars import ContextVar
 from threading import Lock
 from typing import Callable, Protocol, runtime_checkable
 
+from ._cursor import Cursor
 from ._ffi import GooseError
-from ._remote import RemoteSession
+from ._params import prepare
+from ._remote import RemoteSession, _validate_job_reference
+
+# Only an explicit connect(flock=...) consults the caller's context. A Goosefile
+# cannot discover these bindings, even when an alias happens to match.
+_flocks = ContextVar("pygoose_flocks", default={})
+
+
+def sizes(*, provider=None):
+    """List available single-node sizes without starting a Flock."""
+    if provider is None:
+        from .flock import LocalProvisioner
+        provider = LocalProvisioner()
+    return provider.sizes()
 
 
 @runtime_checkable
@@ -109,3 +124,98 @@ def _connection(target, name, *, coordinator_id=None) -> RemoteSession:
             raise TypeError("Compute provider must return a RemoteSession")
         return remote.session()
     raise GooseError(f"Configure compute {name!r} with a coordinator URL, RemoteSession or ComputeProvider")
+
+
+class FlockSession:
+    """Route every statement to one trusted binding, including catalog-free SQL."""
+
+    def __init__(self, flock, compute=None):
+        if isinstance(flock, str):
+            if not flock.strip():
+                raise ValueError("Expected a non-empty Flock name")
+            bindings = _flocks.get() if compute is None else compute
+            if flock not in bindings:
+                raise GooseError(f"No compute binding for Flock {flock!r}")
+            self.name, self._target = flock, bindings[flock]
+        else:
+            from .flock import Flock
+
+            if not isinstance(flock, Flock):
+                raise ValueError("Expected a Flock or a non-empty Flock name")
+            if compute is not None:
+                raise ValueError("A Flock object already specifies its compute binding")
+            self.name, self._target = flock.name, flock
+        self._resources = ExitStack()
+        self._closed = False
+        self._last_job = None
+
+    @classmethod
+    def _temporary(cls, size, max_nodes, provider):
+        """Only the connection that creates a group owns its lifetime."""
+        from .flock import Flock
+
+        group = Flock(size=size, max_nodes=1 if max_nodes is None else max_nodes, provider=provider)
+        owner = cls(group)
+        owner._resources.enter_context(group)
+        return owner
+
+    def _check_open(self):
+        if self._closed:
+            raise GooseError("Flock session is closed")
+
+    def __enter__(self):
+        self._check_open()
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def close(self):
+        self._closed = True
+        self._resources.close()
+
+    def describe(self):
+        self._check_open()
+        from .flock import Flock
+
+        if not isinstance(self._target, Flock):
+            raise GooseError("This compute binding has no Flock description")
+        return self._target.describe()
+
+    def session(self):
+        self._check_open()
+        return FlockSession(self.name, {self.name: self._target})
+
+    def _submit(self, sql, params, mode, *, stream):
+        self._check_open()
+        if not isinstance(sql, str) or not sql.strip():
+            raise ValueError("Expected a SQL statement")
+        sql, params = prepare(sql, params, remote=True)
+        remote = _connection(self._target, self.name)
+        self._last_job = remote._submit_prepared(sql, params, mode, stream=stream)
+        return self._last_job
+
+    def submit(self, sql, params=None, *, stage_execution_mode=None):
+        return self._submit(sql, params, stage_execution_mode, stream=False)
+
+    def sql(self, sql, params=None, *, stage_execution_mode=None):
+        return self._submit(sql, params, stage_execution_mode, stream=True).result()
+
+    execute = sql
+
+    def resume(self, job_id, *, coordinator_id):
+        self._check_open()
+        _validate_job_reference(job_id, coordinator_id)
+        remote = _connection(self._target, self.name, coordinator_id=coordinator_id)
+        self._last_job = remote.resume(job_id, coordinator_id=coordinator_id)
+        return self._last_job
+
+    def cursor(self):
+        return Cursor(self)
+
+    def cancel(self):
+        if self._last_job:
+            self._last_job.cancel()
+
+    def progress(self):
+        return self._last_job.progress() if self._last_job else {"phase": "idle"}

@@ -29,8 +29,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python" / "src"))
 import pygoose
+from pygoose._local_workers import LocalWorkers, stop
 from pygoose.provisioning import WorkerController
-from local_provisioner import LocalWorkers, stop
 
 
 def main():

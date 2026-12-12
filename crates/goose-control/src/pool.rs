@@ -54,6 +54,8 @@ pub struct PoolConfig {
     pub scale_out_threshold_bytes: u64,
     /// Above this estimated scan size, a worker lease is required even on a cold pool.
     pub max_local_scan_bytes: Option<u64>,
+    /// Ask for speculative capacity while a cold query runs on the coordinator.
+    pub prewarm_enabled: bool,
     pub cold_scale_out_threshold_bytes: u64,
     pub target_bytes_per_worker: u64,
     pub slots_per_worker: usize,
@@ -70,6 +72,7 @@ impl Default for PoolConfig {
             idle_ttl_secs: 120,
             scale_out_threshold_bytes: crate::DEFAULT_SCALE_OUT_THRESHOLD_BYTES,
             max_local_scan_bytes: None,
+            prewarm_enabled: true,
             cold_scale_out_threshold_bytes: DEFAULT_COLD_SCALE_OUT_THRESHOLD_BYTES,
             target_bytes_per_worker: 256 << 20,
             slots_per_worker: DEFAULT_SLOTS_PER_WORKER,
@@ -95,6 +98,9 @@ impl PoolConfig {
     pub fn effective_cold_threshold_bytes(&self) -> u64 {
         self.cold_scale_out_threshold_bytes
             .max(self.scale_out_threshold_bytes)
+    }
+    pub(super) fn runs_locally_when_cold(&self, bytes: u64) -> bool {
+        bytes < self.effective_cold_threshold_bytes() && !self.requires_workers(bytes)
     }
     pub(super) fn requires_workers(&self, bytes: u64) -> bool {
         self.max_local_scan_bytes.is_some_and(|limit| bytes > limit)

@@ -360,18 +360,20 @@ impl ControlPlane {
                 );
             }
             let warm_count = self.cluster.healthy_workers().len();
-            // Case 2: cold cluster + medium scan (< cold_scale_out_threshold_bytes):
-            // execute immediately at 0ms locally AND trigger background worker pre-warm.
-            if warm_count == 0
-                && bytes < pool.cfg.effective_cold_threshold_bytes()
-                && !pool.cfg.requires_workers(bytes)
-            {
-                pool.record_prewarm(need);
+            // The last warm worker can leave between planning and admission.
+            if warm_count == 0 && pool.cfg.runs_locally_when_cold(bytes) {
+                if pool.cfg.prewarm_enabled {
+                    pool.record_prewarm(need);
+                }
                 return attempt(
                     ExecutionDispatch::FixedWorkers {
                         addrs: &[],
                         oom_retry: false,
-                        reason: "cold_prewarm",
+                        reason: if pool.cfg.prewarm_enabled {
+                            "cold_prewarm"
+                        } else {
+                            "local_only"
+                        },
                     },
                     Some(prepared),
                     &mut chosen_route,

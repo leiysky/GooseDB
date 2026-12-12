@@ -119,7 +119,7 @@ class DatabaseTest(unittest.TestCase):
                     self.assertEqual(result, [(v,) for v in expected])
 
     def test_public_namespace(self):
-        expected = ["GooseError", "Database", "Job", "QueryResult", "RemoteSession", "SchemaField",
+        expected = ["Flock", "Size", "GooseError", "Database", "Job", "QueryResult", "RemoteSession", "SchemaField",
                     "Session", "connect", "sql", "version"]
         self.assertEqual(goose.__all__, expected)
         self.assertEqual(dir(goose), sorted(expected))

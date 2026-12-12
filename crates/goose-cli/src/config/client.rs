@@ -448,6 +448,30 @@ impl ClientSettings {
         })
     }
 
+    pub fn validate_flock(&self, opts: &SqlOptions) -> exn::Result<(), CliError> {
+        if self.endpoint.is_some()
+            || self.warehouse.is_some()
+            || opts.remote.token.is_some()
+            || opts.remote.token_file.is_some()
+        {
+            exn::bail!(CliError::invalid_arg(
+                "--size starts a temporary Flock with its own credentials. Remove the configured endpoint, connection, warehouse or token."
+            ));
+        }
+        if opts.common.threads.is_some()
+            || opts.common.memory_limit.is_some()
+            || opts.common.scratch_dir.is_some()
+            || opts.cache.cache_dir.is_some()
+            || opts.cache.cache_disk.is_some()
+            || opts.cache.cache_memory.is_some()
+        {
+            exn::bail!(CliError::invalid_arg(
+                "--size sets per-node execution limits. Remove explicit thread, memory, scratch and cache options."
+            ));
+        }
+        Ok(())
+    }
+
     pub fn target(&self) -> exn::Result<Option<CoordinatorTarget>, CliError> {
         let Some(endpoint) = &self.endpoint else {
             return Ok(None);

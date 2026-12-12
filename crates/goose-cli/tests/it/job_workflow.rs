@@ -847,3 +847,33 @@ quota = { max_memory_bytes = 671088640 }
         assert_eq!(data["rows"], json!([[7], [9]]));
     }
 }
+
+#[test]
+fn temporary_flock_resolves_before_running_read_only_sql() {
+    let home = CliFixture::new();
+    let run = |args: &[&str]| {
+        command(&home.0)
+            .env_remove("GOOSE_CONNECTION")
+            .current_dir(&home.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let details: Value = serde_json::from_str(&checked_output(run(&[
+        "config", "sizes", "--json", "--size", "1:128MiB",
+    ])))
+    .unwrap();
+    assert_eq!(details["resolved"]["max_nodes"], 1);
+    assert_eq!(details["resolved"]["size"]["memory_bytes"], 128 << 20);
+    let out = checked_output(run(&["--size", "1:128MiB", "sql", "SELECT 42"]));
+    assert!(out.contains("42"));
+    for options in [
+        &["--size", "1:128MiB", "CREATE TABLE t(x INT)"][..],
+        &["--size", "1:128MiB", "--threads", "2", "SELECT 1"],
+        &["--max-nodes", "2", "SELECT 1"],
+        &["--size", "XS", "--max-nodes", "0", "SELECT 1"],
+        &["--size", "1:128MiB", "--detach", "SELECT 1"],
+    ] {
+        assert!(!run(options).status.success(), "{options:?}");
+    }
+}

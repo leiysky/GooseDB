@@ -37,9 +37,11 @@ from ._stream import QueryResult, SchemaField, capsule_pointer as _capsule_point
 from ._workspace import embedded_workspace as _workspace
 
 if TYPE_CHECKING:  # resolved lazily at runtime, but visible to type checkers
+    from .compute import FlockSession
+    from .flock import Flock, Provisioner, Size
     from ._remote import Job, RemoteSession
 
-__all__ = ["GooseError", "Database", "Job", "QueryResult", "RemoteSession", "SchemaField", "Session", "connect", "sql", "version"]
+__all__ = ["Flock", "Size", "GooseError", "Database", "Job", "QueryResult", "RemoteSession", "SchemaField", "Session", "connect", "sql", "version"]
 
 
 def __dir__() -> list[str]:
@@ -49,6 +51,9 @@ def __dir__() -> list[str]:
 def __getattr__(name: str):
     # The remote client pulls in http.client, ssl and email; embedded sessions
     # never need it, so it is imported on first use.
+    if name in ("Flock", "Size"):
+        from . import flock
+        return getattr(flock, name)
     if name in ("Job", "RemoteSession"):
         from . import _remote
 
@@ -481,7 +486,23 @@ class Database(_Handle):
 def connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None,
             allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None,
             token: str | _Callable[[], str] | None = None,
-            timeout=30, tls_ca_file=None, ssl_context=None, compute=None) -> Database | RemoteSession:
+            timeout=30, tls_ca_file=None, ssl_context=None, compute=None, flock: str | Flock | None = None,
+            size: str | Size | None = None, max_nodes: int | None = None,
+            provider: Provisioner | None = None) -> Database | RemoteSession | FlockSession:
+    if size is None and (max_nodes is not None or provider is not None):
+        raise ValueError("max_nodes and provider require size")
+    if size is not None and (flock is not None or compute is not None):
+        raise ValueError("Choose size or an existing compute binding")
+    if flock is not None or size is not None:
+        if (uri != ":memory:" or read_only or not allow_local_paths or timeout != 30 or
+                any(v is not None for v in (workspace, memory_limit_bytes, num_threads, scratch_dir,
+                                            tenant_id, tenant_weight, token, tls_ca_file, ssl_context))):
+            raise ValueError("A Flock uses the workspace and credentials of its compute binding")
+        from .compute import FlockSession
+
+        if size is not None:
+            return FlockSession._temporary(size, max_nodes, provider)
+        return FlockSession(flock, compute)
     if isinstance(uri, str) and uri.startswith(("http://", "https://")):
         if any(v is not None for v in (memory_limit_bytes, num_threads, scratch_dir, tenant_weight, compute)) or read_only or not allow_local_paths:
             raise ValueError("Embedded session options cannot be applied to a remote coordinator")

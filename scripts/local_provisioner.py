@@ -16,9 +16,7 @@
 
 import argparse
 import os
-import secrets
 import signal
-import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack
@@ -28,64 +26,8 @@ from threading import Event
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python" / "src"))
 import pygoose
-from pygoose.provisioning import Allocation, WorkerController
-
-
-def stop(process):
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-
-
-class LocalWorkers:
-    """Supervise only children launched by this process, one per pool slot."""
-
-    def __init__(self, binary, url, directory, cluster_token_file=None):
-        self.binary = binary
-        self.url = url
-        self.directory = directory
-        self.cluster_token_file = cluster_token_file
-        self.children = {}
-
-    def inventory(self, coordinator_id):
-        for (owner, _), (allocation, child) in self.children.items():
-            if owner == coordinator_id:
-                if child.poll() is not None:
-                    raise RuntimeError(f"{allocation.worker_id} exited unexpectedly ({child.returncode})")
-                yield allocation
-
-    def ensure_worker(self, coordinator_id, slot):
-        key = coordinator_id, slot
-        if key in self.children:
-            return
-        worker_id = "local-" + secrets.token_hex(8)
-        args = [self.binary, "worker", "--id", worker_id, "--join", self.url,
-                "--threads", "2", "--direct-bind", "127.0.0.1:0"]
-        if self.cluster_token_file:
-            args.extend(["--cluster-token-file", self.cluster_token_file])
-        # Do not give workers the controller's client token or host credentials.
-        child = subprocess.Popen(args, cwd=self.directory, stdin=subprocess.DEVNULL,
-                                 env={"HOME": str(self.directory), "PATH": os.defpath, "RUST_LOG": "warn"})
-        self.children[key] = Allocation(slot, worker_id, str(child.pid)), child
-
-    def release_worker(self, coordinator_id, allocation, generation):
-        key = coordinator_id, allocation.slot
-        record = self.children.get(key)
-        if record is None or record[0] != allocation:
-            return
-        stop(record[1])
-        del self.children[key]
-        if record[1].returncode != 0:
-            raise RuntimeError(f"{allocation.worker_id} failed to drain cleanly")
-
-    def close(self):
-        for _, child in self.children.values():
-            stop(child)
-        self.children.clear()
+from pygoose._local_workers import LocalWorkers
+from pygoose.provisioning import WorkerController
 
 
 def main():

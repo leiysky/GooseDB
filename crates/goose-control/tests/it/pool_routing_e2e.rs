@@ -103,6 +103,35 @@ fn s3_creds(endpoint: &str) -> StorageCredentials {
 }
 
 #[test]
+fn cold_local_query_without_prewarm_never_requests_a_worker() {
+    let control = ControlPlane::new(Default::default());
+    let cfg = PoolConfig {
+        prewarm_enabled: false,
+        scale_out_threshold_bytes: 1024,
+        cold_scale_out_threshold_bytes: 1 << 20,
+        max_workers: 2,
+        ..Default::default()
+    };
+    let sql = "SELECT SUM(x) FROM range(0, 10000) t(x)";
+    assert_eq!(control.estimate_needed_workers(sql, &cfg).unwrap(), 0);
+    let large = "SELECT SUM(x) FROM range(0, 1000000) t(x)";
+    assert_eq!(control.estimate_needed_workers(large, &cfg).unwrap(), 1);
+    let _pool = control
+        .cluster
+        .start_pool(cfg, "local".into(), Box::new(ManualProvisioner))
+        .unwrap();
+    assert_eq!(
+        control.explain_sql(sql).unwrap().recommended_routing,
+        RoutingMode::LocalScaleUp
+    );
+    assert_eq!(
+        control.execute_sql(sql, None).unwrap().routing_mode,
+        RoutingMode::LocalScaleUp
+    );
+    assert_eq!(control.cluster.autoscaler_metrics().desired_workers, 0);
+}
+
+#[test]
 fn retained_inputs_use_a_worker_lease_under_a_local_scan_limit() {
     let control = ControlPlane::new(ControlPlaneConfig {
         num_threads: 4,

@@ -74,6 +74,10 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     };
     let interactive = script.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
     let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
+    let flock = crate::flock::LocalConfig::resolve(&args.sizing)?;
+    if flock.is_some() {
+        settings.validate_flock(&args.options)?;
+    }
     if args.detach {
         let target = settings.target()?;
         let sql = match script {
@@ -133,6 +137,11 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     mode.timer = settings.timing;
     mode.editor = settings.editor.clone();
     mode.render.color = mode.editor.color;
+    if let Some(spec) = flock {
+        let workspace =
+            workspace::load(settings.workspace.as_deref(), WorkspacePosture::TrustedHost).await?;
+        return crate::flock::run(spec, workspace, script.as_deref(), &source_name, mode).await;
+    }
     if let Some(target) = settings.target()? {
         if crate::profile::capture_path().is_some()
             && script
@@ -179,7 +188,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     .await
 }
 
-async fn run_remote_sql(
+pub(crate) async fn run_remote_sql(
     target: &config::CoordinatorTarget,
     spec: WorkspaceSpec,
     script: Option<&str>,

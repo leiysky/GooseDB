@@ -211,8 +211,13 @@ impl ControlPlane {
         let effective = session.effective_catalog();
         let splits = pool::split_count(plan, &effective, session.config().morsel_size);
         let workers = self.cluster.healthy_workers();
+        // With speculative provisioning disabled, EXPLAIN, admission and
+        // the worker plan must agree that a cold local query needs no nodes.
+        let cold_local =
+            !cfg.prewarm_enabled && workers.is_empty() && cfg.runs_locally_when_cold(bytes);
         let need = cfg.needed(
-            state.can_distribute_with_session(plan, session)
+            !cold_local
+                && state.can_distribute_with_session(plan, session)
                 && (goose_vector::ScanByteBudget::current()
                     .remaining()
                     .is_none()

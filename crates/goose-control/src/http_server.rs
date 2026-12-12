@@ -519,7 +519,17 @@ async fn route_authorized_request(
     {
         return HttpOut::json(503, &json!({"error": "Coordinator is draining"}));
     }
-    control.cluster.touch_activity();
+    // A controller polls even when demand is zero. Observing the pool must
+    // not keep an otherwise idle coordinator alive indefinitely.
+    if !matches!(
+        (req.method.as_str(), req.path.as_str()),
+        (
+            "GET",
+            "/api/v1/autoscaler/plan" | "/api/v1/autoscaler/metrics"
+        )
+    ) {
+        control.cluster.touch_activity();
+    }
     let request_control = || {
         let mut scoped = control.clone().with_tenant(tenant.clone());
         scoped.caller = caller;
