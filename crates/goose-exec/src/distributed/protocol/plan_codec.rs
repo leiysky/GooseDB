@@ -1923,6 +1923,31 @@ pub fn encode_profile_node(w: &mut BufWriter, p: &ExecutionProfileNode) {
     w.u64(p.metrics.pruned_files);
     w.u64(p.metrics.spilled_bytes);
     w.u64(p.metrics.spill_files);
+    let scan = &p.metrics.scan_timing;
+    w.bool(scan.recorded());
+    if scan.recorded() {
+        w.u64(scan.planned_row_groups);
+        w.u64(scan.read_intervals);
+        w.u64(scan.cpu_samples);
+        w.u64(scan.unavailable_samples);
+        w.u64(scan.sampled_cpu_ns);
+        w.u64(scan.sampled_wall_ns);
+        w.u64(scan.claim_calls);
+        w.u64(scan.claim_ns);
+    }
+    let reads = &p.metrics.fragment_reads;
+    let present = reads.recorded();
+    w.bool(present);
+    if present {
+        w.u64(reads.get_requests);
+        w.u64(reads.get_bytes);
+        w.u64(reads.get_ns);
+        w.u64(reads.stat_requests);
+        w.u64(reads.stat_ns);
+        w.u64(reads.parquet_footers.opens);
+        w.u64(reads.parquet_footers.ranges);
+        w.u64(reads.parquet_footers.bytes);
+    }
     w.write_slice(&p.children, encode_profile_node);
 }
 
@@ -1988,8 +2013,6 @@ fn decode_profile_node_body(
     let metrics = MetricsSnapshot {
         local_operator_ids: Vec::new(),
         incomplete_local_cost: true,
-        // Sampled scan clocks are local to a worker.
-        scan_timing: Default::default(),
         wall_time_ns: r.u64()?,
         rows_in: r.u64()?,
         rows_out: r.u64()?,
@@ -2003,6 +2026,36 @@ fn decode_profile_node_body(
         pruned_files: r.u64()?,
         spilled_bytes: r.u64()?,
         spill_files: r.u64()?,
+        scan_timing: if r.bool()? {
+            crate::ScanTiming {
+                planned_row_groups: r.u64()?,
+                read_intervals: r.u64()?,
+                cpu_samples: r.u64()?,
+                unavailable_samples: r.u64()?,
+                sampled_cpu_ns: r.u64()?,
+                sampled_wall_ns: r.u64()?,
+                claim_calls: r.u64()?,
+                claim_ns: r.u64()?,
+            }
+        } else {
+            Default::default()
+        },
+        fragment_reads: if r.bool()? {
+            goose_vector::FragmentReads {
+                get_requests: r.u64()?,
+                get_bytes: r.u64()?,
+                get_ns: r.u64()?,
+                stat_requests: r.u64()?,
+                stat_ns: r.u64()?,
+                parquet_footers: goose_vector::FooterReads {
+                    opens: r.u64()?,
+                    ranges: r.u64()?,
+                    bytes: r.u64()?,
+                },
+            }
+        } else {
+            Default::default()
+        },
     };
     let children = r.read_vec(decode_profile_node)?;
     Ok(ExecutionProfileNode {

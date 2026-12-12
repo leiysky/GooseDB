@@ -1402,6 +1402,7 @@ async fn fetch_parquet_footer_bytes_inner(
         Bytes::from(combined)
     };
 
+    query_scan().observe_parquet_footer(raw_footer.len(), tail.len());
     Ok(RawParquetFooter {
         file_len,
         footer_start,

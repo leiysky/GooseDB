@@ -789,14 +789,53 @@ mod profile_tests {
             fixture.extend(2u32.to_le_bytes());
             fixture.extend(3u64.to_le_bytes());
             fixture.extend(8u64.to_le_bytes());
-            fixture.extend([0; 12 * 8 + 4]); // twelve metric counters and zero children
+            fixture.extend([0; 12 * 8 + 2 + 4]); // counters, two absent samples, no children
             assert_eq!(w.buf, fixture, "{kind:?}");
             let mut measured = node.clone();
-            measured.metrics.scan_timing.cpu_samples = 1;
-            measured.metrics.scan_timing.sampled_cpu_ns = 15;
+            measured.metrics.scan_timing = crate::ScanTiming {
+                planned_row_groups: 12,
+                read_intervals: 34,
+                cpu_samples: 2,
+                unavailable_samples: 1,
+                sampled_cpu_ns: 15,
+                sampled_wall_ns: 29,
+                claim_calls: 9,
+                claim_ns: 3,
+            };
+            measured.metrics.fragment_reads = goose_vector::FragmentReads {
+                get_requests: 7,
+                get_bytes: 233,
+                get_ns: 31,
+                stat_requests: 4,
+                stat_ns: 10,
+                parquet_footers: goose_vector::FooterReads {
+                    opens: 2,
+                    ranges: 3,
+                    bytes: 97,
+                },
+            };
             let mut measured_wire = BufWriter::new();
             encode_profile_node(&mut measured_wire, &measured);
-            assert_eq!(measured_wire.buf, w.buf);
+            let decoded = decode_profile_node(&mut BufReader::new(&measured_wire.buf)).unwrap();
+            assert_eq!(decoded.metrics.scan_timing, measured.metrics.scan_timing);
+            assert_eq!(
+                decoded.metrics.fragment_reads,
+                measured.metrics.fragment_reads
+            );
+            let mut merged = decoded.metrics.clone();
+            merged.merge_from(&decoded.metrics);
+            assert_eq!(merged.scan_timing.planned_row_groups, 24);
+            assert_eq!(merged.scan_timing.sampled_cpu_ns, 30);
+            assert_eq!(merged.fragment_reads.get_bytes, 466);
+            assert_eq!(merged.fragment_reads.stat_requests, 8);
+            assert_eq!(
+                merged.fragment_reads.parquet_footers,
+                goose_vector::FooterReads {
+                    opens: 4,
+                    ranges: 6,
+                    bytes: 194
+                }
+            );
             let read = decode_profile_node(&mut BufReader::new(&w.buf)).unwrap();
             assert!(!read.metrics.scan_timing.recorded());
             assert_eq!(read.kind, node.kind);

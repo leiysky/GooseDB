@@ -1495,3 +1495,69 @@ fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
     drop(workers);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn in_process_fragment_reads_use_shard_scopes_and_merge_once() {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_ir::TableScanSpec;
+    use goose_vector::IoMorsel;
+    use goose_vector::ScanByteBudget;
+    use goose_vector::TableSource;
+
+    struct EmptyListing(Schema);
+    impl TableSource for EmptyListing {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            "listing"
+        }
+        fn schema(&self) -> &Schema {
+            &self.0
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            None
+        }
+        fn plan_morsels(
+            &self,
+            _: Option<&[usize]>,
+            _: &[goose_ir::Expr],
+            _: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, goose_vector::ScanPlanStats), goose_vector::IoError>
+        {
+            let budget = ScanByteBudget::current();
+            budget.observe_parquet_footer(80, 64);
+            budget.observe_remote_get(64, 4);
+            budget.observe_remote_get(16, 2);
+            Ok((vec![], Default::default()))
+        }
+        fn read_morsel(
+            &self,
+            _: &IoMorsel,
+            _: usize,
+        ) -> exn::Result<Vec<RowVector>, goose_vector::IoError> {
+            unreachable!("no data after pruning")
+        }
+    }
+
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let plan = PhysicalPlan::Scan {
+        spec: TableScanSpec::new("listing", schema.clone()),
+    };
+    let source: Arc<dyn TableSource> = Arc::new(EmptyListing(schema));
+    let catalog = HashMap::from([("listing".to_owned(), source)]);
+    let mut cfg = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 2 });
+    cfg.scan_byte_budget = ScanByteBudget::tracked(None);
+    let _scope = cfg.scan_byte_budget.enter();
+    let (_, profile) = Coordinator::execute(&plan, &cfg, &catalog).unwrap();
+    let reads = profile.root.unwrap().metrics.fragment_reads;
+    assert_eq!(reads.parquet_footers.opens, 2);
+    assert_eq!(reads.parquet_footers.ranges, 4);
+    assert_eq!(reads.parquet_footers.bytes, 160);
+    assert_eq!(reads.get_requests, 4);
+    assert_eq!(reads.get_bytes, 160);
+    assert_eq!(cfg.scan_byte_budget.coordinator_footers().opens, 0);
+}

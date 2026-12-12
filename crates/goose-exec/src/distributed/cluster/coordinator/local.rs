@@ -85,6 +85,11 @@ impl LocalStages<'_> {
             cfg.scan_byte_budget =
                 cfg.scan_byte_budget
                     .with_scan_shard(self.execution, stage, wid, n);
+            // Include source planning as well as reads that run on driver threads.
+            let _scan = cfg
+                .scan_byte_budget
+                .tracks_progress()
+                .then(|| cfg.scan_byte_budget.enter());
             let mut ctx = ExecutionContext::local(&cfg, self.state.catalog);
             ctx.cancelled = Some(&self.state.cancelled);
             ctx.parent_cancelled = self.state.parent_cancelled;
@@ -106,9 +111,10 @@ impl LocalStages<'_> {
                     Some(output) => crate::engine::execute_to_output(plan, &ctx, output)?,
                     None => execute_physical_plan(plan, &ctx)?,
                 };
-            let root = profile
+            let mut root = profile
                 .root
                 .ok_or_else(|| ExecError::internal("Stage returned no profile"))?;
+            root.metrics.fragment_reads = cfg.scan_byte_budget.fragment_reads();
             let sample = worker_stage_sample(
                 format!("inproc://worker-{wid}"),
                 started.elapsed().as_secs_f64() * 1000.,

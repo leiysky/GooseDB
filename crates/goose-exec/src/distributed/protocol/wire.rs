@@ -1316,8 +1316,8 @@ fn read_shuffle_counters(
 }
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3MA carries the attempt ID on result fragments without an outgoing exchange.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3MA");
+/// X3MC carries scan timing, storage operations and Parquet footer reads.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3MC");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(

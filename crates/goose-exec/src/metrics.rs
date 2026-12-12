@@ -18,10 +18,11 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-/// Aggregate source-read samples and scheduling time for a local scan.
+/// Aggregate source-read samples and scheduling time across scan drivers.
 /// CPU and wall durations cover exactly the intervals with two usable CPU readings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScanTiming {
+    pub planned_row_groups: u64,
     pub read_intervals: u64,
     pub cpu_samples: u64,
     pub unavailable_samples: u64,
@@ -33,6 +34,9 @@ pub struct ScanTiming {
 
 impl ScanTiming {
     fn merge(&mut self, other: &Self) {
+        self.planned_row_groups = self
+            .planned_row_groups
+            .saturating_add(other.planned_row_groups);
         self.read_intervals += other.read_intervals;
         self.cpu_samples += other.cpu_samples;
         self.unavailable_samples += other.unavailable_samples;
@@ -43,7 +47,7 @@ impl ScanTiming {
     }
 
     pub fn recorded(&self) -> bool {
-        self.read_intervals != 0 || self.claim_calls != 0
+        self.read_intervals != 0 || self.claim_calls != 0 || self.planned_row_groups != 0
     }
 
     pub fn summary(&self) -> String {
@@ -198,6 +202,7 @@ impl OperatorMetrics {
             incomplete_local_cost: false,
             local_operator_ids: self.profile_id.get().copied().into_iter().collect(),
             scan_timing: *self.scan_timing.lock(),
+            fragment_reads: Default::default(),
             wall_time_ns: self.wall_time_ns.load(Ordering::Relaxed),
             rows_in: self.rows_in.load(Ordering::Relaxed),
             rows_out: self.rows_out.load(Ordering::Relaxed),
@@ -222,6 +227,8 @@ pub struct MetricsSnapshot {
     /// Some work contributing to this snapshot has no process-local cost identity.
     pub incomplete_local_cost: bool,
     pub scan_timing: ScanTiming,
+    /// Fragment-wide observations live on the root of each worker stage.
+    pub fragment_reads: goose_vector::FragmentReads,
     pub wall_time_ns: u64,
     pub rows_in: u64,
     pub rows_out: u64,
@@ -256,6 +263,7 @@ impl MetricsSnapshot {
             }
         }
         self.scan_timing.merge(&other.scan_timing);
+        self.fragment_reads.merge(&other.fragment_reads);
         self.wall_time_ns += other.wall_time_ns;
         self.rows_in += other.rows_in;
         self.rows_out += other.rows_out;
@@ -346,7 +354,8 @@ impl ExecutionProfileNode {
         })
     }
 
-    pub(crate) fn sum_scan_metric(&self, field: fn(&MetricsSnapshot) -> u64) -> u64 {
+    /// Sum only physical scans, excluding exchange and materialized inputs.
+    pub fn sum_scan_metric(&self, field: fn(&MetricsSnapshot) -> u64) -> u64 {
         self.sum_metric(|node| match node.kind {
             ProfileOperatorKind::Scan { .. } => field(&node.metrics),
             _ => 0,
@@ -567,3 +576,28 @@ pub mod shuffle;
 pub mod tails;
 pub use cardinality::CardinalityProfile;
 pub use cardinality::CardinalitySummary;
+
+#[test]
+fn scan_morsels_exclude_exchange_input() {
+    let node = |kind, morsels_processed| ExecutionProfileNode {
+        kind,
+        operator: String::new(),
+        rf_meta: Default::default(),
+        metrics: MetricsSnapshot {
+            morsels_processed,
+            ..Default::default()
+        },
+        children: Vec::new(),
+    };
+    let mut root = node(ProfileOperatorKind::HashJoin, 0);
+    root.children = vec![
+        node(
+            ProfileOperatorKind::Scan {
+                table_name: "t".into(),
+            },
+            4,
+        ),
+        node(ProfileOperatorKind::ExchangeSource { exchange_id: 1 }, 6),
+    ];
+    assert_eq!(root.sum_scan_metric(|m| m.morsels_processed), 4);
+}

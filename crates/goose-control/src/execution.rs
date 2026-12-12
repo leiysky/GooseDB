@@ -236,6 +236,7 @@ impl ControlPlane {
         let mut chosen_route = RoutingMode::LocalScaleUp;
         let read_only = goose_sql::validate_read_only_sql(sql).is_ok();
         let evicted_workers = std::cell::Cell::new(0);
+        let footers_at_start = scan_budget.coordinator_footers();
         let checkpoint = scan_budget.checkpoint();
         let previous_stages = scan_budget.stage_progress().1;
         let stage_mode = self.catalog.read_session().config().stage_execution_mode;
@@ -466,7 +467,7 @@ impl ControlPlane {
             }
             result
         };
-        let res = if read_only {
+        let mut res = if read_only {
             self.refresh_query_sources(sql).and_then(|()| run())
         } else {
             run()
@@ -476,6 +477,16 @@ impl ControlPlane {
                 serde_json::json!({
                     "job_id":query_id, "error_code":error.code.as_str(), "decision":"return_error"
                 })
+            });
+        }
+        let footers = scan_budget.coordinator_footers().since(footers_at_start);
+        if footers.opens != 0 {
+            if let Some(profile) = res.as_mut().ok().and_then(|r| r.profile.as_mut()) {
+                profile.metrics.coordinator_parquet_footers = Some(footers.into());
+            }
+            goose_io::execution_log::event("coordinator_parquet_footers", || {
+                serde_json::json!({"job_id":query_id, "opens":footers.opens,
+                    "ranges":footers.ranges, "bytes":footers.bytes})
             });
         }
         let response = res.as_ref().ok();

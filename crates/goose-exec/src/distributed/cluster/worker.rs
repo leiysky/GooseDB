@@ -1307,7 +1307,10 @@ fn execute_worker_stage(
     };
     let limit = env.pool.limit_bytes();
     let effective_memory_limit_bytes = (limit != usize::MAX).then_some(limit as u64);
-    let mut progress = goose_vector::ScanByteBudget::current().worker_snapshot();
+    let budget = goose_vector::ScanByteBudget::current();
+    let mut profile = profile;
+    profile.metrics.fragment_reads = budget.fragment_reads();
+    let mut progress = budget.worker_snapshot();
     let (mem_bytes, live_disk_bytes) = state.inbox.job_resource_bytes(job_id);
     progress.mem_bytes = mem_bytes;
     progress.live_disk_bytes = live_disk_bytes;

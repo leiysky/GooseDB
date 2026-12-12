@@ -61,6 +61,10 @@ pub struct MetricsDto {
     pub wall_time_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_timing: Option<ScanTimingDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment_reads: Option<FragmentReadsDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_parquet_footers: Option<FooterReadsDto>,
     #[serde(default)]
     pub spilled_bytes: u64,
     #[serde(default)]
@@ -75,9 +79,41 @@ pub struct MetricsDto {
     pub pruned_files: u64,
 }
 
+/// Object-store ranges requested by the Parquet reader, above the cache.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct FooterReadsDto {
+    pub opens: u64,
+    pub ranges: u64,
+    pub bytes: u64,
+}
+
+impl From<goose_vector::FooterReads> for FooterReadsDto {
+    fn from(r: goose_vector::FooterReads) -> Self {
+        Self {
+            opens: r.opens,
+            ranges: r.ranges,
+            bytes: r.bytes,
+        }
+    }
+}
+
+/// Storage operations on the root of a distributed stage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FragmentReadsDto {
+    pub get_requests: u64,
+    pub get_bytes: u64,
+    pub get_ms: f64,
+    pub stat_requests: u64,
+    pub stat_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parquet_footers: Option<FooterReadsDto>,
+}
+
 /// Sample totals cover only source intervals with a working thread CPU clock.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanTimingDto {
+    #[serde(default)]
+    pub planned_row_groups: u64,
     pub read_intervals: u64,
     pub cpu_samples: u64,
     pub unavailable_samples: u64,
@@ -255,6 +291,7 @@ pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
         scan_timing: m.scan_timing.recorded().then(|| {
             let t = &m.scan_timing;
             ScanTimingDto {
+                planned_row_groups: t.planned_row_groups,
                 read_intervals: t.read_intervals,
                 cpu_samples: t.cpu_samples,
                 unavailable_samples: t.unavailable_samples,
@@ -265,6 +302,18 @@ pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
                 claim_ms: t.claim_ns as f64 / 1e6,
             }
         }),
+        coordinator_parquet_footers: None,
+        fragment_reads: {
+            let r = &m.fragment_reads;
+            r.recorded().then_some(FragmentReadsDto {
+                parquet_footers: (r.parquet_footers.opens > 0).then(|| r.parquet_footers.into()),
+                get_requests: r.get_requests,
+                get_bytes: r.get_bytes,
+                get_ms: r.get_ns as f64 / 1e6,
+                stat_requests: r.stat_requests,
+                stat_ms: r.stat_ns as f64 / 1e6,
+            })
+        },
         spilled_bytes: m.spilled_bytes,
         spill_files: m.spill_files,
         rows_in: m.rows_in,

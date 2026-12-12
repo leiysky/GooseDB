@@ -89,11 +89,89 @@ impl Shard {
     }
 }
 
+/// Completed object-store footer fetches, including cache hits. A second
+/// range supplies only the prefix missing from the initial tail.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FooterReads {
+    pub opens: u64,
+    pub ranges: u64,
+    pub bytes: u64,
+}
+
+impl FooterReads {
+    pub fn since(self, start: Self) -> Self {
+        Self {
+            opens: self.opens.saturating_sub(start.opens),
+            ranges: self.ranges.saturating_sub(start.ranges),
+            bytes: self.bytes.saturating_sub(start.bytes),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct FooterCounters {
+    opens: AtomicU64,
+    ranges: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl FooterCounters {
+    fn snapshot(&self) -> FooterReads {
+        FooterReads {
+            opens: self.opens.load(Ordering::Relaxed),
+            ranges: self.ranges.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Successful storage operations observed in a worker fragment. Durations are
+/// cumulative and can overlap. A retried fragment receives fresh counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FragmentReads {
+    pub get_requests: u64,
+    pub get_bytes: u64,
+    pub get_ns: u64,
+    pub stat_requests: u64,
+    pub stat_ns: u64,
+    pub parquet_footers: FooterReads,
+}
+
+impl FragmentReads {
+    pub fn recorded(&self) -> bool {
+        self.get_requests != 0 || self.stat_requests != 0 || self.parquet_footers.opens != 0
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.get_requests = self.get_requests.saturating_add(other.get_requests);
+        self.get_bytes = self.get_bytes.saturating_add(other.get_bytes);
+        self.get_ns = self.get_ns.saturating_add(other.get_ns);
+        self.stat_requests = self.stat_requests.saturating_add(other.stat_requests);
+        self.stat_ns = self.stat_ns.saturating_add(other.stat_ns);
+        let dst = &mut self.parquet_footers;
+        let src = other.parquet_footers;
+        dst.opens = dst.opens.saturating_add(src.opens);
+        dst.ranges = dst.ranges.saturating_add(src.ranges);
+        dst.bytes = dst.bytes.saturating_add(src.bytes);
+    }
+}
+
+#[derive(Debug, Default)]
+struct ReadCounters {
+    get_requests: AtomicU64,
+    get_bytes: AtomicU64,
+    get_ns: AtomicU64,
+    stat_requests: AtomicU64,
+    stat_ns: AtomicU64,
+    parquet_footers: FooterCounters,
+}
+
 #[derive(Debug)]
 pub(super) struct ShardAttempt {
     current: AtomicU64,
     plan: Mutex<ScanInventory>,
     shared: Arc<Shard>,
+    reads: ReadCounters,
 }
 
 /// Tracks scan occurrences within the lifetime of one physical plan on one shard.
@@ -252,9 +330,69 @@ impl ScanByteBudget {
                 current: AtomicU64::default(),
                 plan: Mutex::default(),
                 shared,
+                reads: ReadCounters::default(),
             }));
         }
         self
+    }
+
+    /// Record a completed origin read in the current physical attempt only.
+    pub fn observe_remote_get(&self, bytes: u64, ns: u64) {
+        if let Some(attempt) = &self.3 {
+            let reads = &attempt.reads;
+            reads.get_requests.fetch_add(1, Ordering::Relaxed);
+            reads.get_bytes.fetch_add(bytes, Ordering::Relaxed);
+            reads.get_ns.fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+
+    pub fn observe_remote_stat(&self, ns: u64) {
+        if let Some(attempt) = &self.3 {
+            attempt.reads.stat_requests.fetch_add(1, Ordering::Relaxed);
+            attempt.reads.stat_ns.fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+
+    /// The footer includes the trailer. Bytes common to it and the tail count once.
+    pub fn observe_parquet_footer(&self, footer: usize, tail: usize) {
+        let counters = if let Some(attempt) = &self.3 {
+            &attempt.reads.parquet_footers
+        } else if let Some(progress) = &self.1 {
+            &progress.coordinator_footers
+        } else {
+            return;
+        };
+        counters.opens.fetch_add(1, Ordering::Relaxed);
+        counters
+            .ranges
+            .fetch_add(1 + u64::from(footer > tail), Ordering::Relaxed);
+        counters
+            .bytes
+            .fetch_add(footer.max(tail) as u64, Ordering::Relaxed);
+    }
+
+    /// Unsharded reads on this server. Keep work from previous attempts,
+    /// since a retry cannot undo a completed I/O operation.
+    pub fn coordinator_footers(&self) -> FooterReads {
+        self.1
+            .as_ref()
+            .map(|p| p.coordinator_footers.snapshot())
+            .unwrap_or_default()
+    }
+
+    pub fn fragment_reads(&self) -> FragmentReads {
+        let Some(attempt) = &self.3 else {
+            return FragmentReads::default();
+        };
+        let reads = &attempt.reads;
+        FragmentReads {
+            get_requests: reads.get_requests.load(Ordering::Relaxed),
+            get_bytes: reads.get_bytes.load(Ordering::Relaxed),
+            get_ns: reads.get_ns.load(Ordering::Relaxed),
+            stat_requests: reads.stat_requests.load(Ordering::Relaxed),
+            stat_ns: reads.stat_ns.load(Ordering::Relaxed),
+            parquet_footers: reads.parquet_footers.snapshot(),
+        }
     }
 
     pub fn register_scan_plan(&self, scans: impl FnOnce() -> Option<usize>) {
