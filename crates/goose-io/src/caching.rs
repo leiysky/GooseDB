@@ -1129,11 +1129,11 @@ impl CachingObjectStore {
         };
         let namespace = self.inner.authorized_cache_namespace_async(obj_key).await?;
         let namespace = namespace.as_deref();
-        let read_origin = |opts| {
+        let read_at = |opts, snapshot| {
             let bytes = ranges
                 .iter()
                 .fold(0u64, |n, r| n.saturating_add(r.len as u64));
-            let read = match pinned {
+            let read = match snapshot {
                 Some(expected) => self
                     .inner
                     .get_ranges_pinned_with_hint(obj_key, ranges, opts, hint, expected),
@@ -1143,6 +1143,7 @@ impl CachingObjectStore {
             };
             self.read_origin(bytes, read)
         };
+        let read_origin = |opts| read_at(opts, pinned);
         if let Some(expected) = pinned {
             verify_pinned_ranges(ranges, expected)?;
             if expected.version.is_none() {
@@ -1451,7 +1452,13 @@ impl CachingObjectStore {
                     let start = u64::from(index) * size + offset as u64;
                     if start > span.start || start + (bytes.len() as u64) < span.end {
                         self.bypasses.fetch_add(1, Ordering::Relaxed);
-                        return read_origin(opts).await;
+                        // This fallback can issue multiple GETs even for an unpinned
+                        // caller. Bind the entire batch to the observed version.
+                        let snapshot = ObjectReadMetadata {
+                            length,
+                            version: Some(version),
+                        };
+                        return read_at(opts, Some(snapshot)).await;
                     }
                     data.insert(index, (offset, bytes));
                 }

@@ -651,6 +651,7 @@ async fn versioned_simulator_merges_concurrent_misses_and_replaces_cached_ranges
     std::fs::remove_dir_all(dir).unwrap();
 }
 struct ProbeStore {
+    replace_after_first_get: bool,
     read_gate: Option<(ManualResetEvent, ManualResetEvent)>,
     read_bytes: AtomicU64,
     heads: AtomicU64,
@@ -668,6 +669,7 @@ struct ProbeStore {
 impl ProbeStore {
     fn new(versioned: bool) -> Self {
         Self {
+            replace_after_first_get: false,
             read_gate: None,
             read_bytes: 0.into(),
             heads: 0.into(),
@@ -749,7 +751,7 @@ impl ObjectStore for ProbeStore {
         len: usize,
     ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
         Box::pin(async move {
-            self.gets.fetch_add(1, Ordering::Relaxed);
+            let get = self.gets.fetch_add(1, Ordering::Relaxed);
             self.read_bytes.fetch_add(len as u64, Ordering::Relaxed);
             if let Some((started, proceed)) = &self.read_gate {
                 started.set();
@@ -760,10 +762,11 @@ impl ObjectStore for ProbeStore {
                         .collect::<Vec<_>>(),
                 ));
             }
-            Ok(Bytes::from(vec![
-                self.version.load(Ordering::Relaxed) as u8;
-                len
-            ]))
+            let version = self.version.load(Ordering::Relaxed);
+            if self.replace_after_first_get && get == 0 {
+                self.version.store(version + 1, Ordering::Relaxed);
+            }
+            Ok(Bytes::from(vec![version as u8; len]))
         })
     }
 }
@@ -1293,5 +1296,54 @@ async fn bypass_flight_serves_covered_followers_and_rereads_other_offsets() {
     assert_eq!(inner.gets.load(Ordering::Relaxed), 3);
     assert_eq!(inner.read_bytes.load(Ordering::Relaxed), 4 + 3 + 4);
     assert!(cache.flights.lock().is_empty());
+    cache.close_warm().await.unwrap();
+}
+
+#[tokio::test]
+async fn wider_follower_rejects_version_change_between_fallback_gets() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = test_cache_settings();
+    let block = settings.cache_block_bytes as u64;
+    let inner = Arc::new(ProbeStore {
+        replace_after_first_get: true,
+        length: (2 * block).into(),
+        ..ProbeStore::new(true)
+    });
+    let cache = CachingObjectStore::open(dir.path(), &settings, inner.clone())
+        .await
+        .unwrap();
+    let key = "s3://fixture/data";
+    // Both flights have finished, but their leaders still own the entries.
+    // The first result starts one byte too late for the follower.
+    let keys = cache.block_keys(key, Some("fixture-grant"), 1, CacheHint::ScanColumn);
+    let leaders = [0, 1].map(|i| {
+        let leader = Leader {
+            key: keys(i),
+            flight: Arc::new(Flight {
+                ready: Default::default(),
+                result: OnceLock::new(),
+            }),
+            table: cache.flights.clone(),
+        };
+        cache
+            .flights
+            .lock()
+            .insert(leader.key.clone(), leader.flight.clone());
+        leader.finish_at(4, Ok(Bytes::from_static(&[1; 4])));
+        leader
+    });
+    let result = cache
+        .get_ranges_coalesced(
+            key,
+            &[ByteRange::new(3, 3), ByteRange::new(block + 4, 2)],
+            CoalesceOptions {
+                max_gap_bytes: 0,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(inner.gets.load(Ordering::Relaxed), 2);
+    assert_eq!(result.unwrap_err().code, ErrorCode::CasConflict);
+    drop(leaders);
     cache.close_warm().await.unwrap();
 }
