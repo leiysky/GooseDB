@@ -33,7 +33,12 @@ QUERIES = {
     "group_strings": "SELECT SUM(LENGTH(v)) FROM (SELECT sku_id, STRING_AGG(merchant_key, ',') AS v FROM events GROUP BY sku_id) t",
     "mask_strings": "SELECT LENGTH(STRING_AGG(merchant_key, ',') FILTER (WHERE qty > 2)) FROM events",
     "numeric": "SELECT SUM(FLOOR(price)), SUM(LN(price)), SUM(SQRT(price)) FROM events",
-    "text": "SELECT SUM(LENGTH(REVERSE(merchant_key))), SUM(LENGTH(LEFT(merchant_key, 4))) FROM events"
+    "text": "SELECT SUM(LENGTH(REVERSE(merchant_key))), SUM(LENGTH(LEFT(merchant_key, 4))) FROM events",
+    "case_nested": "SELECT SUM(LENGTH(LOWER(UPPER(region_code)))) FROM events",
+    "case_group": "SELECT UPPER(region_code), COUNT(*) FROM events GROUP BY UPPER(region_code) ORDER BY 1",
+    "filtered_replace": "SELECT SUM(LENGTH(REPLACE(region_code, 'A', 'aa'))) FROM events WHERE qty > 2",
+    "split_field": "SELECT SUM(LENGTH(SPLIT_PART(merchant_key, '_', 3))) FROM events",
+    "varying_arg": "SELECT SUM(LENGTH(LEFT(region_code, qty))) FROM events",
 }
 
 

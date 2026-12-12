@@ -59,10 +59,13 @@ Use the function examples to isolate CPU time spent evaluating prebuilt batches 
 
 ```sh
 cargo run --release -p goose-function --example functions
+cargo run --release -p goose-function --example dictionary
 cargo run --release -p goose-function --example patterns
 ```
 
 Check the output hashes before comparing timings. Each line reports the median of seven samples in nanoseconds per row. For performance changes, alternate the order of the two binaries across five paired runs and report the median for each revision.
+
+The dictionary example varies the number of entries from 16 to 4,096. The 4,096-entry case measures the fallback when every row has a distinct code. Use `length` as a control and check `plain_scan` in the query suite for the cost of summing lengths after a Parquet scan.
 
 For complete queries, reuse the generated fact table to measure scalar expressions, grouped and filtered aggregates, and window offsets. Keep the same manifest and data directory for both binaries.
 
