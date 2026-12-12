@@ -292,6 +292,8 @@ pub(super) fn virtual_bucket_assignment_for_stage(
 pub(super) struct CompletedExchange {
     pub(super) retain_next: bool,
     pub(super) replayable: bool,
+    /// The location of the committed runs, independent of the consumer's configuration.
+    pub(super) object_store: bool,
     pub(super) committed: Vec<crate::distributed::protocol::ChunkRun>,
     pub(super) is_single: bool,
     pub(super) is_broadcast: bool,
@@ -366,6 +368,7 @@ impl CompletedExchange {
         let broadcast_buckets = if is_broadcast { vec![0] } else { Vec::new() };
         Self {
             retain_next: false,
+            object_store: out.object_store.is_some(),
             replayable: !out.stream_overlap && stats.iter().all(|st| st.output.is_some()),
             committed,
             is_single,

@@ -17,6 +17,8 @@ The graph contains:
 - **Overlap edges**, which let a stage start before its input stage has finished. In `interactive` mode, disjoint interior stages may overlap. In `auto` mode, the root stage and stages behind a barrier may overlap while their output is still unpublished.
 - **Broadcast promotion** by adaptive execution; see [Adaptive execution](#adaptive-execution).
 
+A short direct push can finish before the consumer starts. When a stage with a hash join reads multiple exchanges, `auto` keeps those inputs materialized. This lets the join build its hash table without a full probe inbox taking space. The rule leaves single-input pipelines and independent union inputs eligible for direct delivery.
+
 A direct-push exchange keeps no rows for replay. If the observed volume reaches 4× the estimate, or exceeds the memory budget, the exchange starts retaining rows. The change propagates to downstream stages too.
 
 ## Stage execution modes
@@ -54,6 +56,8 @@ By default, `goose worker` picks a free port and detects its outbound IP address
 
 ## Failure, retry and cancellation
 
+After a read-only stage commits, the coordinator can release a worker's retained TCP input when that stage was its only reader and none of its committed fragments can replay locally. Key filters use separate summaries. Shared inputs, live pipelines and candidates for broadcast promotion stay available. The coordinator sends each holder the job, worker instance and physical attempt IDs. To avoid synchronous name resolution on the critical path, only numeric socket addresses qualify. Hostname-based workers and failed requests fall back to end-of-job cleanup. If a non-replayable output is lost, recovery still requires a fresh execution before publication.
+
 **Retry from a checkpoint.** A job whose results are not yet published can be retried once if it is read-only and runs as a streaming or direct-push job. The retry restarts from a scan checkpoint (`ScanCheckpoint`). The retry always runs in materialized `batch` mode and never goes back to streaming retry.
 
 **Prepared stages.** Overlapping stages reserve their place on a worker in advance (`PREPARED_STAGE`). The seat is bound to one worker instance. Before the reservation, the stage's predecessors are replayed to it.
@@ -75,6 +79,8 @@ Every stage shares one inventory of filters and projections, which does not chan
 Workers on the same host that read local Parquet files share the operating system's page cache. In that case (`all_loopback` and `host_page_cache()`), placement switches to plain load balancing.
 
 ## Shuffle
+
+When all hash inputs can be replayed and at least one comes from object storage, the coordinator prefers contiguous buckets. This lets a worker read adjacent ranges together. It keeps the balanced assignment if the busiest worker would receive over 15% more work. A pushed inbox does not qualify for this preference.
 
 A shuffle partitions rows by hash into 64 buckets by default (the `virtual_shuffle_buckets` setting). There are two shuffle transports: direct TCP between workers, and the object store.
 
@@ -125,7 +131,7 @@ The edge is conditional: it is used only when it is expected to pay off.
 
 - If observed filters turn out not to be selective, a right-side build falls back to running without them.
 - Selective keys are traced across stages through grouped probes and merge projections.
-- A completed semi-join filter is priced before it is used.
+- A completed semi-join filter is priced before it is used. A Bloom filter with more than three quarters of its bits set needs a known target distinct count and an estimated rejection rate of at least 25%. Filters above seven eighths occupancy are discarded.
 - A probe scan keeps at most one key set per column (`key_sets`), the more selective one when two filters target the same column. A Bloom filter expected to hold most of the scanned column's distinct values is not attached; its key range still applies.
 
 ## Adaptive execution

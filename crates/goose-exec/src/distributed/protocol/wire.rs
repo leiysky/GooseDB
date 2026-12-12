@@ -324,7 +324,9 @@ impl KeyRange {
         let distinct: u64 = self.words.iter().map(|w| u64::from(w.count_ones())).sum();
         // A near-dense membership adds per-row work with little rejection.
         (if bloom {
-            distinct * 4 <= len as u64 * 64 * 3
+            // With three probes, 7/8 occupancy still rejects about 1/3
+            // of absent keys. The scan also prices actual key coverage.
+            distinct * 8 <= len as u64 * 64 * 7
         } else {
             distinct * 2 <= self.max.abs_diff(self.min).saturating_add(1)
         })
@@ -620,6 +622,12 @@ pub enum WireMessage {
     },
     StaticProgress {
         sample: goose_vector::WorkerScanSnapshot,
+    },
+    /// Advisory cleanup of committed TCP runs at a completed, non-replayable barrier.
+    ReleaseAttempts {
+        job_id: u64,
+        instance_id: u64,
+        attempts: Vec<u64>,
     },
     ClearJob {
         job_id: u64,
@@ -1473,6 +1481,7 @@ impl WireMessage {
     const PUSH_SHUFFLE_ACK_TAG: u8 = 2;
     const STAGE_RESULT_TAG: u8 = 4;
     const CLEAR_JOB_TAG: u8 = 5;
+    const RELEASE_ATTEMPTS_TAG: u8 = 85;
     const ACK_TAG: u8 = 6;
     const ERROR_TAG: u8 = 7;
     const SHUTDOWN_TAG: u8 = 8;
@@ -1812,6 +1821,16 @@ impl WireMessage {
             WireMessage::StaticProgress { sample } => {
                 w.u8(Self::STATIC_PROGRESS_TAG);
                 write_stage_snapshot(&mut w, sample);
+            }
+            WireMessage::ReleaseAttempts {
+                job_id,
+                instance_id,
+                attempts,
+            } => {
+                w.u8(Self::RELEASE_ATTEMPTS_TAG);
+                w.u64(*job_id);
+                w.u64(*instance_id);
+                w.write_slice(attempts, |w, &attempt| w.u64(attempt));
             }
             WireMessage::ClearJob { job_id } => {
                 w.u8(Self::CLEAR_JOB_TAG);
@@ -2231,6 +2250,11 @@ impl WireMessage {
             }
             Self::STATIC_PROGRESS_TAG => Ok(WireMessage::StaticProgress {
                 sample: read_stage_snapshot(&mut r)?,
+            }),
+            Self::RELEASE_ATTEMPTS_TAG => Ok(WireMessage::ReleaseAttempts {
+                job_id: r.u64()?,
+                instance_id: r.u64()?,
+                attempts: r.read_vec(|r| r.u64())?,
             }),
             Self::CLEAR_JOB_TAG => Ok(WireMessage::ClearJob { job_id: r.u64()? }),
             Self::ACK_TAG => Ok(WireMessage::Ack),

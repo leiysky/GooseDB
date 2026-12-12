@@ -114,6 +114,18 @@ enum Output {
 }
 
 impl Inputs {
+    /// A join cannot drain these inboxes while its producers are running.
+    /// Keep the inputs pullable so that building the hash table does not
+    /// compete with a full probe inbox. Unary pipelines are chosen separately.
+    fn blocks_short_push(&self, plan: &PhysicalPlan) -> bool {
+        if self.data.len() < 2 {
+            return false;
+        }
+        let mut join = false;
+        plan.visit(&mut |node| join |= matches!(node, PhysicalPlan::HashJoin { .. }));
+        join
+    }
+
     fn prepare(
         &self,
         plan: &mut PhysicalPlan,
@@ -655,6 +667,11 @@ impl StageDag {
 
     fn pipeline_candidates(&self) -> Vec<bool> {
         let mut available: Vec<_> = self.stages.iter().map(StageSpec::can_pipeline).collect();
+        self.exclude_adaptive_sources(&mut available);
+        available
+    }
+
+    fn exclude_adaptive_sources(&self, available: &mut [bool]) {
         // A broadcast source must survive promotion. A declined producer's
         // alternate build can also acquire a key slot and must publish a summary.
         for stage in &self.stages {
@@ -666,7 +683,6 @@ impl StageDag {
                 available[source] = false;
             }
         }
-        available
     }
 
     /// Price a replayable leaf or a projection/filter over a sealed predecessor.
@@ -702,6 +718,39 @@ impl StageDag {
         (output <= budget).then_some((rows, output))
     }
 
+    fn data_uses(&self, root: &Inputs) -> Vec<usize> {
+        let mut uses = vec![0; self.stages.len()];
+        for &source in root
+            .data
+            .iter()
+            .chain(self.stages.iter().flat_map(|s| &s.inputs.data))
+        {
+            uses[source] += 1;
+        }
+        uses
+    }
+
+    fn retirement_candidates(
+        &self,
+        uses: &[usize],
+        pipelines: &std::collections::HashSet<u64>,
+    ) -> Vec<bool> {
+        let mut exclusive: Vec<_> = self
+            .stages
+            .iter()
+            .enumerate()
+            .map(|(i, stage)| {
+                uses[i] == 1
+                    && stage.exchange & SHARED_EXCHANGE == 0
+                    && stage.witness.is_none()
+                    && stage.pipeline_source.is_none()
+                    && !pipelines.contains(&stage.exchange)
+            })
+            .collect();
+        self.exclude_adaptive_sources(&mut exclusive);
+        exclusive
+    }
+
     pub(super) fn resolve_tcp(
         plan: &PhysicalPlan,
         env: &TcpExecEnv<'_>,
@@ -722,9 +771,10 @@ impl StageDag {
         // LIMIT is satisfied. Other shortcuts lack a stage-wide completion signal.
         let mut pipelines = std::collections::HashSet::new();
         let mut pushes = HashMap::new();
+        let uses = graph.data_uses(&inputs);
+        let mut read_only = true;
+        plan.visit(&mut |node| read_only &= !matches!(node, PhysicalPlan::Sink { .. }));
         if overlap {
-            let mut read_only = true;
-            plan.visit(&mut |node| read_only &= !matches!(node, PhysicalPlan::Sink { .. }));
             let discover = env.roster.discovers_members();
             let auto = env.config.stage_execution_mode == goose_ir::StageExecutionMode::Auto;
             let root_allowed = !discover || (read_only && graph.stages.len() == 1);
@@ -767,13 +817,14 @@ impl StageDag {
                 pipelines.insert(graph.stages[source].exchange);
             }
             if auto && read_only {
-                let mut uses = vec![0usize; graph.stages.len()];
-                for &source in inputs
-                    .data
-                    .iter()
-                    .chain(graph.stages.iter().flat_map(|s| &s.inputs.data))
+                for (consumer, plan) in std::iter::once((&inputs, &root))
+                    .chain(graph.stages.iter().map(|s| (&s.inputs, &s.plan)))
                 {
-                    uses[source] += 1;
+                    if consumer.blocks_short_push(plan) {
+                        for &source in &consumer.data {
+                            available[source] = false;
+                        }
+                    }
                 }
                 for (i, stage) in graph.stages.iter().enumerate() {
                     if available[i]
@@ -806,6 +857,10 @@ impl StageDag {
             .distributed_worker_cores
             .unwrap_or(env.config.num_drivers);
         let max_heavy = max_heavy_concurrent_stages(worker_cores);
+        // Key filters are independent summaries, not frame readers. Adaptive
+        // alternatives, witness probes, shared CTEs and live pairs retain their
+        // inputs through the normal end-of-job cleanup.
+        let exclusive = graph.retirement_candidates(&uses, &pipelines);
         let outputs = graph.run(
             env.stages,
             &inline,
@@ -875,6 +930,7 @@ impl StageDag {
                 rows.is_some_and(|rows| rows < limit)
             },
             &|stage, publish| {
+                let can_retire = read_only && stage.pipeline.is_none() && stage.witness.is_none();
                 let mut plan = stage.plan;
                 if let Some((producer, witness)) = stage.witness {
                     // Retain the ordinary streaming join under a small configured
@@ -977,6 +1033,17 @@ impl StageDag {
                     pushes.get(&stage.exchange).copied(),
                     env,
                 )?;
+                if can_retire {
+                    let parents: Vec<_> = stage
+                        .inputs
+                        .data
+                        .iter()
+                        .copied()
+                        .filter(|&i| exclusive[i])
+                        .map(|i| ids[i])
+                        .collect();
+                    env.roster.retire_inputs(env, stage.exchange, &parents);
+                }
                 Ok(if !filter_keys.is_empty() {
                     Output::Filters(keys.into_iter().map(|(s, k)| (s, k.into())).collect())
                 } else {
@@ -1401,6 +1468,62 @@ mod tests {
             promote_from: None,
             on_decline: None,
         }
+    }
+
+    #[test]
+    fn only_multi_input_joins_block_short_push_under_a_projection() {
+        let source = |exchange_id| PhysicalPlan::ExchangeSource {
+            has_filter_or_reduction: false,
+            estimated_base_rows: None,
+            exchange_id,
+            schema: Default::default(),
+        };
+        let plan = PhysicalPlan::Project {
+            exprs: vec![],
+            schema: Default::default(),
+            input: Box::new(PhysicalPlan::HashJoin {
+                build_side: crate::planner::BuildSide::Right,
+                left: Box::new(source(1)),
+                right: Box::new(source(2)),
+                join_type: goose_ir::JoinType::Inner,
+                on: vec![],
+                null_equals_null: vec![],
+                filter: None,
+                schema: Default::default(),
+                output_projection: None,
+            }),
+        };
+        let mut inputs = Inputs::default();
+        inputs.data.push(0);
+        assert!(!inputs.blocks_short_push(&plan));
+        inputs.data.push(1);
+        assert!(inputs.blocks_short_push(&plan));
+        assert!(!inputs.blocks_short_push(&PhysicalPlan::Union {
+            inputs: vec![source(1), source(2)],
+            schema: Default::default(),
+        }));
+    }
+
+    #[test]
+    fn retirement_needs_one_reader_and_no_alternate_or_live_dependency() {
+        let mut graph = StageDag {
+            stages: (1..=7).map(empty_stage).collect(),
+            ..Default::default()
+        };
+        graph.stages[1].exchange |= SHARED_EXCHANGE;
+        graph.stages[2].pipeline_source = Some(3);
+        graph.stages[5].promote_from = Some(4);
+        graph.stages[6].inputs.data = vec![0, 1, 2, 3, 4, 5];
+        let root = Inputs {
+            data: vec![0, 6],
+            ..Default::default()
+        };
+        let uses = graph.data_uses(&root);
+        assert_eq!(uses, [2, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(
+            graph.retirement_candidates(&uses, &[4].into()),
+            [false, false, false, false, false, true, true]
+        );
     }
 
     #[test]

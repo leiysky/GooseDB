@@ -33,6 +33,28 @@ use super::*;
 use crate::distributed::protocol::WireMessage;
 
 #[test]
+fn release_deadline_includes_waiting_for_authentication() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let _auth = RpcAuthScope::enter(Some(&RpcAuthToken::new("test")));
+    thread::scope(|scope| {
+        let (done, wait) = std::sync::mpsc::channel();
+        let peer = scope.spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(matches!(
+                read_frame(&mut stream).unwrap(),
+                WireMessage::Authenticate { .. }
+            ));
+            // Hold the handshake open. The client must give up on its own.
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+        release_attempts(&addr, 1, 1, vec![7]);
+        done.send(()).unwrap();
+        peer.join().unwrap();
+    });
+}
+
+#[test]
 fn root_delivery_error_is_recorded_before_stopping_the_worker() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();

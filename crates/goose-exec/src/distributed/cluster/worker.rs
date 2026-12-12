@@ -269,6 +269,15 @@ impl WorkerNode {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn has_first_chunk(&self, job: u64, attempt: u64) -> bool {
+        self.state
+            .retained
+            .read(job, (attempt, 0, 0))
+            .unwrap()
+            .is_some()
+    }
+
     pub fn instance_id(&self) -> u64 {
         self.state.instance_id
     }
@@ -617,6 +626,18 @@ fn dispatch_worker_request(
                 .inbox
                 .open_with_read_limits(job_id, spill_rt, None, read_limits, profile_shuffle)
                 .map_or_else(io_err, |()| WireMessage::Ack)
+        }
+        WireMessage::ReleaseAttempts {
+            job_id,
+            instance_id,
+            attempts,
+        } => {
+            // Static address lists have no registered incarnation. Job and
+            // attempt IDs are still scoped to this execution, as for ClearJob.
+            if instance_id == 0 || instance_id == state.instance_id {
+                state.retained.release_attempts(job_id, &attempts);
+            }
+            WireMessage::Ack
         }
         WireMessage::ClearJob { job_id } | WireMessage::CancelJob { job_id } => {
             let profile = state.inbox.shuffle_profile(job_id);
@@ -1524,6 +1545,45 @@ mod mux_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_is_idempotent_and_scoped_to_instance_job_and_attempt() {
+        let worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+        let store = &worker.state.retained;
+        for (job, attempt) in [(1, 7), (1, 8), (1, 9), (2, 7)] {
+            store
+                .write(
+                    job,
+                    (attempt, 0, 0),
+                    Arc::new(vec![1; 64]),
+                    None,
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+        }
+        let retire = |instance_id| {
+            let request = WireMessage::ReleaseAttempts {
+                job_id: 1,
+                instance_id,
+                attempts: vec![8, 7, 8],
+            };
+            assert!(matches!(
+                send_rpc_typed(&worker.addr(), &request).unwrap(),
+                WireMessage::Ack
+            ));
+        };
+        retire(worker.instance_id().wrapping_add(1));
+        assert_eq!(store.job_hot_bytes(1), 192);
+        retire(worker.instance_id());
+        retire(worker.instance_id());
+        assert_eq!(store.job_hot_bytes(1), 64);
+        assert!(store.read(1, (7, 0, 0)).unwrap().is_none());
+        assert!(store.read(1, (8, 0, 0)).unwrap().is_none());
+        assert!(store.read(1, (9, 0, 0)).unwrap().is_some());
+        assert_eq!(store.job_hot_bytes(2), 64);
+        store.clear(1);
+        store.clear(2);
+    }
 
     #[test]
     fn idle_stages_borrow_capacity_and_siblings_share_one_worker_limit() {
