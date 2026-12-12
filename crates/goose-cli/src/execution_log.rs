@@ -248,7 +248,7 @@ pub(super) fn observe(worker: String) -> goose_exec::distributed::cluster::Fragm
                         if intervals > 0 {
                             fields["scan_timing"] = json!({
                                 "planned_row_groups": profile.sum_metric(|n| n.metrics.scan_timing.planned_row_groups),
-                                "morsels_processed": profile.sum_metric(|n| n.metrics.morsels_processed),
+                                "morsels_processed": profile.sum_scan_metric(|m| m.morsels_processed),
                                 "read_intervals": intervals,
                                 "cpu_samples": profile.sum_metric(|n| n.metrics.scan_timing.cpu_samples),
                                 "sampled_source_cpu_ns": profile.sum_metric(|n| n.metrics.scan_timing.sampled_cpu_ns),

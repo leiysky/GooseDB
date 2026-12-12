@@ -1059,12 +1059,15 @@ impl OpenDalObjectStore {
         self.metrics
             .bytes_requested
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        self.record_remote_get(bytes.len(), t0);
+        self.record_get(bytes.len(), t0, true);
         Ok(Some((ObjectReadMetadata { length, version }, bytes)))
     }
 
-    fn record_remote_get(&self, bytes: usize, start: fastant::Instant) {
+    fn record_get(&self, bytes: usize, start: fastant::Instant, remote: bool) {
         self.metrics.record_timed_get(bytes, start);
+        if !remote {
+            return;
+        }
         crate::object_store::query_scan()
             .observe_remote_get(bytes as u64, start.elapsed().as_nanos() as u64);
     }
@@ -1097,7 +1100,7 @@ impl OpenDalObjectStore {
                 .bytes_requested
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
-        self.record_remote_get(bytes.len(), t0);
+        self.record_get(bytes.len(), t0, true);
         Ok(bytes)
     }
 
@@ -1262,7 +1265,7 @@ impl OpenDalObjectStore {
                             }
                         }
                     }
-                    self.record_remote_get(out.len(), t0);
+                    self.record_get(out.len(), t0, !matches!(parsed.scheme, ParsedScheme::Fs));
                     Ok(Bytes::from(out))
                 }
             }
@@ -1597,7 +1600,11 @@ impl OpenDalObjectStore {
                     self.metrics
                         .bytes_requested
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    self.record_remote_get(bytes.len(), start);
+                    self.record_get(
+                        bytes.len(),
+                        start,
+                        !matches!(parsed.scheme, ParsedScheme::Fs),
+                    );
                     Ok(bytes)
                 }
             }?;
@@ -1771,6 +1778,7 @@ impl ObjectStore for OpenDalObjectStore {
             let _transfer = self.admit_file(key, 0).await?;
             let target = self.resolve_target_async(key).await?;
             let start = fastant::Instant::now();
+            let remote = !matches!(&target, ResolvedTarget::OpenDal(_, parsed, _) if matches!(parsed.scheme, ParsedScheme::Fs));
             let metadata = match target {
                 ResolvedTarget::HttpDirect(url) => {
                     let (length, version) = self.http_direct_head(&url).await?;
@@ -1790,8 +1798,10 @@ impl ObjectStore for OpenDalObjectStore {
                     }
                 }
             };
-            crate::object_store::query_scan()
-                .observe_remote_stat(start.elapsed().as_nanos() as u64);
+            if remote {
+                crate::object_store::query_scan()
+                    .observe_remote_stat(start.elapsed().as_nanos() as u64);
+            }
             Ok(metadata)
         }))
     }
@@ -1822,7 +1832,7 @@ impl ObjectStore for OpenDalObjectStore {
                     let buf = res.map_err(|e| map_opendal_error(e, "read_range", key))?;
                     let bytes = buf.to_bytes();
                     validate_range_len(ByteRange::new(start, len), bytes.len())?;
-                    self.record_remote_get(bytes.len(), t0);
+                    self.record_get(bytes.len(), t0, !matches!(parsed.scheme, ParsedScheme::Fs));
                     Ok(bytes)
                 }
             }
@@ -1852,7 +1862,7 @@ impl ObjectStore for OpenDalObjectStore {
                     self.metrics
                         .bytes_requested
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    self.record_remote_get(bytes.len(), t0);
+                    self.record_get(bytes.len(), t0, !matches!(parsed.scheme, ParsedScheme::Fs));
                     Ok(bytes)
                 }
             }

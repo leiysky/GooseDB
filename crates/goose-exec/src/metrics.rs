@@ -354,7 +354,8 @@ impl ExecutionProfileNode {
         })
     }
 
-    pub(crate) fn sum_scan_metric(&self, field: fn(&MetricsSnapshot) -> u64) -> u64 {
+    /// Sum only physical scans, excluding exchange and materialized inputs.
+    pub fn sum_scan_metric(&self, field: fn(&MetricsSnapshot) -> u64) -> u64 {
         self.sum_metric(|node| match node.kind {
             ProfileOperatorKind::Scan { .. } => field(&node.metrics),
             _ => 0,
@@ -575,3 +576,28 @@ pub mod shuffle;
 pub mod tails;
 pub use cardinality::CardinalityProfile;
 pub use cardinality::CardinalitySummary;
+
+#[test]
+fn scan_morsels_exclude_exchange_input() {
+    let node = |kind, morsels_processed| ExecutionProfileNode {
+        kind,
+        operator: String::new(),
+        rf_meta: Default::default(),
+        metrics: MetricsSnapshot {
+            morsels_processed,
+            ..Default::default()
+        },
+        children: Vec::new(),
+    };
+    let mut root = node(ProfileOperatorKind::HashJoin, 0);
+    root.children = vec![
+        node(
+            ProfileOperatorKind::Scan {
+                table_name: "t".into(),
+            },
+            4,
+        ),
+        node(ProfileOperatorKind::ExchangeSource { exchange_id: 1 }, 6),
+    ];
+    assert_eq!(root.sum_scan_metric(|m| m.morsels_processed), 4);
+}

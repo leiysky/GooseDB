@@ -1081,3 +1081,25 @@ async fn tail_cut_layer_cancels_and_retries_stalled_remote_reads_without_cutting
         .await;
     peer.join().unwrap();
 }
+
+#[test]
+fn local_opendal_reads_do_not_count_as_remote_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.bin");
+    std::fs::write(&path, b"abcdef").unwrap();
+    let budget = goose_vector::ScanByteBudget::tracked(None).with_scan_shard(1, 2, 0, 1);
+    let _scope = budget.enter();
+    for key in [
+        path.display().to_string(),
+        format!("file://{}", path.display()),
+    ] {
+        let store = OpenDalObjectStore::from_uri(&key, Default::default()).unwrap();
+        crate::run_io(async move {
+            assert_eq!(store.file_len(&key).await.unwrap(), 6);
+            assert_eq!(&store.get_range(&key, 1, 2).await.unwrap()[..], b"bc");
+            assert_eq!(&store.read_all(&key).await.unwrap()[..], b"abcdef");
+            assert_eq!(&store.get_prefix(&key, 3).await.unwrap()[..], b"abc");
+        });
+    }
+    assert_eq!(budget.fragment_reads(), Default::default());
+}
