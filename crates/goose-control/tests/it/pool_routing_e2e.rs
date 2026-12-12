@@ -30,6 +30,8 @@ use goose_control::ControlError;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::DesiredPoolState;
+use goose_control::JobRequest;
+use goose_control::JobState;
 use goose_control::ManualProvisioner;
 use goose_control::PoolConfig;
 use goose_control::RoutingMode;
@@ -98,6 +100,146 @@ fn s3_creds(endpoint: &str) -> StorageCredentials {
         ]),
     )
     .unwrap()
+}
+
+#[test]
+fn retained_inputs_use_a_worker_lease_under_a_local_scan_limit() {
+    let control = ControlPlane::new(ControlPlaneConfig {
+        num_threads: 4,
+        ..Default::default()
+    });
+    let cfg = PoolConfig {
+        max_local_scan_bytes: Some(1024),
+        max_workers: 2,
+        target_bytes_per_worker: 1024,
+        provision_timeout_secs: 0,
+        ..Default::default()
+    };
+    let _pool = control
+        .cluster
+        .start_pool(cfg, "local".into(), Box::new(ManualProvisioner))
+        .unwrap();
+    let small = control
+        .jobs
+        .execute(
+            &control,
+            "SELECT k FROM (VALUES (1), (1), (2), (CAST(NULL AS INT))) t(k)",
+            None,
+        )
+        .unwrap();
+    assert_eq!(small.routing_mode, RoutingMode::LocalScaleUp);
+    let scan = "SELECT SUM(x) FROM range(0, 10000) t(x)";
+    assert_eq!(
+        control.explain_sql(scan).unwrap().recommended_routing,
+        RoutingMode::DistributedCluster
+    );
+    assert_eq!(control.cluster.autoscaler_metrics().desired_workers, 0);
+    let error = control.execute_sql(scan, None).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Transport);
+    assert!(error.message.contains("Worker provisioning timed out"));
+
+    let mut workers = [common::start_local_worker(1), common::start_local_worker(1)];
+    for (i, worker) in workers.iter().enumerate() {
+        control
+            .register_worker(format!("w{i}"), worker.addr(), None, 1)
+            .unwrap();
+    }
+    let run = |sql: &str| {
+        let mut req = JobRequest::sql(sql);
+        req.inputs.insert("prior".into(), small.query_id);
+        let job = control.jobs.submit(control.clone(), req).unwrap();
+        goose_io::io_runtime()
+            .block_on(control.jobs.wait(job.job_id, Duration::from_secs(10)))
+            .unwrap()
+    };
+    for (sql, expected) in [
+        (
+            "SELECT SUM(x) FROM range(0, 10000) t(x) JOIN prior p ON x % 100 = p.k",
+            1_485_400,
+        ),
+        (
+            "SELECT COUNT(*) FROM range(0, 10000) t(x) JOIN prior a ON x % 100 = a.k JOIN prior b ON a.k = b.k",
+            500,
+        ),
+    ] {
+        let record = run(sql);
+        assert_eq!(record.state, JobState::Succeeded, "{:?}", record.error);
+        assert_eq!(record.routing_mode, Some(RoutingMode::DistributedCluster));
+        assert_eq!(
+            record.progress.routing_reason.as_deref(),
+            Some("warm_lease")
+        );
+        assert_eq!(record.needed_workers, 2);
+        assert_eq!(
+            control.jobs.page(&record, 0, 1).unwrap(),
+            vec![vec![json!(expected)]]
+        );
+    }
+    for worker in &mut workers {
+        worker.stop();
+    }
+}
+
+#[test]
+fn disabled_workers_respect_local_scan_limit_but_allow_explain() {
+    let control = ControlPlane::new(Default::default());
+    let cfg = PoolConfig {
+        max_workers: 0,
+        max_local_scan_bytes: Some(1024),
+        ..Default::default()
+    };
+    let _pool = control
+        .cluster
+        .start_pool(cfg, "local".into(), Box::new(ManualProvisioner))
+        .unwrap();
+    let sql = "SELECT SUM(x) FROM range(0, 10000) t(x)";
+    control
+        .execute_sql(&format!("EXPLAIN {sql}"), None)
+        .unwrap();
+    let err = control.execute_sql(sql, None).unwrap_err();
+    assert_eq!(err.code, ErrorCode::QuotaExceeded);
+    assert!(err.message.contains("max_local_scan"));
+    control
+        .execute_sql("SELECT SUM(x) FROM range(0, 128) t(x)", None)
+        .unwrap();
+}
+
+#[test]
+fn cancelling_cold_admission_releases_demand_and_records_wait() {
+    let control = ControlPlane::new(Default::default());
+    let cfg = PoolConfig {
+        max_local_scan_bytes: Some(1024),
+        ..Default::default()
+    };
+    let _pool = control
+        .cluster
+        .start_pool(cfg, "local".into(), Box::new(ManualProvisioner))
+        .unwrap();
+    let req = JobRequest::sql("SELECT SUM(x) FROM range(0, 10000) t(x)");
+    let id = control.jobs.submit(control.clone(), req).unwrap().job_id;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let record = goose_io::io_runtime()
+            .block_on(control.jobs.wait(id, Duration::from_millis(10)))
+            .unwrap();
+        if record.state == JobState::Provisioning && record.progress.provisioning_ms > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{:?}", record.state);
+    }
+    assert_eq!(control.cluster.autoscaler_metrics().desired_workers, 1);
+    let cancelled = control.jobs.cancel_job(id).unwrap();
+    let record = goose_io::io_runtime()
+        .block_on(control.jobs.wait(id, Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(record.state, JobState::Cancelled);
+    assert_eq!(
+        record.progress.pool_wait_ms,
+        cancelled.progress.pool_wait_ms
+    );
+    assert!(record.progress.pool_wait_ms >= record.progress.provisioning_ms);
+    assert!(record.progress.provisioning_ms > 0);
+    assert_eq!(control.cluster.autoscaler_metrics().desired_workers, 0);
 }
 
 #[test]

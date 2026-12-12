@@ -119,6 +119,7 @@ impl CpuWindow {
 struct DisplayState {
     samples: VecDeque<Sample>,
     cpu: CpuWindow,
+    requested_workers: u64,
 }
 
 impl DisplayState {
@@ -181,6 +182,15 @@ impl DisplayState {
         } else {
             format!("{:2}:{:02}", secs / 60, secs % 60)
         };
+        if !finished && matches!(p.phase.as_str(), "queued" | "provisioning") {
+            let label = match (p.phase.as_str(), self.requested_workers) {
+                ("provisioning", 1) => "provisioning 1 worker".to_owned(),
+                ("provisioning", n) => format!("provisioning {n} workers"),
+                (_, 0) => "queued".to_owned(),
+                _ => "waiting for worker slots".to_owned(),
+            };
+            return Some(format!("{time}  {label}").chars().take(width).collect());
+        }
         let finishing = p
             .planned_scan_bytes
             .is_some_and(|n| n > 0 && p.completed_scan_bytes >= n);
@@ -367,6 +377,11 @@ impl ProgressLine {
         self.draw(progress, false);
     }
 
+    pub fn update_remote(&mut self, progress: &ExecutionProgressSnapshot, workers: u64) {
+        self.display.requested_workers = workers;
+        self.update(progress);
+    }
+
     pub fn finish(&mut self, progress: &ExecutionProgressSnapshot) {
         self.draw(progress, true);
     }
@@ -421,6 +436,25 @@ mod tests {
             planned_scan_bytes: total,
             spilled_bytes: 0,
         }
+    }
+
+    #[test]
+    fn cold_pool_reports_capacity_instead_of_read_throughput() {
+        let mut state = DisplayState {
+            requested_workers: 2,
+            ..Default::default()
+        };
+        let mut p = snapshot(0, None);
+        p.phase = "provisioning".into();
+        let line = state
+            .line(Duration::from_secs(3), &p, false, false, 70)
+            .unwrap();
+        assert!(line.contains("provisioning 2 workers"), "{line}");
+        p.phase = "queued".into();
+        let line = state
+            .line(Duration::from_secs(4), &p, false, false, 70)
+            .unwrap();
+        assert!(line.contains("waiting for worker slots"), "{line}");
     }
 
     #[test]

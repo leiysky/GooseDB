@@ -24,6 +24,7 @@ enum ExecutionDispatch<'a> {
     FixedWorkers {
         addrs: &'a [String],
         oom_retry: bool,
+        reason: &'static str,
     },
 }
 
@@ -346,6 +347,13 @@ impl ControlPlane {
                     ExecutionDispatch::FixedWorkers {
                         addrs: &[],
                         oom_retry: false,
+                        reason: if pool.cfg.max_workers == 0 {
+                            "workers_disabled"
+                        } else if bytes < pool.cfg.scale_out_threshold_bytes {
+                            "below_threshold"
+                        } else {
+                            "local_only"
+                        },
                     },
                     Some(prepared),
                     &mut chosen_route,
@@ -354,12 +362,16 @@ impl ControlPlane {
             let warm_count = self.cluster.healthy_workers().len();
             // Case 2: cold cluster + medium scan (< cold_scale_out_threshold_bytes):
             // execute immediately at 0ms locally AND trigger background worker pre-warm.
-            if warm_count == 0 && bytes < pool.cfg.effective_cold_threshold_bytes() {
+            if warm_count == 0
+                && bytes < pool.cfg.effective_cold_threshold_bytes()
+                && !pool.cfg.requires_workers(bytes)
+            {
                 pool.record_prewarm(need);
                 return attempt(
                     ExecutionDispatch::FixedWorkers {
                         addrs: &[],
                         oom_retry: false,
+                        reason: "cold_prewarm",
                     },
                     Some(prepared),
                     &mut chosen_route,
@@ -371,15 +383,15 @@ impl ControlPlane {
                                  is_retry: bool,
                                  oom_retry: bool,
                                  chosen_route: &mut RoutingMode| {
-                let lease = match pool.try_publish_warm(
+                let (lease, reason) = match pool.try_publish_warm(
                     &self.cluster,
                     query_id,
                     &demand,
                     req_need,
                     is_retry,
                 ) {
-                    pool::WarmAdmission::Published(lease) => Some(lease),
-                    pool::WarmAdmission::Local => None,
+                    pool::WarmAdmission::Published(lease) => (Some(lease), "warm_lease"),
+                    pool::WarmAdmission::Local => (None, "local_cost"),
                     pool::WarmAdmission::Unavailable => match pool.acquire_outcome(
                         &self.cluster,
                         query_id,
@@ -394,16 +406,22 @@ impl ControlPlane {
                             }
                         },
                     )? {
-                        pool::AcquireOutcome::Leased(lease) => Some(lease),
-                        pool::AcquireOutcome::TimedOut if pool.cfg.local_fallback_on_timeout => {
+                        pool::AcquireOutcome::Leased(lease) => (Some(lease), "pool_lease"),
+                        pool::AcquireOutcome::TimedOut
+                            if pool.cfg.local_fallback_on_timeout
+                                && !pool.cfg.requires_workers(bytes) =>
+                        {
                             let ctx = if is_retry { " during retry" } else { "" };
                             log::warn!(
                                 "Worker provisioning timed out{ctx} for query {query_id}; falling back to local execution"
                             );
-                            None
+                            (None, "provision_timeout")
                         }
                         pool::AcquireOutcome::TimedOut => {
-                            exn::bail!(ControlError::transport("Worker provisioning timed out"))
+                            exn::bail!(ControlError::transport(format!(
+                                "Worker provisioning timed out after {}s waiting for {req_need} worker(s) via {}. Check pool capacity and worker registration",
+                                pool.cfg.provision_timeout_secs, pool.name
+                            )))
                         }
                     },
                 };
@@ -421,6 +439,7 @@ impl ControlPlane {
                     ExecutionDispatch::FixedWorkers {
                         addrs,
                         oom_retry: oom_retry && !addrs.is_empty(),
+                        reason,
                     },
                     prepared_slot,
                     chosen_route,
@@ -561,7 +580,7 @@ impl ControlPlane {
                 *chosen_route = RoutingMode::LocalScaleUp;
                 if track_job {
                     self.jobs
-                        .routed(query_id, RoutingMode::LocalScaleUp, 0, None)?;
+                        .routed(query_id, RoutingMode::LocalScaleUp, 0, None, "direct")?;
                 }
                 self.execute_direct_statement(query_id, stmt, max_rows, t0, cancel.as_deref())
             }
@@ -628,6 +647,7 @@ impl ControlPlane {
             ExecutionDispatch::FixedWorkers {
                 addrs: &addrs,
                 oom_retry: false,
+                reason: "sample_load",
             }
         } else {
             dispatch
@@ -637,7 +657,7 @@ impl ControlPlane {
         let mut committed = false;
         if track_job {
             self.jobs
-                .routed(query_id, RoutingMode::LocalScaleUp, 0, None)?;
+                .routed(query_id, RoutingMode::LocalScaleUp, 0, None, "sample_load")?;
         }
         for table in tables {
             if cancel
@@ -825,6 +845,34 @@ impl ControlPlane {
                     }
                 }
             };
+            // Check the final plan too. Its catalog or scan-credit support may
+            // have changed while the job waited for capacity.
+            if routing_mode == RoutingMode::LocalScaleUp
+                && !explain_mode.is_some_and(|(_, analyze)| !analyze)
+                && let Some(limit) = self
+                    .cluster
+                    .pool
+                    .get()
+                    .and_then(|p| p.cfg.max_local_scan_bytes)
+                && est_bytes > limit
+            {
+                exn::bail!(ControlError::new(
+                    ErrorCode::QuotaExceeded,
+                    format!(
+                        "Estimated scan of {est_bytes} bytes exceeds the coordinator max_local_scan_bytes limit of {limit}. This plan requires workers. Check for local-only inputs, worker capacity and scan credit support"
+                    )
+                ));
+            }
+            let reason = match dispatch {
+                _ if explain_mode.is_some_and(|(_, analyze)| !analyze) => "explain",
+                ExecutionDispatch::Auto => "automatic",
+                ExecutionDispatch::FixedWorkers { addrs, .. }
+                    if !addrs.is_empty() && routing_mode == RoutingMode::LocalScaleUp =>
+                {
+                    "local_only"
+                }
+                ExecutionDispatch::FixedWorkers { reason, .. } => reason,
+            };
             goose_io::execution_log::event("scheduling_decision", || {
                 let addrs: &[String] = match &mode {
                     ExecutionMode::DistributedTcp { worker_addrs } => worker_addrs,
@@ -838,7 +886,7 @@ impl ControlPlane {
                 serde_json::json!({"job_id":query_id, "needed_workers":addrs.len(), "candidates":candidates,
                     "needed_workers_source": match dispatch { ExecutionDispatch::Auto => "automatic_routing",
                         ExecutionDispatch::FixedWorkers { .. } => "admission_lease" },
-                    "estimated_scan_bytes":est_bytes,"route":routing_mode})
+                    "estimated_scan_bytes":est_bytes,"route":routing_mode,"routing_reason":reason})
             });
             if let (Some(roster), ExecutionMode::DistributedTcp { worker_addrs }) = (&roster, &mode)
                 && roster.iter().any(|w| w.offline_reason.is_some())
@@ -860,7 +908,7 @@ impl ControlPlane {
                     _ => 0,
                 };
                 self.jobs
-                    .routed(query_id, routing_mode, count, Some(est_bytes))?;
+                    .routed(query_id, routing_mode, count, Some(est_bytes), reason)?;
             }
             let mut exec_cfg = guard.config().clone().with_execution_mode(mode);
             if let ExecutionMode::DistributedTcp { worker_addrs } = &exec_cfg.execution_mode

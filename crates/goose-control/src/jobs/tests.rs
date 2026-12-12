@@ -17,6 +17,54 @@ use serde_json::json;
 use super::*;
 
 #[test]
+fn retained_input_stage_budget_counts_aliases_and_keeps_spill_local() {
+    let c = ControlPlane::new(Default::default());
+    let id = c.jobs.execute(&c, "SELECT 17 AS k", None).unwrap().query_id;
+    let record = c.jobs.store.get(id).unwrap();
+    let source = |budget: &mut usize| {
+        c.jobs
+            .results
+            .open(&record)
+            .unwrap()
+            .into_table_source("prior".into(), budget)
+    };
+    let mut budget = 1 << 20;
+    let first = source(&mut budget);
+    assert!(first.supports_distributed_scan());
+    let charge = (1 << 20) - budget;
+    assert!(charge >= first.encode_stage_source(&[]).unwrap().unwrap().len());
+    let mut budget = charge;
+    assert!(source(&mut budget).supports_distributed_scan());
+    assert_eq!(budget, 0);
+    assert!(!source(&mut budget).supports_distributed_scan());
+
+    let disk = ControlPlane::new(Default::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(4)),
+            JobOptions {
+                max_inline_result_bytes: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let id = disk
+        .jobs
+        .execute(&disk, "SELECT 17 AS k", None)
+        .unwrap()
+        .query_id;
+    let record = disk.jobs.store.get(id).unwrap();
+    assert!(record.result_uri.is_some());
+    let mut unlimited = usize::MAX;
+    let source = disk
+        .jobs
+        .results
+        .open(&record)
+        .unwrap()
+        .into_table_source("prior".into(), &mut unlimited);
+    assert!(!source.supports_distributed_scan());
+}
+
+#[test]
 fn history_and_catalog_display_redact_embedded_credentials() {
     let raw = "https://user:sample-password@example.test/objects/secret.parquet?view=sample-value";
     let history = JobRecord::new(1, &JobRequest::sql(format!("SELECT * FROM '{raw}'"))).sql;

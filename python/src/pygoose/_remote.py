@@ -251,6 +251,10 @@ class RemoteSession:
         self.apply_workspace("unmount " + name)
 
     def _request(self, method, path, payload=None, *, arrow=False, coordinator=None, timeout=None):
+        return self._api_request(method, "/jobs" + path, _job_record, payload,
+                                 arrow=arrow, coordinator=coordinator, timeout=timeout)
+
+    def _api_request(self, method, path, decode, payload=None, *, arrow=False, coordinator=None, timeout=None):
         ep = self._endpoint
         limit = self.timeout if timeout is None else min(timeout, self.timeout) if self.timeout is not None else timeout
         if ep.scheme == "https":
@@ -269,12 +273,12 @@ class RemoteSession:
             body = json.dumps(payload, allow_nan=False).encode()
             headers["Content-Type"] = "application/json"
         try:
-            conn.request(method, ep.path.rstrip("/") + "/api/v1/jobs" + path, body, headers)
+            conn.request(method, ep.path.rstrip("/") + "/api/v1" + path, body, headers)
             response = conn.getresponse()
             affinity = response.getheader("X-Goose-Coordinator-Id")
             if coordinator and affinity and affinity != coordinator:
                 response.close()
-                raise GooseError("Coordinator changed while accessing a job")
+                raise GooseError("Coordinator changed during the request")
             if affinity:
                 self._coordinator = affinity
             if not 200 <= response.status < 300:
@@ -295,11 +299,25 @@ class RemoteSession:
             with response:
                 data = response.read((8 << 20) + 1)
                 if len(data) > 8 << 20:
-                    raise GooseError("Job record exceeds the size limit")
-                return _job_record(data)
+                    raise GooseError("Coordinator response exceeds the size limit")
+                return decode(data)
         finally:
             if conn is not None:
                 conn.close()
+
+    def provisioning_plan(self, *, coordinator_id=None):
+        """Read the worker target and release decisions. Requires cluster:admin."""
+        from .provisioning import ProvisioningPlan
+
+        if self._closed:
+            raise GooseError("Remote session is closed")
+        if coordinator_id is not None and (not isinstance(coordinator_id, str)
+                                           or not re.fullmatch(r"[A-Za-z0-9_.:-]+", coordinator_id)):
+            raise ValueError("Expected a coordinator ID")
+        plan = self._api_request("GET", "/autoscaler/plan", ProvisioningPlan._decode, coordinator=coordinator_id)
+        if any(value and plan.coordinator_id != value for value in (coordinator_id, self._coordinator)):
+            raise GooseError("Worker pool belongs to another coordinator")
+        return plan
 
     def submit(self, sql, params=None, *, stage_execution_mode=None):
         return self._submit(sql, params, stage_execution_mode, stream=False)
@@ -438,6 +456,26 @@ class RemoteJob(Job):
         return None if start is None or submitted is None else max(0, start - submitted)
 
     @property
+    def routing_mode(self):
+        return self._record.get("routing_mode")
+
+    @property
+    def routing_reason(self):
+        return self._record.get("progress", {}).get("routing_reason")
+
+    @property
+    def needed_workers(self):
+        return self._record.get("needed_workers")
+
+    @property
+    def pool_wait_ms(self):
+        return self._record.get("progress", {}).get("pool_wait_ms")
+
+    @property
+    def provisioning_ms(self):
+        return self._record.get("progress", {}).get("provisioning_ms")
+
+    @property
     def bytes_scanned(self):
         return max(self._record.get("bytes_scanned", 0),
                    self._record.get("progress", {}).get("bytes_scanned", 0))
@@ -453,7 +491,10 @@ class RemoteJob(Job):
     def _repr_html_(self):
         fields = (("Job", self.job_id), ("State", self.state), ("Mode", self.stage_execution_mode),
                   ("Elapsed (ms)", self.elapsed_ms), ("Queue (ms)", self.queue_ms),
-                  ("Execution (ms)", self.wall_ms if self.state in _DONE else None),
+                  ("Route", self.routing_mode), ("Reason", self.routing_reason),
+                  ("Workers", self.needed_workers), ("Pool wait (ms)", self.pool_wait_ms),
+                  ("Provisioning (ms)", self.provisioning_ms),
+                  ("Wall time (ms)", self.wall_ms if self.state in _DONE else None),
                   ("Scanned (bytes)", self.bytes_scanned))
         return "<table>" + "".join(
             f"<tr><th>{key}</th><td>{html.escape(str(value))}</td></tr>"

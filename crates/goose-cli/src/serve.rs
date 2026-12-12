@@ -134,6 +134,12 @@ fn resolve_pool_config(
     )? {
         pool.scale_out_threshold_bytes = sz.as_u64();
     }
+    pool.max_local_scan_bytes = resolve_size(
+        args.max_local_scan,
+        "GOOSE_MAX_LOCAL_SCAN",
+        file.pool.max_local_scan,
+    )?
+    .map(|size| size.as_u64());
     pool.validate().map_err(CliError::from_control)?;
     Ok(pool)
 }

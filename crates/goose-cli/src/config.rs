@@ -362,6 +362,7 @@ pub struct PoolSection {
     pub max_workers: Option<usize>,
     pub idle_ttl_secs: Option<u64>,
     pub scale_out_threshold: Option<ByteSize>,
+    pub max_local_scan: Option<ByteSize>,
     pub provisioner_webhook: Option<String>,
     #[serde(skip_serializing)]
     pub provisioner_webhook_token: Option<String>,

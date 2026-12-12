@@ -133,12 +133,12 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
     for path in ["/", "/healthz", "/readyz"] {
         assert_eq!(request(&base, "GET", path, "", None, None).await.0, 200);
     }
-    for path in ["/metrics", "/api/v1/jobs"] {
+    for path in ["/metrics", "/api/v1/jobs", "/api/v1/autoscaler/plan"] {
         for token in ["", "unknown"] {
             assert_eq!(request(&base, "GET", path, token, None, None).await.0, 401);
         }
     }
-    for path in ["/metrics", "/api/v1/queries"] {
+    for path in ["/metrics", "/api/v1/queries", "/api/v1/autoscaler/plan"] {
         assert_eq!(
             request(&base, "GET", path, "first", None, None).await.0,
             403

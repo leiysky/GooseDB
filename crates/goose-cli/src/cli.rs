@@ -655,6 +655,9 @@ pub struct ServeArgs {
     /// GOOSE_SCALE_OUT_THRESHOLD)
     #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
     pub scale_out_threshold: Option<ByteSize>,
+    /// Require workers above this estimated scan size (env: GOOSE_MAX_LOCAL_SCAN)
+    #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
+    pub max_local_scan: Option<ByteSize>,
     /// Distributed shuffle transfer strategy (default: auto)
     #[arg(help_heading = "Execution & Output", long, value_enum)]
     pub shuffle_mode: Option<ShuffleModeArg>,

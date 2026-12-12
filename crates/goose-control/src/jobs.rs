@@ -26,6 +26,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use fastant::Instant;
 use goose_sql::SchemaProvider;
 use parking_lot::Mutex;
 pub use results::PageError;
@@ -250,6 +251,13 @@ impl From<goose_vector::FragmentAttempt> for FragmentAttemptDto {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct JobProgressDto {
+    /// Time spent waiting for a worker lease, including provisioning.
+    #[serde(default)]
+    pub pool_wait_ms: u64,
+    #[serde(default)]
+    pub provisioning_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragment_attempts: Vec<FragmentAttemptDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -605,6 +613,7 @@ struct DurableAttempt {
 }
 
 struct Active {
+    pool_wait: Option<(JobState, Instant)>,
     pending_key: Option<String>,
     tenant: String,
     subject: String,
@@ -617,6 +626,19 @@ struct Active {
     reason: Option<&'static str>,
     done: Arc<asyncband::event::ManualResetEvent>,
     timer: Option<tokio::task::AbortHandle>,
+}
+impl Active {
+    // Polling observes the current interval on a copy. Only transitions charge
+    // the stored record, including cancellation and failures before dispatch.
+    fn observe_pool_wait(&self, progress: &mut JobProgressDto) {
+        if let Some((state, start)) = self.pool_wait {
+            let elapsed = start.elapsed().as_millis() as u64;
+            progress.pool_wait_ms += elapsed;
+            if state == JobState::Provisioning {
+                progress.provisioning_ms += elapsed;
+            }
+        }
+    }
 }
 impl Drop for Active {
     fn drop(&mut self) {
@@ -816,6 +838,7 @@ impl JobManager {
         active.insert(
             job.job_id,
             Active {
+                pool_wait: None,
                 tenant: req.tenant.id().into(),
                 subject: control.principal.subject.clone(),
                 cluster: Arc::downgrade(&control.cluster),
@@ -898,6 +921,8 @@ impl JobManager {
             a.reason.get_or_insert(reason);
             a.flag.store(true, Ordering::Release);
             if matches!(job.state, JobState::Queued | JobState::Provisioning) {
+                a.observe_pool_wait(&mut job.progress);
+                a.pool_wait = None;
                 job.finish(
                     if a.reason == Some(TIMEOUT) {
                         JobState::Failed
@@ -921,6 +946,7 @@ impl JobManager {
     pub(crate) fn live_record(&self, mut job: JobRecord) -> JobRecord {
         if !job.state.terminal() {
             if let Some(active) = self.active.lock().get(&job.job_id) {
+                active.observe_pool_wait(&mut job.progress);
                 job.observe_scan(&active.budget);
             } else if let Some(finished) = self.store.get(job.job_id) {
                 // Publication can complete after the caller reads the running record.
@@ -1172,6 +1198,23 @@ impl JobManager {
 
         let mut total_rows: usize = 0;
         let mut total_bytes: usize = 0;
+        // Stage descriptors are replicated to each worker. Charge each alias,
+        // even when several aliases refer to the same retained result. Leave
+        // space for encoding and decoding under the tighter execution limit.
+        let width = control.cluster.pool.get().map_or_else(
+            || control.cluster.healthy_workers().len(),
+            |pool| pool.cfg.max_workers,
+        );
+        let mut stage_budget = {
+            let session = control.catalog.read_session();
+            let config = session.config();
+            let broadcast = usize::try_from(config.broadcast_threshold_bytes).unwrap_or(usize::MAX);
+            let memory = config.memory_limit_bytes.unwrap_or(usize::MAX);
+            self.options
+                .max_inline_result_bytes
+                .min(broadcast / width.max(1))
+                .min(memory / 5)
+        };
         // Deduplicate cumulative row/byte accounting when multiple aliases (e.g. `cell_1` and
         // `orders_by_day`) reference the same upstream job_id.
         let mut counted_jobs: std::collections::HashSet<u64> =
@@ -1239,7 +1282,10 @@ impl JobManager {
                     "Upstream cell '{alias}' (job #{upstream_id}: {bytes} bytes, cumulative {total_bytes} bytes) exceeds cell input byte limit ({max_bytes} bytes). Add a LIMIT, aggregate earlier, or raise the server limit via server Goosefile (`set max_cell_input_bytes = ...`) or `goose serve --max-cell-input-bytes`."
                 )));
             }
-            bound_sources.push((alias.clone(), data.into_table_source(alias.clone())));
+            bound_sources.push((
+                alias.clone(),
+                data.into_table_source(alias.clone(), &mut stage_budget),
+            ));
         }
 
         let mut state = control.catalog.write_state();
@@ -1329,7 +1375,6 @@ impl JobManager {
                     goose_io::workspace::WorkspacePosture::RemoteUntrusted,
                 )?;
             }
-            self.bind_job_inputs(&control, &req)?;
             if let Some(mode) = req.stage_execution_mode {
                 control
                     .catalog
@@ -1344,6 +1389,7 @@ impl JobManager {
                     .session
                     .clamp_memory_limit(usize::try_from(memory).unwrap_or(usize::MAX));
             }
+            self.bind_job_inputs(&control, &req)?;
             {
                 let _limits = control.enter_inspection_limits(req.timeout_ms);
                 if checks.len() > 1 && checks.iter().any(|(_, read_only)| !read_only) {
@@ -1405,9 +1451,9 @@ impl JobManager {
         need: usize,
         state: JobState,
     ) -> exn::Result<(), ControlError> {
-        let active = self.active.lock();
+        let mut active = self.active.lock();
         let a = active
-            .get(&id)
+            .get_mut(&id)
             .ok_or_else(|| ControlError::cancelled(CANCELLED))?;
         if let Some(r) = a.reason {
             exn::bail!(ControlError::cancelled(r));
@@ -1416,7 +1462,11 @@ impl JobManager {
             .store
             .get(id)
             .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
+        a.observe_pool_wait(&mut j.progress);
+        a.pool_wait = Some((state, Instant::now()));
         j.state = state;
+        j.progress.routing_reason = None;
+        j.progress.active_workers = 0;
         j.progress.phase = format!("{state:?}").to_ascii_lowercase();
         j.needed_workers = need;
         j.routing_mode = Some(RoutingMode::DistributedCluster);
@@ -1428,10 +1478,11 @@ impl JobManager {
         mode: RoutingMode,
         workers: usize,
         estimated_bytes: Option<u64>,
+        reason: &'static str,
     ) -> exn::Result<(), ControlError> {
-        let active = self.active.lock();
+        let mut active = self.active.lock();
         let a = active
-            .get(&id)
+            .get_mut(&id)
             .ok_or_else(|| ControlError::cancelled(CANCELLED))?;
         if let Some(reason) = a.reason {
             exn::bail!(ControlError::cancelled(reason));
@@ -1440,6 +1491,9 @@ impl JobManager {
             .store
             .get(id)
             .ok_or_else(|| ControlError::table_not_found("Unknown job"))?;
+        a.observe_pool_wait(&mut j.progress);
+        a.pool_wait = None;
+        j.progress.routing_reason = Some(reason.into());
         j.state = JobState::Running;
         j.progress.phase = "running".into();
         j.progress.active_workers = workers;
@@ -1620,6 +1674,7 @@ impl JobManager {
         {
             a.reason.get_or_insert(CANCELLED);
         }
+        a.observe_pool_wait(&mut r.progress);
         r.observe_scan(&budget);
         // A queued cancellation already published the terminal record.
         let cancelled_while_queued = r.state.terminal();

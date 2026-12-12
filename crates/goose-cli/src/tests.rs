@@ -494,6 +494,7 @@ provisioner = "manual"
 min_workers = 1
 max_workers = 8
 scale_out_threshold = "32MiB"
+max_local_scan = "48MiB"
 "#,
     )
     .unwrap();
@@ -502,6 +503,7 @@ scale_out_threshold = "32MiB"
     assert_eq!(file.execution.memory_limit, Some(ByteSize(384 << 20)));
     assert_eq!(file.cache.cache_memory, Some(ByteSize(128 << 20)));
     assert_eq!(file.pool.scale_out_threshold, Some(ByteSize(32 << 20)));
+    assert_eq!(file.pool.max_local_scan, Some(ByteSize(48 << 20)));
 
     // Verify strict precedence: CLI > Env > TOML > Default.
     let host = goose_ir::GlobalContext::isolated()
@@ -510,6 +512,7 @@ scale_out_threshold = "32MiB"
         .env("GOOSE_HTTP_ADDR", "127.0.0.1:9090")
         .env("GOOSE_MEMORY_LIMIT", "512MiB")
         .env("GOOSE_IDLE_EXIT_SECS", "45")
+        .env("GOOSE_MAX_LOCAL_SCAN", "64MiB")
         .build();
     let _context = host.enter();
     let serve_cli = Cli::try_parse_from([
@@ -528,6 +531,7 @@ scale_out_threshold = "32MiB"
     // CLI beats Env & TOML
     assert_eq!(resolved_serve.http_addr, "127.0.0.1:9999");
     assert_eq!(resolved_serve.pool.scale_out_threshold_bytes, 128 << 20);
+    assert_eq!(resolved_serve.pool.max_local_scan_bytes, Some(64 << 20));
     // Env beats TOML
     assert_eq!(resolved_serve.memory_limit_bytes, Some(512 << 20));
     assert_eq!(resolved_serve.idle_exit_secs, Some(45));

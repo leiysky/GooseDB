@@ -62,6 +62,59 @@ fn register(c: &ClusterState, id: &str, addr: &str) {
         .unwrap();
     c.finish_worker_registration(&w).unwrap();
 }
+
+#[test]
+fn provisioning_plan_retains_draining_workers_until_all_leases_and_tasks_finish() {
+    let cluster = Arc::new(ClusterState::new(0));
+    register(&cluster, "w", "addr");
+    let guard = cluster
+        .start_pool(
+            PoolConfig::default(),
+            "local".into(),
+            Box::new(ManualProvisioner),
+        )
+        .unwrap();
+    let pool = &guard.pool;
+    let plan = || pool.provisioning_plan(&cluster, "site").unwrap();
+    let initial = plan();
+    assert_eq!(initial.desired_workers, 1);
+    assert!(!initial.workers[0].releasable);
+    let maintenance = cluster.lease_warm_workers();
+    let lease = pool.acquire(&cluster, 1, 1, 1, None, |_| Ok(())).unwrap();
+    cluster.drain_worker("w").unwrap();
+    assert!(!plan().workers[0].releasable);
+    drop(maintenance);
+    assert!(!plan().workers[0].releasable);
+    cluster.heartbeat("w", 1, None).unwrap();
+    drop(lease);
+    assert!(!plan().workers[0].releasable);
+    cluster.heartbeat("w", 0, None).unwrap();
+    let drained = plan();
+    assert_eq!(drained.desired_workers, 0);
+    assert!(drained.workers[0].releasable);
+    assert_eq!(drained.workers[0].generation, initial.workers[0].generation);
+    cluster.set_reconcile_enabled(false);
+    assert!(pool.provisioning_plan(&cluster, "site").is_none());
+}
+
+#[test]
+fn provisioning_plan_protects_maintenance_without_a_query_lease() {
+    let cluster = Arc::new(ClusterState::new(0));
+    register(&cluster, "worker", "addr");
+    let guard = cluster
+        .start_pool(
+            PoolConfig::default(),
+            "local".into(),
+            Box::new(ManualProvisioner),
+        )
+        .unwrap();
+    let lease = cluster.lease_warm_workers();
+    cluster.drain_worker("worker").unwrap();
+    let plan = || guard.pool.provisioning_plan(&cluster, "site").unwrap();
+    assert!(!plan().workers[0].releasable);
+    drop(lease);
+    assert!(plan().workers[0].releasable);
+}
 #[test]
 fn saturated_queue_admits_shortest_first_and_aged_jobs_take_priority() {
     let c = Arc::new(ClusterState::new(0));

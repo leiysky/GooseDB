@@ -914,6 +914,7 @@ pub struct MemoryTableSource {
     schema: Schema,
     batches: Arc<Vec<RowVector>>,
     decoded_column_bytes: Vec<u64>,
+    distributed_scan: bool,
 }
 
 impl MemoryTableSource {
@@ -934,7 +935,28 @@ impl MemoryTableSource {
             schema,
             batches: Arc::new(compacted),
             decoded_column_bytes,
+            distributed_scan: false,
         }
+    }
+
+    /// Allow shipping these batches to workers only when the whole table fits
+    /// the caller's remaining per-worker budget. No second encoded copy is kept.
+    pub fn with_stage_budget(mut self, remaining: &mut usize) -> Self {
+        // Uncompressed row vector chunks have a u32 count and a u32 length per frame.
+        let mut bytes = size_of::<u32>();
+        for batch in self.batches.iter() {
+            bytes = bytes
+                .saturating_add(size_of::<u32>())
+                .saturating_add(crate::GooseFrame::encoded_size_bound(batch));
+            if bytes > *remaining {
+                return self;
+            }
+        }
+        if let Some(rest) = remaining.checked_sub(bytes) {
+            *remaining = rest;
+            self.distributed_scan = true;
+        }
+        self
     }
 
     /// The compacted batches retained by this in-memory table.
@@ -956,6 +978,10 @@ impl MemoryTableSource {
 }
 
 impl TableSource for MemoryTableSource {
+    fn supports_distributed_scan(&self) -> bool {
+        self.distributed_scan
+    }
+
     fn scan_tail_rows(&self, split: &IoMorsel) -> usize {
         match split {
             IoMorsel::Memory(m)

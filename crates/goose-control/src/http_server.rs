@@ -287,9 +287,11 @@ pub(crate) async fn route_request(
     local: SocketAddr,
     control: &ControlPlane,
 ) -> HttpOut {
-    let is_job = req.path == "/api/v1/jobs" || req.path.starts_with("/api/v1/jobs/");
+    let needs_affinity = req.path == "/api/v1/jobs"
+        || req.path.starts_with("/api/v1/jobs/")
+        || req.path == "/api/v1/autoscaler/plan";
     let response = route_with_cors(req, local, control).await;
-    if is_job {
+    if needs_affinity {
         response.with_header("X-Goose-Coordinator-Id", &control.jobs.coordinator_id)
     } else {
         response
@@ -694,6 +696,29 @@ async fn route_authorized_request(
         ("GET", "/api/v1/autoscaler/metrics") => {
             let m = control.cluster.autoscaler_metrics();
             HttpOut::json(200, &m)
+        }
+        ("GET", "/api/v1/autoscaler/plan") => {
+            let id = &control.jobs.coordinator_id;
+            if req
+                .headers
+                .get("x-goose-coordinator-id")
+                .is_some_and(|v| v != id)
+            {
+                return HttpOut::error(&ControlError::cas_conflict(
+                    "Worker pool belongs to another coordinator",
+                ));
+            }
+            match control
+                .cluster
+                .pool
+                .get()
+                .and_then(|pool| pool.provisioning_plan(&control.cluster, id))
+            {
+                Some(plan) => HttpOut::json(200, &plan).with_header("Cache-Control", "no-store"),
+                None => HttpOut::error(&ControlError::cas_conflict(
+                    "Worker pool reconciliation is inactive",
+                )),
+            }
         }
         (method, path) => {
             route_dynamic_path(method, path, &req.body, control, explicit_tenant).await

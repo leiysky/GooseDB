@@ -19,6 +19,27 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::ControlError;
+use crate::WorkerLifecycleState;
+
+/// A point-in-time view for external controllers. The pool decides when
+/// leases have ended and a draining registration can be released.
+#[derive(Serialize)]
+pub(crate) struct ProvisioningPlan<'a> {
+    pub coordinator_id: &'a str,
+    pub desired_workers: usize,
+    pub min_workers: usize,
+    pub max_workers: usize,
+    pub workers: Vec<PoolWorker>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct PoolWorker {
+    pub worker_id: String,
+    #[serde(with = "crate::cluster::generation_json")]
+    pub generation: u64,
+    pub state: WorkerLifecycleState,
+    pub releasable: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesiredPoolState {
@@ -31,6 +52,8 @@ pub struct DesiredPoolState {
     pub shuffle_uri: Option<String>,
 }
 
+/// Delivers absolute demand. Acceptance does not admit a worker to query
+/// execution. Membership and health checks remain the coordinator's job.
 pub trait WorkerProvisioner: Send + Sync {
     fn name(&self) -> &'static str;
     /// Optional periodic reconciliation interval (e.g., to reap supervised local children).

@@ -95,6 +95,24 @@ class RemoteHttpTest(unittest.TestCase):
         self.addCleanup(coordinator.close)
         return coordinator
 
+    def test_provisioning_plan_binds_the_controller_to_one_coordinator(self):
+        body = {"coordinator_id": "sg-1", "desired_workers": 0, "min_workers": 0, "max_workers": 4,
+                "workers": [{"worker_id": "a", "generation": "18446744073709551615",
+                             "state": "Draining", "releasable": True}]}
+        api = self.serve(lambda h, _: send(h, 200, body, headers=[("X-Goose-Coordinator-Id", "sg-1")]))
+        with goose.connect(api.url + "/prefix", token="test") as db:
+            plan = db.provisioning_plan(coordinator_id="sg-1")
+            self.assertEqual(plan.workers[0].generation, "18446744073709551615")
+            verb, path, headers, payload = api.requests[0]
+            self.assertEqual((verb, path, payload), ("GET", "/prefix/api/v1/autoscaler/plan", None))
+            self.assertEqual(headers["Authorization"], "Bearer test")
+            self.assertEqual(headers["X-Goose-Coordinator-Id"], "sg-1")
+            body["coordinator_id"] = "sg-2"
+            with self.assertRaisesRegex(goose.GooseError, "another coordinator"):
+                db.provisioning_plan(coordinator_id="sg-1")
+        with self.assertRaisesRegex(goose.GooseError, "closed"):
+            db.provisioning_plan()
+
     def test_routed_submission_projects_the_workspace_and_parameters(self):
         coordinator = self.serve(lambda h, _: send(h, 200, {
             "job_id": 7, "state": "SUCCEEDED", "coordinator_id": "sg-1"}))

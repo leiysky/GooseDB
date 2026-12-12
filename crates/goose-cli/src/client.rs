@@ -331,7 +331,10 @@ impl Remote {
                 }
                 Some("QUEUED" | "RUNNING" | "PROVISIONING") => {
                     if progress.enabled() {
-                        progress.update(&Self::scan_progress(&j["progress"]));
+                        progress.update_remote(
+                            &Self::scan_progress(&j["progress"]),
+                            j["needed_workers"].as_u64().unwrap_or(0),
+                        );
                     }
                 }
                 _ => return Err(CliError::internal("Unknown job state").into()),

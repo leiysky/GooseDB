@@ -36,6 +36,8 @@ use crate::JobState;
 use crate::WorkerEntry;
 use crate::WorkerLifecycleState;
 use crate::provisioner::DesiredPoolState;
+use crate::provisioner::PoolWorker;
+use crate::provisioner::ProvisioningPlan;
 use crate::provisioner::WorkerProvisioner;
 use crate::routing::WorkerDemand;
 
@@ -50,6 +52,8 @@ pub struct PoolConfig {
     pub max_workers: usize,
     pub idle_ttl_secs: u64,
     pub scale_out_threshold_bytes: u64,
+    /// Above this estimated scan size, a worker lease is required even on a cold pool.
+    pub max_local_scan_bytes: Option<u64>,
     pub cold_scale_out_threshold_bytes: u64,
     pub target_bytes_per_worker: u64,
     pub slots_per_worker: usize,
@@ -65,6 +69,7 @@ impl Default for PoolConfig {
             max_workers: 16,
             idle_ttl_secs: 120,
             scale_out_threshold_bytes: crate::DEFAULT_SCALE_OUT_THRESHOLD_BYTES,
+            max_local_scan_bytes: None,
             cold_scale_out_threshold_bytes: DEFAULT_COLD_SCALE_OUT_THRESHOLD_BYTES,
             target_bytes_per_worker: 256 << 20,
             slots_per_worker: DEFAULT_SLOTS_PER_WORKER,
@@ -91,8 +96,15 @@ impl PoolConfig {
         self.cold_scale_out_threshold_bytes
             .max(self.scale_out_threshold_bytes)
     }
+    pub(super) fn requires_workers(&self, bytes: u64) -> bool {
+        self.max_local_scan_bytes.is_some_and(|limit| bytes > limit)
+    }
+
     pub fn needed(&self, distributed: bool, bytes: u64, splits: Option<usize>) -> usize {
-        if !distributed || bytes < self.scale_out_threshold_bytes || self.max_workers == 0 {
+        if !distributed
+            || self.max_workers == 0
+            || (bytes < self.scale_out_threshold_bytes && !self.requires_workers(bytes))
+        {
             return 0;
         }
         usize::try_from(bytes.div_ceil(self.target_bytes_per_worker))
@@ -258,7 +270,7 @@ impl State {
 }
 pub(crate) struct Pool {
     pub cfg: PoolConfig,
-    name: &'static str,
+    pub(super) name: &'static str,
     url: String,
     state: Mutex<State>,
     changed: Condvar,
@@ -593,6 +605,40 @@ impl Pool {
     pub fn metrics_for(&self, workers: &[WorkerEntry]) -> PoolMetrics {
         let state = self.state.lock();
         self.metrics_locked(&state, workers, None)
+    }
+
+    pub(crate) fn provisioning_plan<'a>(
+        &self,
+        cluster: &ClusterState,
+        coordinator_id: &'a str,
+    ) -> Option<ProvisioningPlan<'a>> {
+        // Take the same lock order as admission. A last heartbeat with zero
+        // active tasks can fall between two stages of a leased query.
+        let state = self.state.lock();
+        if state.stopped || !cluster.reconcile_enabled() {
+            return None;
+        }
+        let workers = cluster.list_workers();
+        let desired = self.metrics_locked(&state, &workers, None).desired;
+        let workers = workers
+            .into_iter()
+            .filter(|w| w.state != WorkerLifecycleState::Offline)
+            .map(|w| PoolWorker {
+                releasable: w.state == WorkerLifecycleState::Draining
+                    && w.idle_for_extra_work()
+                    && state.slots_on(&w.worker_id) == 0,
+                worker_id: w.worker_id,
+                generation: w.generation,
+                state: w.state,
+            })
+            .collect();
+        Some(ProvisioningPlan {
+            coordinator_id,
+            desired_workers: desired.desired_workers,
+            min_workers: desired.min_workers,
+            max_workers: desired.max_workers,
+            workers,
+        })
     }
 
     /// Pending jobs and held worker slots for each tenant in the pool clock.

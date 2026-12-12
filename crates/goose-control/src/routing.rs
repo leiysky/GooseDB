@@ -128,7 +128,8 @@ impl WorkerDemand {
         let threshold = cfg.scale_out_threshold_bytes;
         let warm_offload = self.bytes < cfg.effective_cold_threshold_bytes()
             && self.bytes >= threshold.saturating_mul(self.barriers.max(1) as u64);
-        if threshold <= 1
+        if cfg.requires_workers(self.bytes)
+            || threshold <= 1
             || (warm_offload && capacity >= self.local_drivers)
             || pays_for_exchange(
                 self.bytes,
