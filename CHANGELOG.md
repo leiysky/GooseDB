@@ -4,6 +4,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Queries that apply math or text functions to every row finish sooner. On 250,000 rows, the [function query suite](scripts/bench/function_suite.py) measured a drop in median elapsed time from 13.5 to 3.2 ms for rounding, logarithms and square roots. Reversing strings and taking prefixes took 16.5 ms, down from 48.3 ms. Measurements use one driver and five paired runs on macOS arm64 against `30b7e291`.
+
+- String aggregation and window offsets with defaults avoid intermediate copies. On the same 250,000 rows, median query time fell from 14.9 to 6.9 ms for `STRING_AGG` and from 18.0 to 10.8 ms for `LAG` with a text default.
+
 - `LIKE` and `REGEXP_MATCHES` use less CPU on repeated patterns. In the [single-thread benchmark](crates/goose-function/examples/patterns.rs) with 4,096 rows per batch, median CPU time fell from 315 to 5.2 ns per row for `LIKE 'event_____ tenant=%'` and from 8,957 to 37 ns per row for a column cycling through four regex patterns. Measurements cover five paired runs on macOS arm64 against `66252d1f`.
 
 - `USING`, `NATURAL JOIN`, `BETWEEN` and `NULLIF` distinguish 64-bit integers that round to the same floating-point value. `NULLIF` also compares integers against high-scale decimals without overflowing. Grouped queries preserve the scale of decimal literals cast to text.
