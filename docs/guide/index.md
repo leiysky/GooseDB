@@ -1,29 +1,31 @@
 ---
 title: What is GooseDB?
-description: Open-source Rust analytical SQL engine querying Parquet and Apache Iceberg in-process from Python, Rust, C11, and CLI or across stateless coordinator and worker clusters.
+description: Query Parquet and Iceberg in Python or the CLI, or send the same SQL to a cluster near your data.
 ---
 
 # What is GooseDB?
 
-GooseDB is an open-source analytical SQL engine written in Rust under the Apache-2.0 license. It queries Apache Parquet, Apache Iceberg (v1–v3), CSV/TSV, JSON Lines, and `.goose` files directly on local disk or cloud object storage without an ingestion daemon or external metadata store.
+GooseDB is an open-source analytical SQL engine written in Rust under the Apache-2.0 license. Query files directly in your application process. When tables live in another region, you can send the query to a cluster there and fetch just the results you need.
 
-One deterministic SQL front end, cost-based optimizer, and vectorized execution engine run across embedded libraries and distributed clusters. Every query enforces explicit memory budgets, scan-byte ceilings, and deadlines, spilling intermediate state to local scratch storage when operators outgrow RAM.
+## Where to start
 
-## One Engine from Laptop to Stateless Cluster
+| What you want to do | Try this |
+| --- | --- |
+| Explore data on your laptop | [Run your first query in Python or the CLI](/guide/quickstart), then read and write Parquet and Iceberg. |
+| Keep your local session and send reads of one catalog to a cluster | [Run the same SQL in two terminals](/guide/local-to-cluster), quit the client and reconnect to fetch two rows. |
+| Operate a shared SQL service | [Start a coordinator and workers](/guide/cluster/coordinator-and-workers), check where a query ran and verify worker startup and drain. |
 
-| Mode | Entrypoint | Primary Use Cases |
-| --- | --- | --- |
-| **Embedded Python, Rust & C11 ABI** | `import pygoose`, `goose-dataframe`, `goose.h` | In-process SQL over Parquet and Iceberg with zero-copy Apache Arrow C Stream interchange into `pyarrow`, Polars, and pandas |
-| **Local CLI & Interactive REPL** | `goose` / `goose sql` | Ad-hoc exploration over local files and object stores, `Goosefile` catalog mounts, and offline operator profiling |
-| **Stateless Cluster & Remote SDKs** | `goose serve` + `goose worker` | Shared HTTP `/api/v1/jobs` gateway, direct-TCP worker scale-out (including scale-to-zero), multi-tenant fair scheduling, and the embedded Web Console |
+## Where a query runs
 
-## Open Lakehouse Storage Without Ambient State
+The `goose` CLI and the Python, Rust and C11 interfaces can run SQL inside the calling process. Python results support the Arrow C Stream interface for use with PyArrow, Polars and pandas.
 
-GooseDB separates declarative SQL from environment wiring so the same query runs unchanged on a laptop and on a shared coordinator:
+A client [Goosefile](/reference/workspace-dsl) can bind a catalog to a remote connection. The coordinator there decides whether to run the query itself or dispatch work to workers. You can also use the Web Console, HTTP jobs API, TypeScript or Go clients directly.
 
-- **Direct open-format analytics**: Scan and write Parquet and Iceberg v2/v3 tables with column projection, page-index and Bloom-filter pruning, runtime join filters, and Iceberg deletion vectors.
-- **Explicit credential boundaries**: Object-store credentials and catalog mounts live in a declarative [`Goosefile`](/reference/workspace-dsl) or session overlay. GooseDB never reads ambient host cloud variables or instance metadata unless explicitly configured.
-- **Stateless scale-out**: Coordinators hold no persistent catalog database, and workers hold no host secrets. Small queries execute locally with zero scheduling overhead while larger scans lease direct-TCP workers on demand.
+## Storage and resources
+
+Read Parquet, Iceberg v1–v3, CSV, TSV, JSON Lines and `.goose` files on disk or in object storage without importing them. Configure credentials explicitly per mount. GooseDB only uses host cloud variables or instance metadata when configured to do so.
+
+Local and distributed execution share the SQL front end, cost-based optimizer and vectorized operators. Set a memory limit, scan budget and deadline per query. Under memory pressure, operators can [spill intermediate data to scratch storage](/guide/caching-and-spill).
 
 ## Documentation Map
 

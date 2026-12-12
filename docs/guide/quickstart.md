@@ -1,28 +1,39 @@
 ---
 title: Quickstart
-description: Run analytical SQL over built-in sample datasets, local Parquet files, Apache Iceberg tables, and a stateless Docker Compose cluster with pygoose and the goose CLI.
+description: Run SQL in Python or the CLI, read and write Parquet and Iceberg, and connect to a coordinator with Docker Compose.
 ---
 
 # Quickstart
 
-Run analytical SQL over built-in datasets, local Parquet files, and Apache Iceberg v3 tables in seconds. Every snippet below runs cleanly from a brand-new empty directory.
+Choose Python or the CLI to query built-in samples and local files in an empty directory. To send a query to another process, go straight to [From local to cluster](/guide/local-to-cluster). The optional Docker Compose example at the end requires a repository checkout.
 
-## 1. Python (`pygoose` — Zero Rust Toolchain Needed)
+## 1. Query five regions in Python
 
-Install the prebuilt zero-dependency wheel from PyPI (Python `3.10+` on Linux `x86_64`/`aarch64` and macOS `14+` Apple silicon):
+Use Python 3.10+ on a [supported platform](/guide/installation). The wheel includes the engine. Skip the first two lines if you already have a virtual environment.
 
 ```sh
-pip install pygoose
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install pygoose
 ```
-
-### Query Built-in Samples, Local Parquet, and Apache Iceberg
-
-Create an empty directory and run this self-contained script to query built-in datasets, write and scan a Parquet file, and materialize a local Apache Iceberg v3 table:
 
 ```python
 import pygoose
 
-# 1. Run TPC-H Q6 immediately against the built-in read-only sample catalog
+query = "SELECT r_name FROM sample.tpch.region ORDER BY r_name"
+pygoose.sql(query).show()
+```
+
+Expect five rows, from `AFRICA` to `MIDDLE EAST`. This query runs in the current Python process.
+
+### Read and write Parquet and Iceberg
+
+Run the following script in the same directory. It writes sample orders to disk and queries both a Parquet file and an Iceberg v3 table.
+
+```python
+import pygoose
+
+# 1. Run TPC-H Q6 on the sample catalog
 pygoose.sql("CALL tpch(6)").show()
 
 with pygoose.connect() as db:
@@ -67,9 +78,9 @@ with pygoose.connect() as db:
     ).show()
 ```
 
-### Export Zero-Copy to `pyarrow` and Polars
+### Export to PyArrow and Polars
 
-`QueryResult` implements the Apache Arrow PyCapsule C Stream protocol (`__arrow_c_stream__`). Pass results directly to `pyarrow` or Polars when installed:
+`QueryResult` implements the Apache Arrow PyCapsule C Stream protocol (`__arrow_c_stream__`). Install both `pyarrow` and `polars` to run this example.
 
 ```python
 import pygoose
@@ -117,15 +128,15 @@ goose (local:memory/default)> CALL tpch(6);
 goose (local:memory/default)> .quit
 ```
 
-## 3. Scale the Same SQL to a Stateless Cluster
+## 3. Connect to a local cluster
 
-From a GooseDB repository checkout, start a 1-coordinator + 2-worker Docker Compose cluster exposing HTTP API and the embedded Web Console on port `8080`:
+To try remote execution with just two processes, follow [From local to cluster](/guide/local-to-cluster). To start a coordinator with two workers, return to the repository root on a machine with Docker Compose.
 
 ```sh
-docker compose -f deploy/compose.yaml up --build -d
+docker compose -f deploy/compose.yaml up --build -d --wait
 ```
 
-Open `http://127.0.0.1:8080` (default local token: `goose-dev-token`), or run the exact same SQL remotely from `pygoose` and `goose`:
+Open `http://127.0.0.1:8080` or connect with either client below. Replace the development token if you set `GOOSE_CLIENT_TOKEN`. The cluster reads its own samples. Files from the earlier steps stay on the client.
 
 ```python
 import pygoose
@@ -135,7 +146,15 @@ with pygoose.connect("http://127.0.0.1:8080", token="goose-dev-token") as cluste
 ```
 
 ```sh
-goose --endpoint http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
+goose sql --endpoint http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
+```
+
+The coordinator may handle a small query itself. Compose starts two workers up front. [Check whether a query used both](/guide/cluster/operations-runbook). For a cold start and idle drain, try the [local scaling test](/guide/cluster/coordinator-and-workers).
+
+Stop the cluster from the repository root when finished.
+
+```sh
+docker compose -f deploy/compose.yaml down
 ```
 
 ## Next Steps

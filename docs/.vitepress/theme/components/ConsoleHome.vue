@@ -30,51 +30,45 @@ async function copyInstall() {
   }
 }
 
+const sampleQuery = 'SELECT r_name FROM sample.tpch.region ORDER BY r_name'
 const examples = computed(() => [
   {
-    label: 'Laptop (Python)',
+    label: isZh.value ? '本地 Python' : 'Local Python',
     language: 'Python',
-    code: `# pip install pygoose  (Python 3.10+, zero Python dependencies)
+    code: `# Python 3.10+ · pip install pygoose
 import pygoose
 
-# Query built-in sample data & write local Parquet — no server needed
-pygoose.sql(
-    "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet'"
-)
-df = pygoose.sql(
-    "SELECT o_orderpriority, COUNT(*) AS orders "
-    "FROM './orders.parquet' GROUP BY 1 ORDER BY 1"
-).to_arrow()`,
+query = "${sampleQuery}"
+pygoose.sql(query).show()
+
+# AFRICA, AMERICA, ASIA, EUROPE, MIDDLE EAST`,
   },
   {
-    label: 'Cloud Scale (Python)',
+    label: isZh.value ? '远端 Python' : 'Remote Python',
     language: 'Python',
-    code: `import os, pygoose
+    code: `# ${isZh.value ? '先在另一个终端启动服务' : 'Start this in a separate terminal first'}
+# goose serve --http 127.0.0.1:8080
+import pygoose
 
-# Point the same Python API at a remote coordinator + stateless workers
-cluster = pygoose.connect(
-    "http://127.0.0.1:8080", token=os.environ["GOOSE_TOKEN"]
-)
-arrow_tbl = cluster.query(
-    "SELECT o_orderpriority, COUNT(*) AS orders "
-    "FROM lake.sales.orders GROUP BY 1 ORDER BY 1"
-).to_arrow()`,
+query = "${sampleQuery}"
+with pygoose.connect("http://127.0.0.1:8080") as db:
+    db.sql(query).show()`,
   },
   {
     label: 'CLI',
     language: 'Shell',
-    code: `# In-process on your laptop (built-in sample catalog or local Parquet/Iceberg)
-goose "CALL tpch(6)"
-goose "COPY (SELECT * FROM sample.market.trades) TO './trades.parquet'"
-goose "SELECT side, COUNT(*) FROM './trades.parquet' GROUP BY 1"
+    code: `# ${isZh.value ? '在空目录里创建并查询 Parquet 文件' : 'Create and query a Parquet file in an empty directory'}
+goose "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet'"
+goose "SELECT o_orderpriority, COUNT(*) AS orders
+       FROM './orders.parquet' GROUP BY 1 ORDER BY 1"
 
-# Same SQL against a remote stateless cluster
-goose --remote http://127.0.0.1:8080 --token "$GOOSE_TOKEN" "CALL tpch(6)"`,
+# ${isZh.value ? '启动服务后，在另一个终端查询' : 'With goose serve running in a separate terminal'}
+goose sql --endpoint http://127.0.0.1:8080 "${sampleQuery}"`,
   },
   {
     label: 'Goosefile',
     language: 'Goosefile',
-    code: `# Explicit scoped credentials & Iceberg mount (host AWS_* env vars are never read implicitly)
+    code: `# ${isZh.value ? '替换存储路径和区域，显式指定凭据来源' : 'Set your bucket, region and credential sources'}
 secret warehouse_s3 s3 {
   region            = "us-east-1"
   access_key_id     = env("LAKE_AWS_KEY_ID")
@@ -83,16 +77,19 @@ secret warehouse_s3 s3 {
 
 use lake
 mount lake iceberg "s3://company-warehouse/sales" {
-  secret    = warehouse_s3
+  auth      = secret.warehouse_s3
   read_only = true
 }`,
   },
   {
-    label: 'Cluster',
+    label: isZh.value ? '扩缩容' : 'Workers',
     language: 'Shell',
-    code: `# Launch a coordinator + elastic stateless workers locally via Docker Compose
-# Web Console & Stage DAG inspector: http://127.0.0.1:8080
-docker compose -f deploy/compose.yaml up --build`,
+    code: `# ${isZh.value ? '从仓库根目录运行，需 Rust 1.98+ 和 Python 3.10+' : 'From the repository root with Rust 1.98+ and Python 3.10+'}
+cargo build --locked --bin goose
+python3 scripts/verify-provisioning.py
+
+# ${isZh.value ? '脚本通过临时 webhook 启停本机 Worker' : 'The script starts and stops local workers via a temporary webhook'}
+# 0 → 2 (pool_lease) → 2 (warm_lease) → 0`,
   },
 ])
 
@@ -111,21 +108,21 @@ const philosophies = computed(() =>
         {
           index: '01',
           title: '有预算，才可预期',
-          body: '稳定性首先是一种架构约束：每条查询都可以设定内存上限、扫描字节预算和截止时间。连接、排序和聚合超出内存上限时优先落盘继续执行，或返回明确的结构化错误，而不是把宿主机拖垮或挤占相邻租户。',
+          body: '每条查询都可以设定内存上限、扫描字节预算和截止时间。连接、排序和聚合遇到内存压力时，可以把中间数据写到临时目录。无法继续执行时，应用能收到明确的错误类型。',
           link: '/zh/guide/caching-and-spill',
           linkText: '内存预算、缓存与落盘 →',
         },
         {
           index: '02',
           title: '从笔记本到集群，是同一个引擎',
-          body: '命令行 goose、Python pygoose，以及 goose serve 加无状态 goose worker 共用同一套算子与 SQL 语义；测试集同时覆盖进程内执行和跨 TCP 分布式执行。Worker 在查询之间不保留状态，集群可按负载扩容或缩到零。',
+          body: '命令行、Python 和集群共用同一套 SQL 语义与算子。Coordinator 可以独立完成小查询，也可以把计算分给多个 Worker。接入外部控制器后，空闲的 Worker 可以缩到零。',
           link: '/zh/guide/cluster/coordinator-and-workers',
           linkText: 'Coordinator 与无状态 Worker →',
         },
         {
           index: '03',
           title: '数据在哪，就在哪算',
-          body: '直接在本地磁盘或云对象存储上读写 Parquet、Iceberg、CSV/TSV、JSON Lines 与 .goose 工作集，不强迫先导入也不要求常驻元数据守护进程。结果按 Apache Arrow 流式输出，PyArrow、Polars 与 pandas 可零拷贝衔接。',
+          body: '直接查询本地磁盘或对象存储中的 Parquet、Iceberg、CSV、TSV、JSON Lines 和 .goose 文件，无需预先导入。通过 Arrow 流把结果交给 PyArrow、Polars 或 pandas。',
           link: '/zh/guide/data-sources',
           linkText: 'Parquet、Iceberg 与对象存储 →',
         },
@@ -134,14 +131,14 @@ const philosophies = computed(() =>
         {
           index: '01',
           title: 'Predictable under budgets',
-          body: 'Stability is an execution contract: every query can carry an explicit memory cap, scan-byte budget, and deadline. When a join, sort, or aggregation outgrows memory, it spills to disk or fails with a typed error instead of crashing the host or starving neighbors.',
+          body: 'Set a memory cap, scan budget and deadline per query. Joins, sorts and aggregations can spill intermediate data to a scratch directory under memory pressure. If execution cannot continue, the application receives a typed error.',
           link: '/guide/caching-and-spill',
           linkText: 'Memory budgets & external spill →',
         },
         {
           index: '02',
           title: 'One engine from laptop to cluster',
-          body: 'The CLI, pygoose, and goose serve + stateless goose worker share the same operators, optimizer, and SQL rules — verified in-process and over TCP by the same SQL suite. Workers hold no state between queries and scale to zero when idle.',
+          body: 'The CLI, Python and cluster share SQL semantics and operators. A coordinator can run a small query itself or distribute work across workers. An external controller can scale idle workers down to zero.',
           link: '/guide/cluster/coordinator-and-workers',
           linkText: 'Coordinator & stateless workers →',
         },
@@ -293,8 +290,8 @@ async function copyRepro() {
           </h1>
           <p class="home-lead">{{
             isZh
-              ? '直接用 SQL 查询 Parquet 与 Iceberg。\n一只鹅在笔记本起飞，一群鹅在云端列阵。'
-              : 'Run SQL directly on Parquet and Iceberg.\nOne goose on your laptop. A flock at cloud scale.'
+              ? '直接用 SQL 查询 Parquet 和 Iceberg。\n在本机打开文件，也能把查询发到数据所在的集群。'
+              : 'Query Parquet and Iceberg with SQL.\nRun locally or send the query to a cluster near your data.'
           }}</p>
           <div class="home-actions">
             <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')" class="btn-goosedb-primary">
@@ -349,12 +346,12 @@ async function copyRepro() {
         <p class="section-desc">
           {{
             isZh
-              ? '使用内置 sample 数据集与本地 Parquet 在笔记本进程内直接起步，无需启动服务；随后将同一套 Python API 或 CLI 指向远程 Coordinator 与无状态 Worker 集群。'
-              : 'Start in-process on built-in sample data and local Parquet with zero server setup, then point the exact same Python API or CLI at a remote coordinator and stateless worker fleet.'
+              ? '先用 Python 查出五个地区，再把同一条 SQL 发给另一个进程。想让大表留在数据所在的区域？把目录指向那里的集群，只取回需要的几行。'
+              : 'Read five regions in Python, then send the same SQL to a separate process. For a large table, point its catalog at a coordinator near the data and fetch just the rows you need.'
           }}
         </p>
-        <a class="inline-link" :href="withBase(isZh ? '/zh/guide/installation' : '/guide/installation')">
-          {{ isZh ? '安装与平台支持指南 →' : 'Installation & platform guide →' }}
+        <a class="inline-link" :href="withBase(isZh ? '/zh/guide/local-to-cluster' : '/guide/local-to-cluster')">
+          {{ isZh ? '提交查询，退出后取回两行 →' : 'Resume a job and fetch two rows →' }}
         </a>
       </div>
 
@@ -540,7 +537,7 @@ async function copyRepro() {
           <p class="section-desc">
             {{
               isZh
-                ? '把资源边界、单机与集群同构、开放格式直读作为硬约束，而不是事后补丁。'
+                ? '了解查询如何使用资源、选择执行位置和读取开放格式。'
                 : 'Bounded execution, one engine from embedded to cluster, and direct open-format I/O — with explicit trade-offs.'
             }}
           </p>

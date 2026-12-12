@@ -1,13 +1,15 @@
 ---
 title: Installation & Platforms
-description: Pre-release installation matrix for pygoose wheels on PyPI, building the goose CLI and C11 library from source, running Docker Compose clusters, and importing TypeScript and Go clients.
+description: Installation options for pygoose wheels on PyPI, building the goose CLI and C11 library from source, running Docker Compose clusters, and importing TypeScript and Go clients.
 ---
 
 # Installation & Platforms
 
-GooseDB is currently in `v0.1` pre-release and has not published tagged GitHub Release binary archives yet. Install the prebuilt `pygoose` wheel from PyPI for immediate in-process or remote SQL, or build the `goose` CLI, C11 shared library, and container cluster from a repository checkout.
+Install the `pygoose` wheel for in-process SQL or an HTTP client. To start a coordinator or run SQL from a terminal, build the `goose` CLI or use Docker Compose. The Python wheel does not install the CLI.
 
-## Pre-Release Distribution Matrix
+For catalog routing and job recovery in the development version, [build the CLI and Python bindings together](/guide/local-to-cluster).
+
+## Installation options
 
 | Component | Distribution | Supported Platforms & Requirements | Install / Build Command |
 | --- | --- | --- | --- |
@@ -23,7 +25,9 @@ GooseDB is currently in `v0.1` pre-release and has not published tagged GitHub R
 `pygoose` bundles the native `libgoose_dataframe` engine inside platform wheels and requires zero third-party Python packages:
 
 ```sh
-pip install pygoose
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install pygoose
 python3 -c 'import pygoose; print(pygoose.version()); pygoose.sql("CALL tpch(6)").show()'
 ```
 
@@ -55,7 +59,7 @@ cd GooseDB
 docker compose -f deploy/compose.yaml up --build
 ```
 
-Once healthy, open `http://127.0.0.1:8080` in a browser and unlock the embedded Web Console with the default local token `goose-dev-token`. Override `GOOSE_CLIENT_TOKEN` and `GOOSE_CLUSTER_TOKEN` before exposing the port beyond localhost.
+The default host binding is loopback. To change it, set `GOOSE_HTTP_PORT` to a host address and port, such as `127.0.0.1:9090`. Once healthy, open `http://127.0.0.1:8080` in a browser and unlock the embedded Web Console with the default local token `goose-dev-token`. Override `GOOSE_CLIENT_TOKEN` and `GOOSE_CLUSTER_TOKEN` before exposing the port beyond localhost.
 
 ## 4. Rust Crate & C11 Library (`libgoose_dataframe`)
 

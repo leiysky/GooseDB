@@ -6,25 +6,56 @@ source: /guide/cluster/operations-runbook
 
 # 集群运维手册
 
-GooseDB 采用单二进制无状态架构（`goose`），不依赖外部协调服务或元数据数据库，自动根据 Linux cgroup 限额调整线程与内存池，支持只读根文件系统并内置离线 Web Console。本手册汇总日常部署、扩缩容、滚动升级、监控告警与分布式日志排障流程。
+Coordinator 和 Worker 使用同一个 `goose` 可执行文件，都支持只读根文件系统，并会根据 Linux cgroup 限额调整线程和内存配额。Coordinator 内置离线 Web Console，无需外部作业数据库。
 
-## 1. 60 秒启动本地集群（Docker Compose）
+## 1. 用 Docker Compose 启动本机集群
 
-使用仓库自带的 Compose 清单可在本地一键拉起 1 个 Coordinator 与 2 个弹性 Worker：
+从仓库根目录启动一个带 Web Console 的 Coordinator 和两个常驻 Worker。默认只在本机回环地址发布服务。
 
 ```sh
-docker compose -f deploy/compose.yaml up --build
+docker compose -f deploy/compose.yaml up --build -d --wait
 ```
 
-在浏览器打开 `http://127.0.0.1:8080`，输入默认本地开发令牌 `goose-dev-token`（或通过环境变量 `GOOSE_CLIENT_TOKEN` 与 `GOOSE_CLUSTER_TOKEN` 覆盖）即可解锁 Web Console。运行期间可随时在线调整 Worker 副本数：
+在 `http://127.0.0.1:8080` 用默认开发令牌 `goose-dev-token` 打开 Web Console。可以在启动前设置 `GOOSE_CLIENT_TOKEN` 和 `GOOSE_CLUSTER_TOKEN` 来覆盖开发令牌。只有 Coordinator 接收客户端令牌。两个角色都从各自的内存文件系统读取集群令牌。
+
+### 确认查询用到了 Worker
+
+等 Console 的 **Cluster** 页面显示两个健康 Worker 后，在仓库根目录运行下面的命令。它使用当前源码的 Python 3.10+ 远端客户端，无需安装本地引擎。查询使用生成的整数，不需要准备数据文件。
+
+```sh
+PYTHONPATH="$PWD/python/src" python3 - <<'PY'
+import os
+import pygoose
+
+token = os.environ.get("GOOSE_CLIENT_TOKEN", "goose-dev-token")
+with pygoose.connect("http://127.0.0.1:8080", token=token) as db:
+    job = db.submit("SELECT SUM(x) FROM range(0, 34000000) t(x)")
+    job.wait(timeout=60)
+    print(job.routing_mode, job.routing_reason, job.needed_workers)
+    print(job.result().fetchone())
+PY
+```
+
+总和应为 `(577999983000000,)`。若第一行是 `DistributedCluster warm_lease 2`，说明这次查询复用了两个 Worker。若看到 `LocalScaleUp`，请根据[调度原因](/zh/guide/cluster/coordinator-and-workers)检查预热进度或成本判断。
+
+### 调整容量和停止服务
+
+可以临时增加两个 Worker。若需长期保留四个，请同步把 Compose 文件中 Coordinator 的 `--min-workers` 改为 4。
 
 ```sh
 docker compose -f deploy/compose.yaml up -d --scale worker=4
 ```
 
+用完后执行 `docker compose -f deploy/compose.yaml down`。该命令保留 Coordinator 的临时卷。如果之前的测试留下了 root 拥有的卷并在启动时遇到 `Permission denied`，可在启动前设置 `COMPOSE_PROJECT_NAME` 为新的项目名，使用新卷。
+
 ## 2. 生产级 Kubernetes 部署与健康探针
 
-创建客户端与内部集群密钥后，依次应用 Coordinator、Worker 与网络隔离策略清单：
+两个 Deployment 默认使用 `goose:local`。先让节点能获取该镜像，或把两个清单改成可访问的同一版本。Worker 初始副本数为零。选择一种容量管理方式。
+
+- **固定两个 Worker**。先在 `worker.yaml` 的 `args` 中移除 `--idle-exit-secs` 及其值 `120`，避免空闲进程退出后被 Deployment 反复重启。应用清单后，按下文设置最小容量和副本数。
+- **按需扩缩**。保留默认副本数，并准备好 KEDA 或其他控制器来读取目标容量。
+
+创建客户端和内部集群凭据，然后应用三个清单。
 
 ```sh
 kubectl create secret generic goose-auth \
@@ -34,8 +65,20 @@ kubectl create secret generic goose-auth \
 kubectl apply -f deploy/k8s/coordinator.yaml \
               -f deploy/k8s/worker.yaml \
               -f deploy/k8s/networkpolicy.yaml
+```
 
-# 可选：启用 KEDA 自动扩缩容至零（0..16 个 Worker）
+固定容量时，等待 Coordinator 更新完成后再启动 Worker。
+
+```sh
+kubectl set env deployment/goose-coordinator GOOSE_MIN_WORKERS=2
+kubectl rollout status deployment/goose-coordinator
+kubectl scale deployment/goose-worker --replicas=2
+kubectl rollout status deployment/goose-worker
+```
+
+若选择 KEDA，跳过上面的固定容量命令。在已安装 KEDA 的集群应用下面的清单，允许在 0 到 16 个副本之间调整。
+
+```sh
 kubectl apply -f deploy/k8s/keda-scaledobject.yaml
 ```
 
@@ -75,7 +118,7 @@ curl -X POST http://goose-coordinator:8080/api/v1/admin/workers/goose-worker-abc
   -H "Authorization: Bearer $GOOSE_ADMIN_TOKEN"
 ```
 
-进入排空状态的 Worker 会立即停止接收新的扫描分片与阶段任务，等待已分配的活跃分片执行完毕后干净退出。日常空闲缩容由 KEDA 或 `--idle-exit-secs` 自动触发排空。
+进入排空状态后，Worker 不再接收新任务。等待活跃分片完成，再停止进程或由控制器删除实例。池的 `--idle-ttl-secs` 负责标记需要排空的空闲 Worker。进程自身的空闲退出由 `--idle-exit-secs` 控制。当池的目标容量为零且没有活跃或排队的查询时，`scale_to_zero_ready` 为真。实际副本数需要另外核对。
 
 ## 6. 无停机凭据轮换
 

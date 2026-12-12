@@ -67,6 +67,8 @@ Authentication and request guards are in [Security](security.md).
 
 Coordinators run active-active. Workers are provisioned either by hand (`manual`) or by calling out to a webhook (`webhook`). Each coordinator identifies itself with the `X-Goose-Coordinator-Id` header.
 
+The [worker plan](/guide/cluster/provisioning) combines membership and admission state under the pool lock. The pool withholds release permission while a draining worker holds a query slot or a maintenance lease, even between tasks. External providers own resource identity, startup and termination. A new process joins through normal registration and health checks.
+
 On `SIGHUP`, a coordinator reloads its instance baseline (`InstanceBaseline`), the runtime settings shared by all jobs. The baseline is held as `RwLock<Arc<RuntimeContext>>`, so running jobs keep the version they started with.
 
 ## Code entry points
@@ -74,5 +76,5 @@ On `SIGHUP`, a coordinator reloads its instance baseline (`InstanceBaseline`), t
 - `crates/goose-cli/src/cli.rs`, `sql.rs`, `repl/`, `output.rs`: CLI.
 - `crates/goose-control/src/lib.rs`, `jobs/`: jobs and results.
 - `crates/goose-control/src/http_server.rs`, `http_server/jobs.rs`, `http_protocol.rs`: HTTP API.
-- `crates/goose-control/src/provisioner.rs`, `cluster.rs`: scaling.
+- `crates/goose-control/src/provisioner.rs`, `pool.rs` and `cluster.rs` implement admission and scaling.
 - `console/`: web console source.

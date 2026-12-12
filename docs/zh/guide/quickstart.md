@@ -1,28 +1,40 @@
 ---
 title: 快速上手
-description: 在全新的空目录中用 Python pygoose 或 goose CLI 查询内置示例、本地 Parquet 与 Apache Iceberg 表，并一键扩展至本地无状态集群。
+description: 用 Python 或命令行查询内置样例，读写 Parquet 和 Iceberg，再用 Docker Compose 连接远端服务。
 ---
 
 # 快速上手
 
-本指南提供两条零外部依赖的上手路径，所有命令均可在任意**全新的空文件目录**中直接运行。你可以先用 Python（`pygoose`）在进程内查询内置数据目录（`Catalog`）、生成并读取本地 Parquet 与 Apache Iceberg 表，也可以用 `goose` 命令行工具完成文件分析，最后通过 Docker Compose 平滑扩展到本地无状态集群。
+选择 Python 或命令行，在空目录里查询内置样例，再读写本地文件。要把查询交给另一个进程，可以直接看[从本地到集群](/zh/guide/local-to-cluster)。本文末尾的 Docker Compose 示例需要仓库源码。
 
-## 1. Python 进程内快速上手（`pygoose`）
+## 1. 用 Python 查询五个地区
 
-`pygoose` 是零第三方 Python 依赖的官方客户端（要求 `Python 3.10+`），预编译 Wheel 已内置 GooseDB 原生引擎。新建一个空工作目录并安装 `pygoose`：
+在空目录中使用 Python 3.10+ 安装[适合当前平台的预编译包](/zh/guide/installation)。原生引擎已随包提供。已有虚拟环境时可跳过前两行。
 
 ```sh
-mkdir goosedb-quickstart && cd goosedb-quickstart
-pip install pygoose
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install pygoose
 ```
 
-在当前空目录中运行以下脚本，直接查询内置只读 `sample.tpch` 中的 `Catalog` 表，将查询结果写出为本地 Parquet 文件与 Apache Iceberg 表，再就地执行聚合查询：
+```python
+import pygoose
+
+query = "SELECT r_name FROM sample.tpch.region ORDER BY r_name"
+pygoose.sql(query).show()
+```
+
+应看到五行，从 `AFRICA` 到 `MIDDLE EAST`。这条查询在当前 Python 进程中运行。
+
+### 直接读写 Parquet 和 Iceberg
+
+下面的脚本把样例订单写到当前目录，再从生成的 Parquet 文件和 Iceberg 表读取数据。
 
 ```python
 import pygoose
 
 with pygoose.connect() as db:
-    # 1. 零文件直接查询内置 sample.tpch Catalog 表
+    # 1. 查询内置样例表
     db.sql("""
         SELECT o_orderstatus, COUNT(*) AS orders, SUM(o_totalprice) AS revenue
         FROM sample.tpch.orders
@@ -55,12 +67,14 @@ with pygoose.connect() as db:
 
 不带引号的名称（例如 `sample.tpch.orders`）仅解析已挂载的 `Catalog` 表；直接扫描本地或对象存储文件时，请使用单引号路径（例如 `'./orders.parquet'`）或显式表函数（例如 `read_parquet(...)`、`read_iceberg(...)`）。
 
-如果环境中安装了 `pyarrow` 或 `polars`，可以通过 Arrow C Stream 接口零拷贝导出查询结果，无需经过 Python 对象序列化：
+同时安装 `pyarrow` 和 `polars` 后，下面的示例可以通过 Arrow C Stream 导出结果。
 
 ```python
+import pygoose
+
 with pygoose.connect() as db:
     arrow_table = db.sql("CALL tpch(6)").to_arrow()
-    polars_df = db.sql("SELECT * FROM './orders.parquet' LIMIT 100").to_polars()
+    polars_df = db.sql("SELECT * FROM sample.tpch.orders LIMIT 100").to_polars()
 ```
 
 更多参数绑定、内存限额与 DataFrame 互操作用法请参阅 [Python 嵌入（`pygoose`）](/zh/guide/embed/python)。
@@ -76,7 +90,7 @@ mkdir goosedb-cli-demo && cd goosedb-cli-demo
 goose "CALL tpch(6)"
 goose "SHOW CATALOGS"
 
-# 2. 从内置 sample Catalog 导出本地 Parquet 与 JSONL 文件并就地关联分析
+# 2. 把样例导出为 Parquet 和 JSONL 文件，分别执行聚合查询
 goose "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet'"
 goose "COPY (SELECT * FROM sample.market.trades) TO './trades.jsonl'"
 goose "SELECT o_orderstatus, COUNT(*) AS n FROM read_parquet('./orders.parquet') GROUP BY 1 ORDER BY 1"
@@ -101,29 +115,33 @@ goose (local:memory/default)> .quit
 
 完整的子命令、输出模式与点命令说明请参阅 [CLI 与交互式 REPL](/zh/guide/cli-and-repl)。
 
-## 3. 水平扩展至无状态集群
+## 3. 连接本机集群
 
-当单机资源不足或需要多客户端共享网关时，无需改写任何 SQL 即可切换到 Coordinator + Worker 无状态集群。在克隆的 GooseDB 源码仓库根目录下，使用 Docker Compose 一键启动 1 个 Coordinator 与 2 个直连 TCP Worker：
+如果只想切换查询位置，先试[两个终端的示例](/zh/guide/local-to-cluster)。如果还想看到两台已注册的 Worker，请在装有 Docker Compose 的机器上回到仓库根目录运行下面的命令。
 
 ```sh
-docker compose -f deploy/compose.yaml up --build -d
+docker compose -f deploy/compose.yaml up --build -d --wait
 ```
 
-默认配置在 `http://127.0.0.1:8080` 暴露 HTTP Jobs API 与离线单文件 Web Console，默认客户端开发令牌为 `goose-dev-token`（可通过环境变量 `GOOSE_CLIENT_TOKEN` 覆盖）。你可以直接用 `pygoose` 或 `goose` CLI 提交分布式查询：
+打开 `http://127.0.0.1:8080`。下面用默认开发令牌连接，若已设置 `GOOSE_CLIENT_TOKEN`，请使用自己的令牌。集群读取自己的样例数据，前面创建的本地文件仍在客户端。
 
 ```python
 import pygoose
 
-# 仅使用 Python 标准库通过 Arrow IPC 流式拉取集群查询结果
 with pygoose.connect("http://127.0.0.1:8080", token="goose-dev-token") as cluster:
     cluster.sql("CALL tpch(6)").show()
 ```
 
 ```sh
-goose --endpoint http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
+goose sql --endpoint http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
+```
 
-# 随时在线调整无状态 Worker 副本数
-docker compose -f deploy/compose.yaml up -d --scale worker=4
+小查询可能完全在 Coordinator 内执行。Compose 默认启动两个 Worker。你可以[检查一次查询用了几个 Worker](/zh/guide/cluster/operations-runbook)。要观察从零开始的扩容和空闲回收，请看[本机扩缩容测试](/zh/guide/cluster/coordinator-and-workers)。
+
+用完后，在仓库根目录停止集群。
+
+```sh
+docker compose -f deploy/compose.yaml down
 ```
 
 ## 下一步

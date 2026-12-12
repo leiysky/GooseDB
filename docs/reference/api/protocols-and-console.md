@@ -8,6 +8,20 @@ Transport limits cap each coordinator listener at `256` concurrent connections, 
 
 When client authentication is enabled, `/api/v1/*` and `/metrics` require `Authorization: Bearer <token>` (`401` with `WWW-Authenticate: Bearer`, or `403` on missing scope). Internal worker routes accept only `--cluster-token-file`. Overriding `X-Goose-Tenant` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`) or `X-Goose-Tenant-Weight` (`1..=10000`, default `100`) requires `cluster:admin` (`403` otherwise); unauthenticated loopback or `--insecure-no-auth` coordinators honor tenant headers directly.
 
+For access to a specific job or a submission with `inputs`, send the original `X-Goose-Coordinator-Id` header. A mismatched coordinator returns HTTP 409 before looking up those IDs. A submission can bind previously materialized results with `"inputs":{"prior":42}`. Job ownership, availability, row limits and byte limits apply.
+
+A job's `progress.pool_wait_ms` includes time waiting for capacity across attempts. Its `provisioning_ms` counts only the intervals in `PROVISIONING`. The CLI and Python use these job endpoints without requiring access to cluster metrics.
+
+After dispatch, `progress.routing_reason` describes the decision.
+
+| Value | Meaning |
+| --- | --- |
+| `warm_lease`, `pool_lease` | The pool granted workers immediately or through the admission queue. |
+| `below_threshold`, `local_cost` | A small scan or estimated execution cost favored the coordinator. |
+| `cold_prewarm`, `provision_timeout` | The coordinator ran the plan while requesting warm capacity or after a timeout allowed by policy. |
+| `workers_disabled`, `local_only` | The worker limit was zero or the plan could only run on the coordinator. |
+| `automatic`, `direct`, `sample_load`, `explain` | Routing without a pool, a direct statement, sample loading or a plan preview. |
+
 | Method & Route | Plane | Scope / Auth | Purpose |
 | --- | --- | --- | --- |
 | `GET /`, `GET /index.html` | Ops | Unauthenticated | Embedded Web Console single-file HTML bundle |
@@ -29,7 +43,29 @@ When client authentication is enabled, `/api/v1/*` and `/metrics` require `Autho
 | `GET /api/v1/cluster/worker-slots` | Introspection | `cluster:admin` | On-demand worker slot occupancy, WFQ CPU drivers, and arbitration events |
 | `GET /api/v1/cache`, `GET /api/v1/cache/stats` | Introspection | `cluster:admin` | Coordinator and worker L1/L2 object `cache2` diagnostics |
 | `GET /api/v1/autoscaler/metrics` | Introspection | `cluster:admin` | `desired_workers`, active/queued queries, `scale_to_zero_ready`, `drain_worker_ids` |
+| `GET /api/v1/autoscaler/plan` | Worker pool | `cluster:admin` | Absolute target and per-registration release decisions for an [external controller](/guide/cluster/provisioning) |
 | `/api/v1/internal/worker/*` | Internal | Cluster token (`--cluster-token-file`) | Worker bootstrap, registration, heartbeat, internal drain |
+
+### Worker provisioning plan
+
+`GET /api/v1/autoscaler/plan` returns the coordinator ID, the absolute worker target, pool bounds and live registrations. The coordinator ID also appears in `X-Goose-Coordinator-Id`. Echo it on subsequent reads. A different coordinator or an inactive pool returns HTTP 409. Discard the previous plan on any error.
+
+```json
+{
+  "coordinator_id": "site-1",
+  "min_workers": 0,
+  "max_workers": 2,
+  "desired_workers": 1,
+  "workers": [
+    {"worker_id": "a", "generation": "91", "state": "Healthy", "releasable": false},
+    {"worker_id": "b", "generation": "92", "state": "Draining", "releasable": true}
+  ]
+}
+```
+
+- `Joining` and `Healthy` count toward the target. Only healthy workers can receive query work. Count resources still starting in the provider inventory as well, deduplicating by worker ID.
+- `Draining` blocks new work. `releasable` is true only after active tasks, pool slots and maintenance leases are clear. The generation is an opaque decimal string. Act only on an owned resource with the same worker identity. Omitted or offline workers have no release authorization.
+- The snapshot excludes credentials and bootstrap settings. Configure worker networking and internal authentication with the provider. Existing webhook and metrics payloads are unchanged.
 
 ### Job Control Guarantees
 

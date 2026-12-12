@@ -4,6 +4,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- `pygoose.connect(size="XS")` and `goose --size XS` run read-only SQL on a temporary local Flock. Use `goose config sizes` to check per-node limits. Each Flock starts with one coordinator. Set a larger node cap to allow workers on demand. Python sessions can share a named group with `pygoose.connect(flock="analytics")`.
+- A Goosefile can bind a remote catalog with `mount prod remote "sg"`. The CLI and Python can route reads to that connection and keep local reads embedded. Use `EXPLAIN PLACEMENT` to check the destination before execution.
+- Python can start compute on demand, rotate credentials with a token callback, and reopen retained results on the original coordinator. Accessing a job or its results on a different coordinator returns HTTP 409. Small retained inputs can join on workers when they fit the transfer budget. Spilled inputs stay on the coordinator.
+- `goose serve --max-local-scan` requires workers above the configured scan estimate. The CLI and Python report worker demand and provisioning time. External controllers can inspect demand and drain readiness at `GET /api/v1/autoscaler/plan`. Polling the plan and metrics allows idle shutdown.
+- Compose publishes the console and API on `127.0.0.1:8080` by default. Override the address and port with `GOOSE_HTTP_PORT`. The containers share a local image, use a private cluster token file and can write scratch data as an unprivileged user. Kubernetes workers wait for the coordinator Service before registering.
+
 - Queries that apply math or text functions to every row finish sooner. On 250,000 rows, the [function query suite](scripts/bench/function_suite.py) measured a drop in median elapsed time from 13.5 to 3.2 ms for rounding, logarithms and square roots. Reversing strings and taking prefixes took 16.5 ms, down from 48.3 ms. Measurements use one driver and five paired runs on macOS arm64 against `30b7e291`.
 
 - String aggregation and window offsets with defaults avoid intermediate copies. On the same 250,000 rows, median query time fell from 14.9 to 6.9 ms for `STRING_AGG` and from 18.0 to 10.8 ms for `LAG` with a text default.

@@ -6,13 +6,15 @@ For installation, wheel platforms, and end-to-end recipes, see [Python Bindings]
 
 ## Module Exports & Top-Level Helpers
 
-`pygoose.__all__` exports `connect`, `sql`, `version`, `Database`, `Session`, `RemoteSession`, `Job`, `QueryResult`, `SchemaField`, and `GooseError` (`Cursor` is returned by `.cursor()`). All engine, validation, closed-handle, and HTTP failures raise `pygoose.GooseError` (a `RuntimeError` subclass).
+`pygoose.__all__` exports `Flock`, `Size`, `connect`, `sql`, `version`, `Database`, `Session`, `RemoteSession`, `Job`, `QueryResult`, `SchemaField`, and `GooseError` (`Cursor` is returned by `.cursor()`). All engine, validation, closed-handle, and HTTP failures raise `pygoose.GooseError` (a `RuntimeError` subclass).
 
 Native library lookup checks `GOOSE_LIB_PATH`, the wheel's bundled `pygoose/_lib/libgoose_dataframe.{so,dylib,dll}`, `target/release/`, and `target/debug/`.
 
 | Function / Signature | Return Type | Description |
 | --- | --- | --- |
-| `pygoose.connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None, token=None, timeout=30, tls_ca_file=None, ssl_context=None)` | `Database` \| `RemoteSession` | Opens an embedded `Database` (`:memory:`, `.goose` path, directory, or `sample://`) or returns a `RemoteSession` when `uri` starts with `http://` or `https://`. |
+| `pygoose.connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None, token=None, timeout=30, tls_ca_file=None, ssl_context=None, compute=None)` | `Database` \| `RemoteSession` | Opens an embedded `Database` (`:memory:`, `.goose` path, directory, or `sample://`) or returns a `RemoteSession` when `uri` starts with `http://` or `https://`. |
+| `pygoose.connect(*, size, max_nodes=1, provider=None)` | `FlockSession` | Own an anonymous group until the connection closes. |
+| `pygoose.connect(*, flock, compute=None)` | `FlockSession` | Send all statements to one named binding. Opening the session never starts compute. |
 | `pygoose.sql(sql, params=None)` | `QueryResult` | Executes `sql` in an isolated in-memory `Database` and returns the final statement's streaming `QueryResult`. |
 | `pygoose.version()` | `str` | Returns the linked `libgoose_dataframe` semantic version string (for example `"0.1.0"`). |
 
@@ -24,10 +26,42 @@ Native library lookup checks `GOOSE_LIB_PATH`, the wheel's bundled `pygoose/_lib
 
 | Signature / Property | Type | Description |
 | --- | --- | --- |
-| `Database(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None)` | `Database` | Opens embedded storage. Omitting `scratch_dir` performs zero local disk writes; setting it enables `<scratch_dir>/spill` and `<scratch_dir>/cache`. |
+| `Database(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, tenant_weight=None, compute=None)` | `Database` | Opens embedded storage. Omitting `scratch_dir` performs zero local disk writes; setting it enables `<scratch_dir>/spill` and `<scratch_dir>/cache`. |
 | `db.session(*, memory_limit_bytes=None, num_threads=None, read_only=False, tenant_id=None, tenant_weight=None)` | `Session` | Forks an isolated session sharing `db`'s storage caches and thread pool. |
 | `.tenant_id` | `str` | Read-only WFQ tenant tag (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`, default `"default"`). |
 | `.tenant_weight` | `int` | Read-only WFQ scheduling weight (`1..=10000`, default `100`). |
+
+### Flock sessions
+
+Use `pygoose.connect(flock="analytics")` inside a [local Flock context](/guide/cluster/provisioning#run-a-local-flock). Alternatively pass a `compute` mapping to resolve the name explicitly against a URL, remote session or provider. Unknown names fail before any query. Configure credentials, server workspace and connection options on the binding.
+
+The session supports `sql`, `execute`, `submit`, `resume`, `session`, `cursor`, `progress`, `cancel` and `close`. Call `db.resume(**job.reference)` while the original coordinator retains the result. Closing a borrowed session leaves the Flock alive. Closing the anonymous owner also ends access for child sessions.
+
+`pygoose.Flock(name=None, *, size, max_nodes=1, provider=None, idle_secs=60)` binds a reusable group inside its context. Pass the object or its name to a connection. An unnamed group is accessible only through the object. Size accepts a preset or a custom value such as `pygoose.Size(cpu=2, memory="4GiB")`. The cap includes one coordinator. All additional nodes use the same limits.
+
+Use `pygoose.compute.sizes(provider=...)` to list available sizes. The default local provider uses [the CLI size resolver](/reference/cli#goose-config-sizes). Local limits apply to engine execution and do not reserve physical memory or processors.
+
+A custom `pygoose.flock.Provisioner` supplies `sizes()` and resolves each request with `resolve(size, max_nodes)`. Reject unsupported requests before allocation. The first query calls `start(spec)` with the resolved size, name, node cap and idle timeout. Return a `RunningFlock` with a reader session, coordinator ID and worker count. Its liveness check must never restart compute. Its close method releases that incarnation.
+
+| Local provider | Contract |
+| --- | --- |
+| `pygoose.flock.LocalFlock(name, *, size=None, max_nodes=None, workspace=None, binary=None, max_workers=None, idle_secs=60, max_local_scan=None)` | Context manager and compute provider. Use a lowercase name, an optional server Goosefile path and a matching CLI executable. The executable defaults to `GOOSE_BIN`, then `goose` on PATH. The legacy worker cap excludes the coordinator. Choose either cap. A local scan threshold requires at least one worker. |
+| `pool.describe()` or `pool.status()` | Return the name, state, size, node cap, coordinator ID and worker count. Read `.nodes` for total active nodes. The state is `Suspended`, `Running` or `Closed`. This call cannot wake compute. |
+
+### Catalog placement
+
+Set `compute` on an embedded database to map [remote catalog connections](/reference/workspace-dsl#read-local-and-remote-catalogs-in-one-session) to HTTP(S) URLs, authenticated `RemoteSession` objects or providers from `pygoose.compute`. Child sessions inherit the mapping. Each routed statement gets a separate session with the target's credentials, TLS options and workspace.
+
+| Provider API | Contract |
+| --- | --- |
+| `ComputeProvider.acquire() -> RemoteSession` | Return a ready session for new work. Called after remote placement and parameter conversion. Local SQL and placement inspection skip this call. |
+| `ComputeProvider.attach(coordinator_id) -> RemoteSession` | Locate an existing coordinator for `resume`. A provider must fail if it cannot find that instance. The client checks both IDs before returning the job. |
+| `OnDemandCompute(start)` | Share one lazy target across databases. The zero-argument factory returns a context manager yielding a ready session. Concurrent first reads serialize startup. After a failed start a new query may retry. |
+| `OnDemandCompute.close()` | Exit the factory context once. The provider cannot reopen. Closing a database leaves the provider and other databases intact. |
+
+Providers are trusted application objects. They receive no SQL, parameters or workspace declarations. They own resource cleanup. Keep the provider open for as long as jobs or result streams need the service. See [Open a coordinator on demand](/guide/cluster/provisioning#open-a-coordinator-on-demand).
+
+With this mapping, pass one statement per parameterized call or asynchronous submission. Each unparameterized script statement is routed independently. Use `EXPLAIN PLACEMENT` to inspect the destination offline. See [the end-to-end example](/guide/embed/python#run-local-and-remote-queries-in-one-connection).
 
 ### Execution, Workspace & Arrow Registration Methods
 
@@ -36,7 +70,8 @@ The methods below are available identically on both `Database` (delegating to it
 | Method / Signature | Return Type | Description |
 | --- | --- | --- |
 | `sql(sql, params=None)` / `execute(sql, params=None)` | `QueryResult` | Executes one or more semicolon-separated SQL statements and streams the final result. Local SQL also discovers `pyarrow`, `Polars`, and `pandas` DataFrame variables from the caller's Python frame by table name. |
-| `submit(sql, params=None)` | `Job` | Runs `sql` asynchronously on a background worker thread and returns a local `Job` handle. |
+| `submit(sql, params=None)` | `Job` | Runs local SQL on a background thread or submits a remote read to its named coordinator. |
+| `resume(compute, job_id, *, coordinator_id)` | `Job` | Reopen a retained job with `db.resume("sg", **job.reference)`. |
 | `cursor()` | `Cursor` | Creates a DB-API 2.0 row cursor bound to this database or session. |
 | `apply_workspace(workspace)` | `None` | Applies [Workspace DSL](/reference/workspace-dsl) text, a `Path` to a `Goosefile`, or a workspace `dict` (including `mount`, `unmount`, `secret`, `use`, and `set`). `read_only=True` enforces `RemoteUntrusted` posture rules. |
 | `import_arrow_stream(name, obj)` / `register(name, obj)` | `None` | Registers an Arrow C Stream (`__arrow_c_stream__`), Arrow C Array (`__arrow_c_array__`), `pyarrow` Table/RecordBatch/Array, `Polars` DataFrame/LazyFrame, or `pandas` DataFrame/Series (`__dataframe__`) as a named session table. |
@@ -45,6 +80,19 @@ The methods below are available identically on both `Database` (delegating to it
 | `close()` | `None` | Releases the native session or database handle once in-flight calls complete. |
 
 **Parameter bindings (`params`)**: Pass a `dict` for named `$key` placeholders or a sequence (`list` / `tuple`) for positional `?` placeholders. Supported Python values include `None`, `bool`, integers, finite `float`, `Decimal`, `str`, `bytes`, `datetime.date`, `datetime.datetime` (normalized to UTC microseconds), `uuid.UUID`, and homogeneous lists.
+
+## Worker provisioning
+
+`RemoteSession.provisioning_plan(*, coordinator_id=None)` returns a `ProvisioningPlan` from the [admin API](/reference/api/protocols-and-console). The current Python source includes `pygoose.provisioning` for writing external controllers. It has no cloud SDK dependencies.
+
+| Type or method | Contract |
+| --- | --- |
+| `ProvisioningPlan` | Immutable coordinator ID, desired count, minimum, maximum and a tuple of registrations. |
+| `Registration` | Worker ID, generation string, state and a boolean release decision. |
+| `Allocation(slot, worker_id, resource_id, stopping=False)` | One resource known to the provider. Use a unique non-negative integer slot per live allocation. Retain a stopping resource until termination is confirmed. |
+| `WorkerProvider` | Protocol for inventory, idempotent creation and targeted release. See [adapter responsibilities](/guide/cluster/provisioning). |
+| `WorkerController(session, provider, *, max_workers)` | Serializes reconciliations on this controller and pins the first coordinator ID. The lower of the coordinator and controller limits caps new starts. Only explicit release decisions can trigger stops. |
+| `controller.reconcile()` | Reads a fresh plan and inventory, validates ownership records, requests changes and returns the observed plan. Exceptions propagate. After an ambiguous failure, call again to reconcile against current state. |
 
 ## `Cursor` (DB-API Style)
 
@@ -100,11 +148,14 @@ The methods below are available identically on both `Database` (delegating to it
 
 ### `RemoteSession`
 
+Both `connect` and `RemoteSession` accept a bearer token string or a zero-argument callback returning a token. A callback runs once before each HTTP request, including polling, cancellation and results. Use the same identity for the life of a job. A missing, empty or malformed callback result raises `GooseError` before transmission. Authentication failures do not trigger an automatic resubmission. Omit the token for an anonymous endpoint.
+
 | Method / Signature | Return Type | Description |
 | --- | --- | --- |
 | `RemoteSession(uri, *, token=None, workspace=None, tenant_id=None, timeout=30, tls_ca_file=None, ssl_context=None)` | `RemoteSession` | Connects to an HTTP(S) coordinator (`timeout` sets per-socket timeout in seconds; `tls_ca_file` or `ssl_context` customizes TLS verification). |
 | `sql(sql, params=None, *, stage_execution_mode=None)` / `execute(...)` | `QueryResult` | Submits `sql` with `result_mode="stream_arrow"` (falling back automatically for multi-statement or DDL/DML scripts) and returns a streaming `QueryResult`. |
 | `submit(sql, params=None, *, stage_execution_mode=None)` | `Job` | Submits an asynchronous remote job (`stage_execution_mode`: `"auto"`, `"interactive"`, or `"batch"`) and returns its `Job` handle immediately. |
+| `resume(job_id, *, coordinator_id)` | `Job` | Retrieve metadata for the original job with `remote.resume(**job.reference)`. |
 | `apply_workspace(workspace)` | `None` | Merges Workspace DSL text, a file path, or a JSON-compatible `dict` into the session's per-request `workspace` overlay (validated under `RemoteUntrusted` rules). |
 | `mount(name, kind, uri, **options)` | `None` | Adds or replaces a mount entry (`iceberg_rest`, `iceberg`, `directory`, `goose`, `sample`) in the session's workspace overlay. |
 | `unmount(name)` | `None` | Removes `name` from the session's workspace mounts. |
@@ -119,10 +170,18 @@ The methods below are available identically on both `Database` (delegating to it
 
 | Property / Method | Return Type | Availability | Description |
 | --- | --- | --- | --- |
+| `.reference` | `dict` | Remote | JSON-compatible job ID and coordinator ID. |
+| `preview(limit=10, *, offset=0)` | `QueryResult` | Remote | Fetch one page of a retained result. Offsets start at zero. |
+| `sql(sql, params=None, *, alias="prior")` | `QueryResult` | Remote | Execute a read query using the retained result as a table. The coordinator enforces input size and ownership checks. |
 | `.job_id` | `int` | Local & Remote | Coordinator or local session job identifier. |
-| `.state` | `str` | Local & Remote | Last observed lifecycle state (`"QUEUED"`, `"RUNNING"`, `"SUCCEEDED"`, `"FAILED"`, or `"CANCELLED"`). |
+| `.state` | `str` | Local & Remote | Last observed lifecycle state (`"QUEUED"`, `"PROVISIONING"`, `"RUNNING"`, `"SUCCEEDED"`, `"FAILED"`, or `"CANCELLED"`). |
 | `.elapsed_ms` | `int \| None` | Remote | Total milliseconds from job submission until completion (or current wall clock while running). |
-| `.queue_ms` | `int \| None` | Remote | Milliseconds spent queued before execution started. |
+| `.queue_ms` | `int \| None` | Remote | Time from submission to the start of job processing, before pool admission. |
+| `.routing_mode` | `str \| None` | Remote | `LocalScaleUp` on the coordinator or `DistributedCluster` on workers. |
+| `.routing_reason` | `str \| None` | Remote | Last dispatch decision, such as `cold_prewarm`, `pool_lease` or `warm_lease`. |
+| `.needed_workers` | `int \| None` | Remote | Requested width while waiting, granted width after dispatch. |
+| `.pool_wait_ms` | `int \| None` | Remote | Cumulative wait for worker slots and provisioning across attempts, included in wall time. |
+| `.provisioning_ms` | `int \| None` | Remote | Portion of pool wait spent in `PROVISIONING`. |
 | `.wall_ms` | `int \| None` | Remote | Coordinator-reported execution wall time in milliseconds. |
 | `.bytes_scanned` | `int` | Remote | Maximum observed scan byte counter across job progress and terminal summary. |
 | `.profile` | `dict \| None` | Remote | Operator execution profile dictionary once completed (when captured). |

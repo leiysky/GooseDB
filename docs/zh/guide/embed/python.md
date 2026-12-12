@@ -1,21 +1,23 @@
 ---
 title: Python 嵌入（pygoose）
-description: 使用零第三方依赖的 pygoose 在 Python 进程内嵌入 GooseDB、与 Arrow/Polars/pandas 零拷贝交换数据，或连接远程无状态集群。
+description: 使用零第三方依赖的 pygoose 在 Python 进程内嵌入 GooseDB、通过 Arrow 流交换数据，或连接远端集群。
 ---
 
 # Python 嵌入（`pygoose`）
 
-`pygoose` 是 GooseDB 的零第三方运行时依赖 Python 客户端（要求 `Python >= 3.10`，`dependencies = []`）。它既可以通过内置的 `libgoose_dataframe` 在当前进程内运行完整的向量化 SQL 引擎，并以 Arrow C Stream 协议与 `pyarrow`、`polars`、`pandas` 零拷贝交换数据；也可以仅凭 Python 标准库通过 HTTP 与 Arrow IPC 连接远程无状态 Coordinator 集群。
+使用 `pygoose` 可以在 Python 3.10+ 进程内直接查询文件，也可以通过 HTTP 连接远端 Coordinator。核心包没有第三方 Python 运行时依赖。
 
 ## 安装与原生库寻址
 
 从 PyPI 安装预编译平台 Wheel（覆盖 Linux `x86_64`/`aarch64` `glibc >= 2.28` 与 macOS 14+ Apple Silicon）：
 
 ```sh
-pip install pygoose
+python3 -m pip install pygoose
 ```
 
 本地嵌入模式按以下顺序查找原生动态库：环境变量 `GOOSE_LIB_PATH` → Wheel 内置的 `pygoose/_lib/libgoose_dataframe.{so,dylib,dll}` → 源码构建产物 `target/release/` → `target/debug/`。远程 `http(s)://` 连接完全走 Python 标准库，不加载原生动态库。更多源码构建选项请参阅 [安装与构建](/zh/guide/installation)。
+
+要使用命名计算连接和作业恢复，请[从同一份源码构建客户端和服务端](/zh/guide/local-to-cluster)。
 
 ## 进程内查询与零拷贝 DataFrame 交换
 
@@ -50,9 +52,9 @@ with pygoose.connect() as db:
 
 如需兼容 Python DB-API 2.0（例如配合 `executemany()` 或传统数据库工具），可调用 `db.cursor()` 获取游标。
 
-### 与 Arrow、Polars 和 pandas 零拷贝互操作
+### 与 Arrow、Polars 和 pandas 交换数据
 
-`QueryResult` 实现了标准 `__arrow_c_stream__` PyCapsule 协议，`.to_arrow()`、`.to_polars()` 与 `.to_pandas()` 直接在 C 内存指针层移交列式批次。反向输入时，既可以用 `db.register(name, obj)`（别名 `import_arrow_stream`）持久化注册表名，也可以直接在本地 SQL 的 `FROM` 子句中引用当前 Python 作用域内的 `polars.DataFrame`、`polars.LazyFrame`、`pyarrow.Table` 或 `pandas.DataFrame` 变量：
+运行下面的示例前，请安装 PyArrow、Polars 和 pandas。`QueryResult` 通过 Arrow C Stream 导出列式批次。导入数据时，既可以用 `db.register(name, obj)`（别名 `import_arrow_stream`）持久化注册表名，也可以直接在本地 SQL 的 `FROM` 子句中引用当前 Python 作用域内的 `polars.DataFrame`、`polars.LazyFrame`、`pyarrow.Table` 或 `pandas.DataFrame` 变量：
 
 ```python
 import polars as pl
@@ -95,10 +97,10 @@ import pygoose
 
 with pygoose.connect(
     "./warehouse.goose",
-    workspace="./Goosefile",
+    workspace='set timezone = "UTC"',
     memory_limit_bytes=1024 * 1024 * 1024,  # 实例默认单查询内存上限 1 GiB
     num_threads=4,
-    scratch_dir="/var/tmp/goose-scratch",   # 不传则保持零本地磁盘写入
+    scratch_dir="./goose-scratch",   # 不传则保持零本地磁盘写入
     allow_local_paths=True,
     read_only=False,
     tenant_id="etl",
@@ -121,7 +123,35 @@ with pygoose.connect(
 - **线程安全控制**：`session.cancel()` 与 `session.progress()` 均为无锁线程安全调用，可从另一工作线程随时读取阶段进度（`phase`、`current_stage`、`splits_done`、`rows_scanned`、`bytes_scanned`、`spilled_bytes`）或取消慢查询。
 - **不可变租户边界**：`tenant_id`（`1..=128` 位 ASCII 字符，默认 `"default"`）与 `tenant_weight`（`1..=10000`，默认 `100`）只能在创建句柄时设定，SQL 与 `apply_workspace` 无法篡改。详见 [Workspace DSL（`Goosefile`）](/zh/reference/workspace-dsl) 与 [缓存、内存预算与外部落盘](/zh/guide/caching-and-spill)。
 
-## 连接远程无状态集群与 `Job` 剖析属性
+## 同一个连接中切换计算位置
+
+如果想在本机从头跑一遍，请看[从本地到集群](/zh/guide/local-to-cluster)。此处的目录路由和作业恢复使用当前源码中的 Python 包、原生库和 Coordinator。
+
+连接共享集群时，将示例域名换成实际的 HTTPS 地址，并设置 `SG_TOKEN`。服务端需要同名的 `prod` 目录，使用 `mount prod sample "tpch"` 可以复现下面的计数。客户端的挂载也可以写入 [Goosefile](/zh/reference/workspace-dsl)。
+
+```python
+import os
+import pygoose
+
+def connect():
+    sg = pygoose.connect("https://sg.example.com", token=os.environ["SG_TOKEN"])
+    return pygoose.connect(workspace='mount prod remote "sg"', compute={"sg": sg})
+
+with connect() as db:
+    print(db.sql("SELECT 1").fetchone())
+    job = db.submit("SELECT r_regionkey AS k FROM prod.region ORDER BY k")
+    reference = job.reference
+
+with connect() as db:
+    job = db.resume("sg", **reference)
+    db.register("page", job.preview(2, offset=1))
+    print(db.sql("SELECT sum(k) FROM page").fetchone())     # (3,)
+    print(job.sql("SELECT count(*) FROM prior").fetchone())  # (5,)
+```
+
+`sql()` 流式读取结果。要保留结果，使用 `submit()`。保存引用时只需要任务编号和 Coordinator 标识。恢复需要原 Coordinator 仍在运行、结果未过期且当前身份有权访问。后续 SQL 将结果视为 `prior` 表，受服务端输入行数和字节限制。
+
+## 连接远端集群与 `Job` 剖析属性
 
 向 `pygoose.connect(...)` 传入 `http://` 或 `https://` 地址即可返回 `RemoteSession`（支持 `token`、`workspace`、`tenant_id`、`timeout`、`tls_ca_file` 与自定义 `ssl_context`）。同步调用 `db.sql(...)` 会直接流式拉取 Arrow IPC 结果；调用 `db.submit(...)` 则异步提交查询并返回 `Job` 句柄：
 

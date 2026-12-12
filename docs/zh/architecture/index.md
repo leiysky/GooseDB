@@ -60,6 +60,10 @@ GooseDB 是使用 Rust 编写的分析型 SQL 引擎。同一套核心执行引�
 | **安全与路径围栏** | 无状态 Bearer 鉴权、多租户配额隔离、本地路径围栏以及不可信工作区的严格 SSRF 拦截。 | [安全与多租户隔离 (EN)](/architecture/security) |
 | **白盒可观测性** | `EXPLAIN ANALYZE`、离线 `goose profile` 时间轴与火焰图、`goose-flow-v0` 实时流采样及 Prometheus `/metrics`。 | [可观测性与性能剖析 (EN)](/architecture/observability) |
 
+## 按需计算
+
+[Flock 算力控制面](/zh/architecture/compute-control-plane) 介绍具名计算组的按需启动、Worker 扩缩，以及作业引用何时失效。
+
 ## 架构专题页全集（15 篇，英文）
 
 | 专题页面 | 核心内容 |
