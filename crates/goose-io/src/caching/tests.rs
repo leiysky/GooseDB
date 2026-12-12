@@ -320,6 +320,7 @@ async fn oversized_remote_prefetch_reuses_hits_and_leaves_misses_unadmitted() {
     }
     cache.get_range(key, 0, 1).await.unwrap();
     assert_eq!(inner.gets.load(Ordering::Relaxed), 3);
+    assert_eq!(inner.read_bytes.load(Ordering::Relaxed), block as u64 + 2);
     cache.close_warm().await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -358,6 +359,7 @@ async fn off_owner_scan_reads_owner_hits_without_filling_cold_blocks() {
     assert_eq!(inner.gets.load(Ordering::Relaxed), 5);
     replay.get_range(key, block, 1).await.unwrap();
     assert_eq!(inner.gets.load(Ordering::Relaxed), 5);
+    assert_eq!(inner.read_bytes.load(Ordering::Relaxed), 2 * block + 3);
     close_process_cache().await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -649,6 +651,8 @@ async fn versioned_simulator_merges_concurrent_misses_and_replaces_cached_ranges
     std::fs::remove_dir_all(dir).unwrap();
 }
 struct ProbeStore {
+    read_gate: Option<(ManualResetEvent, ManualResetEvent)>,
+    read_bytes: AtomicU64,
     heads: AtomicU64,
     gets: AtomicU64,
     version: AtomicU64,
@@ -664,6 +668,8 @@ struct ProbeStore {
 impl ProbeStore {
     fn new(versioned: bool) -> Self {
         Self {
+            read_gate: None,
+            read_bytes: 0.into(),
             heads: 0.into(),
             gets: 0.into(),
             version: 1.into(),
@@ -739,11 +745,21 @@ impl ObjectStore for ProbeStore {
     fn get_range<'a>(
         &'a self,
         _: &'a str,
-        _: u64,
+        start: u64,
         len: usize,
     ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
         Box::pin(async move {
             self.gets.fetch_add(1, Ordering::Relaxed);
+            self.read_bytes.fetch_add(len as u64, Ordering::Relaxed);
+            if let Some((started, proceed)) = &self.read_gate {
+                started.set();
+                proceed.wait().await;
+                return Ok(Bytes::from(
+                    (0..len)
+                        .map(|i| (start + i as u64) as u8)
+                        .collect::<Vec<_>>(),
+                ));
+            }
             Ok(Bytes::from(vec![
                 self.version.load(Ordering::Relaxed) as u8;
                 len
@@ -1178,4 +1194,104 @@ async fn local_file_store_records_io_wait_ns_for_range_and_pinned_reads() {
     );
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn bypass_coalesces_spans_without_publishing_partial_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = test_cache_settings();
+    let block = settings.cache_block_bytes;
+    let inner = Arc::new(LocalFileStore::default());
+    let cache = CachingObjectStore::open(dir.path(), &settings, inner.clone())
+        .await
+        .unwrap();
+    let path = dir.path().join("data");
+    let key = path.to_string_lossy();
+    let bytes: Vec<u8> = (0..(block * 2 + 43)).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    let ranges = [
+        ByteRange::new(block as u64 + 3, 9),
+        ByteRange::new(block as u64 - 3, 8),
+        ByteRange::new(block as u64 - 9, 4),
+        ByteRange::new(0, 0),
+        ByteRange::new(2 * block as u64 + 36, 7),
+    ];
+    for _ in 0..2 {
+        let got = cache
+            .read_cached(
+                &key,
+                &ranges,
+                CoalesceOptions {
+                    max_gap_bytes: 0,
+                    ..Default::default()
+                },
+                CacheHint::ScanColumn,
+                None,
+                RefillMode::Bypass,
+            )
+            .await
+            .unwrap();
+        for (r, data) in ranges.iter().zip(&got) {
+            assert_eq!(
+                &data[..],
+                &bytes[r.start as usize..r.end().unwrap() as usize]
+            );
+        }
+    }
+    assert_eq!(inner.metrics.snapshot().bytes_transferred, 2 * (9 + 12 + 7));
+    let full = cache.get_range(&key, 0, block).await.unwrap();
+    assert_eq!(full.as_ref(), &bytes[..block]);
+    assert_eq!(
+        inner.metrics.snapshot().bytes_transferred,
+        56 + block as u64
+    );
+    cache.close_warm().await.unwrap();
+}
+
+#[tokio::test]
+async fn bypass_flight_serves_covered_followers_and_rereads_other_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = test_cache_settings();
+    let inner = Arc::new(ProbeStore {
+        read_gate: Some(Default::default()),
+        ..ProbeStore::new(true)
+    });
+    let cache = CachingObjectStore::open(dir.path(), &settings, inner.clone())
+        .await
+        .unwrap();
+    let key = "s3://fixture/data";
+    let (started, proceed) = inner.read_gate.as_ref().unwrap();
+    let ranges = [ByteRange::new(4, 4)];
+    let leader = cache.get_prefetch_ranges(key, &ranges, Default::default(), u64::MAX);
+    let cache_ref = &cache;
+    let follow = |offset, len| async move {
+        started.wait().await;
+        cache_ref.get_range(key, offset, len).await.unwrap()
+    };
+    let release = async {
+        // The map, the leader and its waiter hold three references. Let all
+        // three followers join that flight before completing the origin GET.
+        while !cache
+            .flights
+            .lock()
+            .values()
+            .any(|f| Arc::strong_count(f) == 6)
+        {
+            tokio::task::yield_now().await;
+        }
+        proceed.set();
+    };
+    let (result, inside, left, right, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(leader, follow(5, 2), follow(3, 3), follow(6, 4), release)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap()[0].as_ref(), &[4, 5, 6, 7]);
+    assert_eq!(inside.as_ref(), &[5, 6]);
+    assert_eq!(left.as_ref(), &[3, 4, 5]);
+    assert_eq!(right.as_ref(), &[6, 7, 8, 9]);
+    assert_eq!(inner.gets.load(Ordering::Relaxed), 3);
+    assert_eq!(inner.read_bytes.load(Ordering::Relaxed), 4 + 3 + 4);
+    assert!(cache.flights.lock().is_empty());
+    cache.close_warm().await.unwrap();
 }
